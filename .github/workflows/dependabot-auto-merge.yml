@@ -1,0 +1,70 @@
+name: Dependabot auto-merge
+
+# A Dependabot pull request that changes nothing but the manifests of the cross-stack interop
+# harnesses (`tests/interop/singbox` and `tests/interop/ssserver`) is merged by GitHub once the
+# required checks on `main` pass.
+#
+# Those manifests name the Go `sing-box` / `gotd/td` clients and the standalone Rust
+# `shadowsocks-service` server driven solely by the `interop` CI job. None of that is compiled into
+# Velum production binaries. `interop` and `deny` are the judges of such updates. Every other
+# Dependabot pull request (root Cargo crates and GitHub Actions) is merged by hand.
+#
+# This workflow only turns auto-merge on. It checks out nothing and runs no code of the pull
+# request, so the write token below is used solely by the `gh` calls. The merge itself waits for
+# branch protection.
+#
+# A merge made this way is a push by this workflow's token, and GitHub starts no workflow for such
+# a push, so the merged commit gets no CI run on `main` of its own. The pull request's run tested
+# the same change.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths:
+      - tests/interop/singbox/go.mod
+      - tests/interop/singbox/go.sum
+      - tests/interop/ssserver/Cargo.toml
+      - tests/interop/ssserver/Cargo.lock
+
+# No job gets a token that can do anything unless it says so.
+permissions: {}
+
+jobs:
+  enable:
+    name: enable auto-merge
+    # The author is Dependabot and the branch is in this repository. A pull request from a fork
+    # gets a read-only token whatever this file asks for.
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Turn auto-merge on if only interop manifests changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          allowed='tests/interop/singbox/go.mod
+          tests/interop/singbox/go.sum
+          tests/interop/ssserver/Cargo.toml
+          tests/interop/ssserver/Cargo.lock'
+
+          files="$(gh api "repos/${REPO}/pulls/${PR}/files" --paginate --jq '.[].filename')"
+          [ -n "$files" ] ||
+            { echo "::error::pull request ${PR} lists no changed file; this step is broken, not the pull request" >&2; exit 1; }
+
+          outside="$(printf '%s\n' "$files" | grep -v -x -F -e "$allowed" || true)"
+          if [ -n "$outside" ]; then
+            echo "::notice::not merged automatically: the pull request also changes $(printf '%s' "$outside" | tr '\n' ' ')"
+            # An earlier push of this pull request may have turned it on.
+            gh pr merge "$PR" --repo "$REPO" --disable-auto || true
+            exit 0
+          fi
+
+          gh pr merge "$PR" --repo "$REPO" --auto --rebase

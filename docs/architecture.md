@@ -20,7 +20,7 @@ The Rust workspace contains thirteen library crates under `crates/` and three bi
 | `crates/policy-group` | `select` and `smart` (`PreConnect` failover) policy groups and probers | `forbid(unsafe_code)` |
 | `crates/inbound` | Local HTTP, SOCKS5, Telegram MTProto (`obfuscated2`), and TUN dispatch | `forbid(unsafe_code)` |
 | `crates/control` | Transport-agnostic RPC schema for `velumd`, `velumctl`, and `Velum.app` | `forbid(unsafe_code)` |
-| `crates/platform-apple` | `NWPathMonitor`, cross-UID process lookup, and helper IPC client | `forbid(unsafe_code)` |
+| `crates/platform-apple` | `NWPathMonitor`, cross-UID process lookup, and helper IPC client | `deny(unsafe_op_in_unsafe_fn)` |
 | `bins/velumd` | Unprivileged `_velum:_velum` engine LaunchDaemon | `forbid(unsafe_code)` |
 | `bins/velum-helper` | Privileged `root` LaunchDaemon for `utun`, routes, DNS, and `pf` | `forbid(unsafe_code)` |
 | `bins/velumctl` | CLI control and diagnostics tool | `forbid(unsafe_code)` |

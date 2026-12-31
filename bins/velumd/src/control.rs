@@ -1,0 +1,1281 @@
+//! Complete [`ControlHandler`] implementation servicing every `ControlRequest` variant for
+//! `velumctl` and `Velum.app`, plus a `tracing` layer feeding [`velum_control::RedactedLogBuffer`]
+//! (V001).
+
+use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use velum_config_surge::{
+    BuiltInPolicy, MtProtoSecret, ProfileDocument, ProxyConfig, ProxyGroupKind, VelumProfile,
+    import_surge_profile_with_raw_toml, tg_proxy_links,
+};
+use velum_control::{
+    ConnectionFilter, ConnectionSnapshot, ControlErrorCode, ControlHandler, ControlRequest,
+    ControlResponse, DiagnosticsBundle, DryRunRuleResult, GroupMemberStatus, LatencyProbeResult,
+    LockdownState, LogLevel, OverviewSnapshot, PoliciesSnapshot, PolicyCard, ProfileInfo,
+    ProfileView, ProxyGroupCard, SurgeImportPreview, TelegramLinksResponse, TrafficTotals,
+    apply_config_mutations,
+};
+use velum_core_types::{
+    BoxFuture, DomainSource, InboundSource, SessionMeta, TargetAddr, TargetHost,
+};
+use velum_inbound::FlowSnapshot;
+use velum_platform_apple::HelperEngineClient;
+use velum_policy_group::{GroupKind, ProbeTarget, probe_tcp_http, probe_udp_dns};
+
+use crate::dns_builder::run_dns_probe;
+use crate::engine::{
+    DEFAULT_PROBE_HTTP_URL, DEFAULT_PROBE_UDP_TARGET, DaemonState, atomic_write_private_file,
+    parse_udp_probe_target, validate_profile_text, validated_default_utun_mtu,
+};
+
+/// Default Fake-TLS cover domain used when regenerating an `ee` secret without an explicit
+/// `--cover-domain` override.
+const DEFAULT_MTPROTO_COVER_DOMAIN: &str = "www.cloudflare.com";
+
+/// Control RPC request handler backed by [`DaemonState`].
+pub(crate) struct DaemonControlHandler {
+    state: Arc<DaemonState>,
+}
+
+impl DaemonControlHandler {
+    pub(crate) fn new(state: Arc<DaemonState>) -> Self {
+        Self { state }
+    }
+
+    async fn dispatch(&self, req: ControlRequest) -> ControlResponse {
+        match req {
+            ControlRequest::Ping => ControlResponse::Pong {
+                daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+            ControlRequest::GetOverview => ControlResponse::Overview(self.build_overview()),
+            ControlRequest::SetSystemProxy { enabled } => {
+                self.handle_set_system_proxy(enabled).await
+            }
+            ControlRequest::SetEnhancedMode { enabled } => {
+                self.handle_set_enhanced_mode(enabled).await
+            }
+            ControlRequest::SetLockdown { enabled } => self.handle_set_lockdown(enabled).await,
+            ControlRequest::TriggerCaptiveBypass { duration_secs } => {
+                self.handle_captive_bypass(duration_secs).await
+            }
+            ControlRequest::ListPolicies => ControlResponse::Policies(self.build_policies()),
+            ControlRequest::SelectGroupMember { group, member } => {
+                self.handle_select_member(&group, &member)
+            }
+            ControlRequest::TestPolicyLatency { policy, udp } => {
+                self.handle_test_policy(&policy, udp).await
+            }
+            ControlRequest::TestGroupLatency { group, udp } => {
+                self.handle_test_group(&group, udp).await
+            }
+            ControlRequest::ListConnections { filter } => {
+                ControlResponse::Connections(self.list_connections(&filter))
+            }
+            ControlRequest::KillConnection { flow_id } => {
+                let killed = self.state.flow_tracker.kill_flow(flow_id);
+                ControlResponse::Killed {
+                    count: usize::from(killed),
+                }
+            }
+            ControlRequest::DrainPolicy { policy } => {
+                let count = self.state.flow_tracker.drain_policy(&policy);
+                ControlResponse::Killed { count }
+            }
+            ControlRequest::ListProfiles => self.handle_list_profiles(),
+            ControlRequest::SwitchProfile { name } => self.handle_switch_profile(&name).await,
+            ControlRequest::ReloadProfile => self.handle_reload_profile().await,
+            ControlRequest::GetRawProfile => {
+                let guard = self
+                    .state
+                    .active_profile
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                ControlResponse::RawProfile {
+                    name: guard.name.clone(),
+                    content: guard.raw_text.clone(),
+                }
+            }
+            ControlRequest::SaveRawProfile { content } => self.handle_save_raw(content).await,
+            ControlRequest::GetCompiledProfile => {
+                let guard = self
+                    .state
+                    .active_profile
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                ControlResponse::CompiledProfile(ProfileView::from_profile(&guard.profile))
+            }
+            ControlRequest::ApplyConfigMutations { mutations } => {
+                self.handle_apply_mutations(&mutations).await
+            }
+            ControlRequest::GetTelegramLinks {
+                regenerate_secret,
+                cover_domain,
+            } => {
+                self.handle_telegram_links(regenerate_secret, cover_domain)
+                    .await
+            }
+            ControlRequest::PreviewSurgeImport {
+                surge_conf,
+                bauta_tomls,
+            } => handle_preview_surge_import(&surge_conf, &bauta_tomls),
+            ControlRequest::ApplySurgeImport {
+                profile_name,
+                surge_conf,
+                bauta_tomls,
+            } => self.handle_apply_surge_import(&profile_name, &surge_conf, &bauta_tomls),
+            ControlRequest::ListExternalResources => {
+                let guard = self
+                    .state
+                    .active_profile
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                ControlResponse::ExternalResources(guard.external_resources.clone())
+            }
+            ControlRequest::RefreshExternalResources { name } => {
+                match self.state.refresh_external_resources(name.as_deref()).await {
+                    Ok(list) => ControlResponse::ExternalResources(list),
+                    Err(err) => error_resp(ControlErrorCode::Internal, err.to_string()),
+                }
+            }
+            ControlRequest::DryRunRule {
+                host,
+                port,
+                protocol,
+                process_name,
+                inbound_port,
+            } => {
+                self.handle_dry_run_rule(&host, port, protocol, process_name, inbound_port)
+                    .await
+            }
+            ControlRequest::ProbeDns {
+                domain,
+                record_type,
+            } => self.handle_probe_dns(&domain, &record_type).await,
+            ControlRequest::QueryLogs {
+                min_level,
+                subsystem,
+                after_seq,
+                limit,
+            } => {
+                let parsed_level = match min_level.as_deref() {
+                    Some(raw) => match LogLevel::parse(raw) {
+                        Some(lvl) => Some(lvl),
+                        None => {
+                            return error_resp(
+                                ControlErrorCode::InvalidRequest,
+                                format!("invalid log level '{raw}'"),
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let entries = self.state.log_buffer.query(
+                    parsed_level,
+                    subsystem.as_deref(),
+                    after_seq,
+                    limit,
+                );
+                ControlResponse::Logs(entries)
+            }
+            ControlRequest::ExportDiagnosticsBundle => {
+                let overview = self.build_overview();
+                let (warnings, resources) = {
+                    let guard = self
+                        .state
+                        .active_profile
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner());
+                    (
+                        guard.profile.warnings.clone(),
+                        guard.external_resources.clone(),
+                    )
+                };
+                let recent_logs = self.state.log_buffer.query(None, None, None, 256);
+                ControlResponse::DiagnosticsBundle(DiagnosticsBundle {
+                    generated_unix_secs: now_unix_secs(),
+                    overview,
+                    profile_warnings: warnings,
+                    external_resources: resources,
+                    recent_logs,
+                })
+            }
+        }
+    }
+
+    fn build_overview(&self) -> OverviewSnapshot {
+        let active_profile = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .name
+            .clone();
+        let telemetry = self
+            .state
+            .telemetry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone_overview_fields();
+        let (active_tcp_flows, active_udp_flows) = self.state.flow_tracker.active_counts();
+        let totals = self.state.flow_tracker.totals();
+        let (upload_bps, download_bps, sparkline_up_bps, sparkline_down_bps) = {
+            let sp = self
+                .state
+                .sparkline
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                sp.upload_bps,
+                sp.download_bps,
+                sp.up_samples.iter().copied().collect(),
+                sp.down_samples.iter().copied().collect(),
+            )
+        };
+        let primary_interface = self.state.iface_monitor.current().map(|iface| iface.name);
+
+        OverviewSnapshot {
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+            uptime_secs: self.state.started_at.elapsed().as_secs(),
+            active_profile,
+            system_proxy_enabled: telemetry.system_proxy_enabled,
+            enhanced_mode_enabled: telemetry.enhanced_mode_enabled,
+            lockdown_state: telemetry.lockdown_state,
+            primary_interface,
+            utun_interface: telemetry.utun_interface,
+            utun_mtu: telemetry
+                .enhanced_mode_enabled
+                .then_some(validated_default_utun_mtu()),
+            upload_bps,
+            download_bps,
+            sparkline_up_bps,
+            sparkline_down_bps,
+            active_tcp_flows,
+            active_udp_flows,
+            traffic_totals: TrafficTotals {
+                direct_tx: totals.direct_tx,
+                direct_rx: totals.direct_rx,
+                proxy_tx: totals.proxy_tx,
+                proxy_rx: totals.proxy_rx,
+                rejected_flows: totals.rejected_count,
+                tcp_tx: totals.tcp_tx,
+                tcp_rx: totals.tcp_rx,
+                udp_tx: totals.udp_tx,
+                udp_rx: totals.udp_rx,
+                dns_queries: totals.dns_queries,
+            },
+            tier1_dns_rtt_ms: telemetry.tier1_dns_rtt_ms,
+            tier2_dns_rtt_ms: telemetry.tier2_dns_rtt_ms,
+            pf_anchor_active: telemetry.pf_anchor_active,
+            clock_skew_warning: None,
+        }
+    }
+
+    async fn handle_set_system_proxy(&self, enabled: bool) -> ControlResponse {
+        let mut client = match HelperEngineClient::connect(&self.state.helper_engine_socket).await {
+            Ok(c) => c,
+            Err(err) => {
+                return error_resp(
+                    ControlErrorCode::Unavailable,
+                    format!("velum-helper engine socket unavailable: {err}"),
+                );
+            }
+        };
+
+        let res = if enabled {
+            let bound = self.state.bound_addrs().await;
+            let skip_hosts = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .profile
+                .general
+                .skip_proxy
+                .clone();
+            client
+                .set_system_proxy(
+                    bound.http.map(|a| a.port()),
+                    bound.socks5.map(|a| a.port()),
+                    skip_hosts,
+                )
+                .await
+        } else {
+            client.clear_system_proxy().await
+        };
+
+        match res {
+            Ok(()) => {
+                self.state
+                    .telemetry
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .system_proxy_enabled = enabled;
+                ControlResponse::Ok
+            }
+            Err(err) => error_resp(ControlErrorCode::Internal, err.to_string()),
+        }
+    }
+
+    async fn handle_set_enhanced_mode(&self, enabled: bool) -> ControlResponse {
+        let _ = enabled;
+        error_resp(
+            ControlErrorCode::Unavailable,
+            "Enhanced Mode (utun + netstack-utun) activates in Milestone 2 with root velum-helper"
+                .to_owned(),
+        )
+    }
+
+    async fn handle_set_lockdown(&self, enabled: bool) -> ControlResponse {
+        let mut client = match HelperEngineClient::connect(&self.state.helper_engine_socket).await {
+            Ok(c) => c,
+            Err(err) => {
+                return error_resp(
+                    ControlErrorCode::Unavailable,
+                    format!("velum-helper engine socket unavailable: {err}"),
+                );
+            }
+        };
+        let (include_local, ipv6_vif) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                guard.profile.general.include_local_networks,
+                guard.profile.general.ipv6_vif,
+            )
+        };
+        let res = if enabled {
+            client.arm_pf(true, include_local, ipv6_vif, None).await
+        } else {
+            client.disarm_pf().await
+        };
+        match res {
+            Ok(()) => {
+                let mut tel = self
+                    .state
+                    .telemetry
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                tel.pf_anchor_active = enabled;
+                tel.lockdown_state = if enabled {
+                    LockdownState::ArmedLockdown
+                } else {
+                    LockdownState::Disarmed
+                };
+                ControlResponse::Ok
+            }
+            Err(err) => error_resp(ControlErrorCode::Internal, err.to_string()),
+        }
+    }
+
+    async fn handle_captive_bypass(&self, duration_secs: u16) -> ControlResponse {
+        let _ = duration_secs;
+        error_resp(
+            ControlErrorCode::Unavailable,
+            "captive-portal bypass is serviced via velum-helper admin socket".to_owned(),
+        )
+    }
+
+    fn build_policies(&self) -> PoliciesSnapshot {
+        let policy_snap = self.state.policy_lookup.load();
+        let profile = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .clone();
+        let tel = self
+            .state
+            .telemetry
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+
+        let proxy_meta: BTreeMap<String, (Vec<String>, Option<String>)> = profile
+            .proxies
+            .iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    (
+                        proxy_chips(&p.config),
+                        proxy_underlying(&p.config).map(str::to_owned),
+                    ),
+                )
+            })
+            .collect();
+
+        let groups = policy_snap
+            .registry
+            .all_group_snapshots()
+            .into_iter()
+            .map(|snap| {
+                let members = snap
+                    .members
+                    .into_iter()
+                    .map(|m| {
+                        let name = m.name.to_string();
+                        let (chips, underlying) = proxy_meta
+                            .get(&name)
+                            .cloned()
+                            .unwrap_or_else(|| (Vec::new(), None));
+                        let tcp_rtt = m
+                            .last_rtt_ms
+                            .or_else(|| tel.proxy_tcp_rtt.get(&name).copied());
+                        let udp_rtt = tel.proxy_udp_rtt.get(&name).copied();
+                        let ewma = m.ewma_rtt_ms.and_then(f64_ms_to_u64);
+                        GroupMemberStatus {
+                            name,
+                            protocol_chips: chips,
+                            underlying_proxy: underlying,
+                            tcp_rtt_ms: tcp_rtt,
+                            udp_rtt_ms: udp_rtt,
+                            ewma_score_ms: ewma,
+                            in_cooldown: m.in_cooldown,
+                        }
+                    })
+                    .collect();
+                ProxyGroupCard {
+                    name: snap.name.to_string(),
+                    kind: match snap.kind {
+                        GroupKind::Select => ProxyGroupKind::Select,
+                        GroupKind::Smart => ProxyGroupKind::Smart,
+                    },
+                    hidden: snap.hidden,
+                    selected: if snap.selected.is_empty() {
+                        None
+                    } else {
+                        Some(snap.selected.to_string())
+                    },
+                    members,
+                }
+            })
+            .collect();
+
+        let proxies = profile
+            .proxies
+            .iter()
+            .map(|p| {
+                let supports_udp = policy_snap
+                    .planned
+                    .get(&p.name)
+                    .map(|pl| pl.effective_udp_supported)
+                    .unwrap_or_else(|| {
+                        !matches!(p.config, ProxyConfig::BuiltIn(BuiltInPolicy::Reject))
+                    });
+                PolicyCard {
+                    name: p.name.clone(),
+                    kind: proxy_kind_str(&p.config).to_owned(),
+                    protocol_chips: proxy_chips(&p.config),
+                    underlying_proxy: proxy_underlying(&p.config).map(str::to_owned),
+                    supports_udp,
+                    tcp_rtt_ms: tel.proxy_tcp_rtt.get(&p.name).copied(),
+                    udp_rtt_ms: tel.proxy_udp_rtt.get(&p.name).copied(),
+                }
+            })
+            .collect();
+
+        PoliciesSnapshot { groups, proxies }
+    }
+
+    fn handle_select_member(&self, group: &str, member: &str) -> ControlResponse {
+        let snap = self.state.policy_lookup.load();
+        if let Err(err) = snap.registry.select_member(group, member) {
+            return error_resp(ControlErrorCode::NotFound, err.to_string());
+        }
+        let selections = snap.registry.current_selections();
+        if let Err(err) = self.state.selection_persistence.save(&selections) {
+            return error_resp(
+                ControlErrorCode::Internal,
+                format!("selected member in memory but failed to persist: {err}"),
+            );
+        }
+        ControlResponse::Ok
+    }
+
+    async fn handle_test_policy(&self, policy: &str, udp: bool) -> ControlResponse {
+        let snap = self.state.policy_lookup.load();
+        let Some(dialer) = snap.registry.get(policy) else {
+            return error_resp(
+                ControlErrorCode::NotFound,
+                format!("policy '{policy}' not found"),
+            );
+        };
+        let (http_url, udp_target, timeout) = self.probe_settings();
+        let outcome = if udp {
+            match probe_udp_dns(dialer.as_ref(), &udp_target, timeout).await {
+                Ok(dur) => {
+                    let ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
+                    self.state
+                        .telemetry
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .proxy_udp_rtt
+                        .insert(policy.to_owned(), ms);
+                    LatencyProbeResult {
+                        policy: policy.to_owned(),
+                        tcp_rtt_ms: None,
+                        udp_rtt_ms: Some(ms),
+                        error: None,
+                    }
+                }
+                Err(err) => LatencyProbeResult {
+                    policy: policy.to_owned(),
+                    tcp_rtt_ms: None,
+                    udp_rtt_ms: None,
+                    error: Some(err.to_string()),
+                },
+            }
+        } else {
+            match probe_tcp_http(dialer.as_ref(), &http_url, timeout).await {
+                Ok(dur) => {
+                    let ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
+                    self.state
+                        .telemetry
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .proxy_tcp_rtt
+                        .insert(policy.to_owned(), ms);
+                    LatencyProbeResult {
+                        policy: policy.to_owned(),
+                        tcp_rtt_ms: Some(ms),
+                        udp_rtt_ms: None,
+                        error: None,
+                    }
+                }
+                Err(err) => LatencyProbeResult {
+                    policy: policy.to_owned(),
+                    tcp_rtt_ms: None,
+                    udp_rtt_ms: None,
+                    error: Some(err.to_string()),
+                },
+            }
+        };
+        ControlResponse::LatencyResults(vec![outcome])
+    }
+
+    async fn handle_test_group(&self, group: &str, udp: bool) -> ControlResponse {
+        let snap = self.state.policy_lookup.load();
+        let (http_url, udp_target, timeout) = self.probe_settings();
+        let target = if udp {
+            ProbeTarget::UdpDns { target: udp_target }
+        } else {
+            snap.registry
+                .default_probe_target(group)
+                .unwrap_or(ProbeTarget::TcpHttp { url: http_url })
+        };
+        match snap.registry.probe_group(group, &target, timeout).await {
+            Ok(report) => {
+                let mut tel = self
+                    .state
+                    .telemetry
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                let results = report
+                    .results
+                    .into_iter()
+                    .map(|item| {
+                        let name = item.member.to_string();
+                        if let Some(ms) = item.rtt_ms {
+                            if udp {
+                                tel.proxy_udp_rtt.insert(name.clone(), ms);
+                            } else {
+                                tel.proxy_tcp_rtt.insert(name.clone(), ms);
+                            }
+                        }
+                        LatencyProbeResult {
+                            policy: name,
+                            tcp_rtt_ms: if udp { None } else { item.rtt_ms },
+                            udp_rtt_ms: if udp { item.rtt_ms } else { None },
+                            error: item.error,
+                        }
+                    })
+                    .collect();
+                ControlResponse::LatencyResults(results)
+            }
+            Err(err) => error_resp(ControlErrorCode::NotFound, err.to_string()),
+        }
+    }
+
+    fn probe_settings(&self) -> (String, TargetAddr, Duration) {
+        let guard = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let http_url = guard
+            .profile
+            .general
+            .proxy_test_url
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PROBE_HTTP_URL.to_owned());
+        let udp_target = guard
+            .profile
+            .general
+            .proxy_test_udp
+            .as_deref()
+            .and_then(parse_udp_probe_target)
+            .unwrap_or_else(|| {
+                parse_udp_probe_target(DEFAULT_PROBE_UDP_TARGET).expect("valid default udp target")
+            });
+        let timeout = Duration::from_secs(guard.profile.general.test_timeout_secs.max(1));
+        (http_url, udp_target, timeout)
+    }
+
+    fn list_connections(&self, filter: &ConnectionFilter) -> Vec<ConnectionSnapshot> {
+        let raw = self.state.flow_tracker.snapshot_flows(!filter.active_only);
+        let q = filter
+            .query
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase());
+        raw.into_iter()
+            .filter(|snap| {
+                if let Some(ref pol) = filter.policy
+                    && snap.rule_action != *pol
+                    && !snap.outbound_chain.iter().any(|c| c == pol)
+                {
+                    return false;
+                }
+                if let Some(ref query) = q
+                    && !query.is_empty()
+                {
+                    let host = format_target_host(&snap.target.host).to_ascii_lowercase();
+                    let proc_match = snap
+                        .process_name
+                        .as_deref()
+                        .is_some_and(|p| p.to_ascii_lowercase().contains(query));
+                    let rule_match = snap.rule_summary.to_ascii_lowercase().contains(query);
+                    let act_match = snap.rule_action.to_ascii_lowercase().contains(query);
+                    let chain_match = snap
+                        .outbound_chain
+                        .iter()
+                        .any(|c| c.to_ascii_lowercase().contains(query));
+                    if !(host.contains(query)
+                        || proc_match
+                        || rule_match
+                        || act_match
+                        || chain_match)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(flow_to_connection_snapshot)
+            .collect()
+    }
+
+    fn handle_list_profiles(&self) -> ControlResponse {
+        let active_name = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .name
+            .clone();
+        let entries = match std::fs::read_dir(&self.state.profile_dir) {
+            Ok(rd) => rd,
+            Err(err) => {
+                return error_resp(
+                    ControlErrorCode::Internal,
+                    format!("failed to read profile directory: {err}"),
+                );
+            }
+        };
+        let mut profiles = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("conf") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let (proxy_count, rule_count) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| ProfileDocument::parse(&raw).ok())
+                .and_then(|doc| doc.compile().ok())
+                .map(|compiled| (compiled.proxies.len(), compiled.rules.len()))
+                .unwrap_or((0, 0));
+            profiles.push(ProfileInfo {
+                name: stem.to_owned(),
+                active: stem == active_name,
+                proxy_count,
+                rule_count,
+            });
+        }
+        profiles.sort_by(|a, b| a.name.cmp(&b.name));
+        ControlResponse::Profiles(profiles)
+    }
+
+    async fn handle_switch_profile(&self, name: &str) -> ControlResponse {
+        if !is_safe_profile_name(name) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid profile name '{name}'"),
+            );
+        }
+        let target_path = self.state.profile_dir.join(format!("{name}.conf"));
+        let raw = match tokio::fs::read_to_string(&target_path).await {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return error_resp(
+                    ControlErrorCode::NotFound,
+                    format!("profile '{name}' not found"),
+                );
+            }
+            Err(err) => return error_resp(ControlErrorCode::Internal, err.to_string()),
+        };
+        match self
+            .state
+            .apply_profile(name.to_owned(), target_path, raw)
+            .await
+        {
+            Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
+            Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+        }
+    }
+
+    async fn handle_reload_profile(&self) -> ControlResponse {
+        let (name, path) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (guard.name.clone(), guard.path.clone())
+        };
+        let raw = match tokio::fs::read_to_string(&path).await {
+            Ok(text) => text,
+            Err(err) => return error_resp(ControlErrorCode::Internal, err.to_string()),
+        };
+        match self.state.apply_profile(name, path, raw).await {
+            Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
+            Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+        }
+    }
+
+    async fn handle_save_raw(&self, content: String) -> ControlResponse {
+        let (name, path) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (guard.name.clone(), guard.path.clone())
+        };
+        // Run full CST + semantic + proxy chain + group DAG + rule validation BEFORE overwriting
+        // the on-disk `.conf` so invalid edits never corrupt the saved profile (V001).
+        if let Err(err) = validate_profile_text(&content) {
+            return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
+        }
+        if let Err(err) = atomic_write_private_file(&path, content.as_bytes()) {
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+        match self.state.apply_profile(name, path, content).await {
+            Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
+            Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+        }
+    }
+
+    async fn handle_apply_mutations(
+        &self,
+        mutations: &[velum_control::ConfigMutation],
+    ) -> ControlResponse {
+        let (name, path, mut working_doc) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (guard.name.clone(), guard.path.clone(), guard.doc.clone())
+        };
+        if let Err(err) = apply_config_mutations(&mut working_doc, mutations) {
+            return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
+        }
+        let serialized = working_doc.to_string();
+        if let Err(err) = validate_profile_text(&serialized) {
+            return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
+        }
+        if let Err(err) = atomic_write_private_file(&path, serialized.as_bytes()) {
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+        match self.state.apply_profile(name, path, serialized).await {
+            Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
+            Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+        }
+    }
+
+    async fn handle_telegram_links(
+        &self,
+        regenerate_secret: bool,
+        cover_domain: Option<String>,
+    ) -> ControlResponse {
+        if regenerate_secret {
+            let key_16 = match csprng_16_bytes() {
+                Ok(k) => k,
+                Err(err) => return error_resp(ControlErrorCode::Internal, err.to_string()),
+            };
+            let existing_domain = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .profile
+                .general
+                .mtproto_secret
+                .as_ref()
+                .and_then(|s| s.cover_domain().map(str::to_owned));
+            let domain = cover_domain
+                .or(existing_domain)
+                .unwrap_or_else(|| DEFAULT_MTPROTO_COVER_DOMAIN.to_owned());
+            let secret = match MtProtoSecret::from_ee_parts(key_16, &domain) {
+                Ok(s) => s,
+                Err(err) => return error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+            };
+            let hex = secret.to_hex();
+            let resp = self
+                .handle_apply_mutations(&[velum_control::ConfigMutation::SetGeneralKey {
+                    key: "mtproto-secret".to_owned(),
+                    value: hex.to_string(),
+                }])
+                .await;
+            if let ControlResponse::Error { code, message } = resp {
+                return error_resp(code, message);
+            }
+        }
+
+        let (listen, secret, allow_wifi) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                guard.profile.general.mtproto_listen,
+                guard.profile.general.mtproto_secret.clone(),
+                guard.profile.general.allow_wifi_access,
+            )
+        };
+        let bound_listen = self.state.bound_addrs().await.mtproto.or(listen);
+        let lan_ip = self.state.iface_monitor.current().and_then(|iface| {
+            iface
+                .ipv4
+                .map(IpAddr::V4)
+                .or_else(|| iface.ipv6.map(IpAddr::V6))
+        });
+
+        let links = match (bound_listen, secret.as_ref()) {
+            (Some(addr), Some(sec)) => tg_proxy_links(addr, sec, lan_ip, allow_wifi),
+            _ => Vec::new(),
+        };
+        ControlResponse::TelegramLinks(TelegramLinksResponse {
+            listen: bound_listen.map(|a| a.to_string()),
+            cover_domain: secret
+                .as_ref()
+                .and_then(|s| s.cover_domain().map(str::to_owned)),
+            links,
+        })
+    }
+
+    fn handle_apply_surge_import(
+        &self,
+        profile_name: &str,
+        surge_conf: &str,
+        bauta_tomls: &BTreeMap<String, String>,
+    ) -> ControlResponse {
+        if !is_safe_profile_name(profile_name) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid destination profile name '{profile_name}'"),
+            );
+        }
+        let (doc, report) = match import_surge_profile_with_raw_toml(surge_conf, bauta_tomls) {
+            Ok(pair) => pair,
+            Err(err) => return error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+        };
+        let dest = self.state.profile_dir.join(format!("{profile_name}.conf"));
+        if let Err(err) = atomic_write_private_file(&dest, doc.to_string().as_bytes()) {
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+        ControlResponse::SurgeImportApplied {
+            profile_name: profile_name.to_owned(),
+            report,
+        }
+    }
+
+    async fn handle_dry_run_rule(
+        &self,
+        host: &str,
+        port: u16,
+        protocol: velum_core_types::TransportProtocol,
+        process_name: Option<String>,
+        inbound_port: Option<u16>,
+    ) -> ControlResponse {
+        let trimmed = host.trim();
+        if trimmed.is_empty() || port == 0 {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                "host must be non-empty and port must be in 1..=65535".to_owned(),
+            );
+        }
+        let (target_host, domain_source) = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            (TargetHost::from_ip(ip), None)
+        } else {
+            (
+                TargetHost::from_domain(trimmed.to_ascii_lowercase()),
+                Some(DomainSource::ProxyLiteral),
+            )
+        };
+        let meta = SessionMeta {
+            protocol,
+            inbound: InboundSource::Http,
+            target: TargetAddr::new(target_host, port),
+            domain_source,
+            src_addr: None,
+            process_name: process_name.map(Arc::<str>::from),
+            process_pid: None,
+        };
+        let decision = self
+            .state
+            .router_engine
+            .evaluate(&meta, inbound_port, self.state.dns_resolver.as_ref())
+            .await;
+        let outbound_chain = self
+            .state
+            .policy_lookup
+            .load()
+            .resolve_with_chain(&decision.action)
+            .map(|(_, chain, _)| chain)
+            .unwrap_or_else(|| vec![decision.action.to_string()]);
+
+        ControlResponse::DryRunRule(DryRunRuleResult {
+            action: decision.action.to_string(),
+            rule_summary: decision.attribution.rule_summary.to_string(),
+            rule_index: decision.attribution.rule_index,
+            rule_line: decision.attribution.source_line,
+            rule_set_name: decision.attribution.rule_set_name.map(|s| s.to_string()),
+            rule_set_line: decision.attribution.rule_set_line,
+            eval_micros: decision.attribution.eval_micros,
+            resolved_ip: decision.resolved_ip.map(|ip| ip.to_string()),
+            outbound_chain,
+        })
+    }
+
+    async fn handle_probe_dns(&self, domain: &str, record_type: &str) -> ControlResponse {
+        let engine = self.state.dns_resolver.load();
+        let tier1 = self
+            .state
+            .tier1_upstream
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let tier2 = self
+            .state
+            .tier2_upstream
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let result = run_dns_probe(
+            engine.as_ref(),
+            tier1.as_deref(),
+            tier2.as_deref(),
+            domain,
+            record_type,
+        )
+        .await;
+        {
+            let mut tel = self
+                .state
+                .telemetry
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(rtt) = result.tier1_rtt_ms {
+                tel.tier1_dns_rtt_ms = Some(rtt);
+            }
+            if let Some(rtt) = result.tier2_rtt_ms {
+                tel.tier2_dns_rtt_ms = Some(rtt);
+            }
+        }
+        ControlResponse::DnsProbe(result)
+    }
+}
+
+impl ControlHandler for DaemonControlHandler {
+    fn handle(&self, req: ControlRequest) -> BoxFuture<'_, ControlResponse> {
+        Box::pin(async move { self.dispatch(req).await })
+    }
+}
+
+fn handle_preview_surge_import(
+    surge_conf: &str,
+    bauta_tomls: &BTreeMap<String, String>,
+) -> ControlResponse {
+    match import_surge_profile_with_raw_toml(surge_conf, bauta_tomls) {
+        Ok((doc, report)) => ControlResponse::SurgeImportPreview(SurgeImportPreview {
+            converted_conf: doc.to_string(),
+            report,
+        }),
+        Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+    }
+}
+
+struct OverviewTelemetryCopy {
+    system_proxy_enabled: bool,
+    enhanced_mode_enabled: bool,
+    lockdown_state: LockdownState,
+    utun_interface: Option<String>,
+    pf_anchor_active: bool,
+    tier1_dns_rtt_ms: Option<u64>,
+    tier2_dns_rtt_ms: Option<u64>,
+}
+
+impl crate::engine::RuntimeTelemetry {
+    fn clone_overview_fields(&self) -> OverviewTelemetryCopy {
+        OverviewTelemetryCopy {
+            system_proxy_enabled: self.system_proxy_enabled,
+            enhanced_mode_enabled: self.enhanced_mode_enabled,
+            lockdown_state: self.lockdown_state,
+            utun_interface: self.utun_interface.clone(),
+            pf_anchor_active: self.pf_anchor_active,
+            tier1_dns_rtt_ms: self.tier1_dns_rtt_ms,
+            tier2_dns_rtt_ms: self.tier2_dns_rtt_ms,
+        }
+    }
+}
+
+fn flow_to_connection_snapshot(flow: FlowSnapshot) -> ConnectionSnapshot {
+    ConnectionSnapshot {
+        flow_id: flow.flow_id,
+        active: flow.active,
+        protocol: flow.protocol,
+        inbound: flow.inbound,
+        src_addr: flow.src_addr.map(|a| a.to_string()),
+        process_pid: flow.process_pid,
+        process_name: flow.process_name.map(|s| s.to_string()),
+        process_path: flow.process_path.map(|s| s.to_string()),
+        target_host: format_target_host(&flow.target.host),
+        target_port: flow.target.port,
+        domain_source: flow.domain_source,
+        rule_action: flow.rule_action,
+        rule_summary: flow.rule_summary.to_string(),
+        rule_index: flow.rule_index,
+        rule_line: flow.rule_line,
+        rule_set_name: flow.rule_set_name.map(|s| s.to_string()),
+        rule_set_line: flow.rule_set_line,
+        eval_micros: flow.eval_micros,
+        outbound_chain: flow.outbound_chain,
+        handshake_ms: flow.handshake_ms,
+        rtt_ms: flow.handshake_ms,
+        tx_bytes: flow.tx_bytes,
+        rx_bytes: flow.rx_bytes,
+        started_unix_ms: flow.started_unix_ms,
+        closed_unix_ms: flow.closed_unix_ms,
+    }
+}
+
+fn format_target_host(host: &TargetHost) -> String {
+    match host {
+        TargetHost::Ip(ip) => ip.to_string(),
+        TargetHost::Domain(domain) => domain.to_string(),
+    }
+}
+
+fn proxy_kind_str(cfg: &ProxyConfig) -> &'static str {
+    match cfg {
+        ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => "direct",
+        ProxyConfig::BuiltIn(BuiltInPolicy::Reject) => "reject",
+        ProxyConfig::BuiltIn(BuiltInPolicy::RejectTinygif) => "reject-tinygif",
+        ProxyConfig::BuiltIn(BuiltInPolicy::RejectDrop) => "reject-drop",
+        ProxyConfig::Bauta(_) => "bauta",
+        ProxyConfig::Masque(_) => "masque",
+        ProxyConfig::Shadowsocks(_) => "ss",
+    }
+}
+
+fn proxy_underlying(cfg: &ProxyConfig) -> Option<&str> {
+    match cfg {
+        ProxyConfig::BuiltIn(_) => None,
+        ProxyConfig::Bauta(b) => b.underlying_proxy.as_deref(),
+        ProxyConfig::Masque(m) => m.underlying_proxy.as_deref(),
+        ProxyConfig::Shadowsocks(s) => s.underlying_proxy.as_deref(),
+    }
+}
+
+fn proxy_chips(cfg: &ProxyConfig) -> Vec<String> {
+    let mut chips = Vec::new();
+    match cfg {
+        ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => chips.push("DIRECT".to_owned()),
+        ProxyConfig::BuiltIn(_) => chips.push("REJECT".to_owned()),
+        ProxyConfig::Bauta(b) => {
+            chips.push("bauta".to_owned());
+            if b.fec {
+                chips.push("FEC".to_owned());
+            }
+            if b.ech_config.is_some() {
+                chips.push("ECH".to_owned());
+            }
+            if let Some(alg) = b.ml_dsa_algorithm {
+                chips.push(alg.as_str().to_ascii_uppercase());
+            } else if b.ml_dsa_cert_fingerprint_sha256.is_some() {
+                chips.push("ML-DSA".to_owned());
+            }
+            if b.obfuscation_key.is_some() {
+                chips.push("OBFS".to_owned());
+            }
+        }
+        ProxyConfig::Masque(m) => {
+            chips.push("masque".to_owned());
+            if m.server_cert_fingerprint_sha256.is_some()
+                || m.ml_dsa_cert_fingerprint_sha256.is_some()
+            {
+                chips.push("PINNED".to_owned());
+            }
+        }
+        ProxyConfig::Shadowsocks(s) => {
+            if matches!(
+                s.cipher,
+                velum_config_surge::ShadowsocksCipher::Blake3_2022Aes128Gcm
+                    | velum_config_surge::ShadowsocksCipher::Blake3_2022Aes256Gcm
+                    | velum_config_surge::ShadowsocksCipher::Blake3_2022ChaCha20Poly1305
+            ) {
+                chips.push("SS-2022".to_owned());
+            } else {
+                chips.push("SS".to_owned());
+            }
+            if s.udp_relay {
+                chips.push("UDP".to_owned());
+            }
+        }
+    }
+    chips
+}
+
+fn f64_ms_to_u64(val: f64) -> Option<u64> {
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let rounded = val.round();
+    // Safe integer formatting parse avoids `as` narrowing (workspace clippy::as_conversions = deny).
+    format!("{rounded:.0}").parse::<u64>().ok()
+}
+
+fn is_safe_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && Path::new(name).components().count() == 1
+}
+
+/// Reads 16 cryptographically secure random bytes from `/dev/urandom` without `unsafe`.
+pub(crate) fn csprng_16_bytes() -> std::io::Result<[u8; 16]> {
+    let mut file = std::fs::File::open("/dev/urandom")?;
+    let mut buf = [0u8; 16];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn error_resp(code: ControlErrorCode, message: String) -> ControlResponse {
+    ControlResponse::Error { code, message }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `tracing_subscriber::Layer` capturing daemon log events directly into
+/// [`velum_control::RedactedLogBuffer`] with automatic secret scrubbing (V001).
+pub struct RedactedLogLayer {
+    buffer: Arc<velum_control::RedactedLogBuffer>,
+}
+
+impl RedactedLogLayer {
+    /// Creates a new tracing layer writing into `buffer`.
+    #[must_use]
+    pub fn new(buffer: Arc<velum_control::RedactedLogBuffer>) -> Self {
+        Self { buffer }
+    }
+}
+
+struct MessageVisitor {
+    message: String,
+}
+
+impl tracing::field::Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            if self.message.is_empty() {
+                self.message = format!("{value:?}");
+            } else {
+                self.message = format!("{value:?} {}", self.message);
+            }
+        } else {
+            if !self.message.is_empty() {
+                self.message.push(' ');
+            }
+            self.message
+                .push_str(&format!("{}={value:?}", field.name()));
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            if self.message.is_empty() {
+                self.message = value.to_owned();
+            } else {
+                self.message = format!("{value} {}", self.message);
+            }
+        } else {
+            if !self.message.is_empty() {
+                self.message.push(' ');
+            }
+            self.message.push_str(&format!("{}={value}", field.name()));
+        }
+    }
+}
+
+impl<S> tracing_subscriber::Layer<S> for RedactedLogLayer
+where
+    S: tracing::Subscriber,
+{
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let meta = event.metadata();
+        let level = match *meta.level() {
+            tracing::Level::ERROR => LogLevel::Error,
+            tracing::Level::WARN => LogLevel::Warn,
+            tracing::Level::INFO => LogLevel::Info,
+            tracing::Level::DEBUG => LogLevel::Debug,
+            tracing::Level::TRACE => LogLevel::Trace,
+        };
+        let mut visitor = MessageVisitor {
+            message: String::new(),
+        };
+        event.record(&mut visitor);
+        let _ = self
+            .buffer
+            .push(level, meta.target().to_owned(), &visitor.message);
+    }
+}
+
+/// Ensures unused-import cleanliness for `VelumProfile` re-use.
+#[allow(dead_code)]
+fn _assert_profile_view_uses_profile(p: &VelumProfile) -> ProfileView {
+    ProfileView::from_profile(p)
+}

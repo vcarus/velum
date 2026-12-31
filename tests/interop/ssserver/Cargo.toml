@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "velum-interop-ssserver"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT"
+description = "Standalone official shadowsocks-rust server runner for Velum cross-stack interop tests"
+publish = false
+
+[dependencies]
+shadowsocks-service = { version = "1.25", default-features = false, features = [
+    "server",
+    "aead-cipher",
+    "aead-cipher-2022",
+    "aead-cipher-2022-extra",
+] }
+tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "signal"] }

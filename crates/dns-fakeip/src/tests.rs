@@ -1503,3 +1503,83 @@ async fn audit_p2_1_p2_3_p2_4_qr_id_checks_ipv6_split_patterns_and_udp_binder() 
     assert!(doq_binder_calls.load(Ordering::SeqCst) >= 1);
     let _ = stop_tx.send(());
 }
+
+#[tokio::test]
+async fn plain_dns_upstream_invokes_tcp_binder_on_tc_fallback() {
+    use tokio::net::TcpSocket;
+
+    let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind tcp");
+    let shared_port = tcp_listener.local_addr().expect("tcp addr").port();
+    let udp_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, shared_port))
+        .await
+        .expect("bind matching udp port");
+    let fallback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), shared_port);
+
+    let udp_srv = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        let (n, peer) = udp_sock.recv_from(&mut buf).await.expect("udp recv");
+        let query = DnsMessage::parse(&buf[..n]).expect("parse");
+        let mut resp = DnsMessage::build_response_for(&query, ResponseCode::NoError, Vec::new());
+        resp.header.tc = true;
+        let wire = resp.encode().expect("encode tc");
+        udp_sock.send_to(&wire, peer).await.expect("udp send tc");
+    });
+
+    let tcp_srv = tokio::spawn(async move {
+        let (mut stream, _) = tcp_listener.accept().await.expect("tcp accept");
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).await.expect("read len");
+        let qlen = usize::from(u16::from_be_bytes(len_buf));
+        let mut qbuf = vec![0u8; qlen];
+        stream.read_exact(&mut qbuf).await.expect("read q");
+        let query = DnsMessage::parse(&qbuf).expect("parse tcp q");
+        let ans = DnsRecord {
+            name: query.questions[0].name.clone(),
+            rtype: RecordType::A,
+            rclass: CLASS_IN,
+            ttl: 60,
+            rdata: DnsRdata::A(Ipv4Addr::new(203, 0, 113, 12)),
+        };
+        let resp = DnsMessage::build_response_for(&query, ResponseCode::NoError, vec![ans])
+            .encode()
+            .expect("encode tcp resp");
+        let rlen = u16::try_from(resp.len()).expect("u16");
+        stream
+            .write_all(&rlen.to_be_bytes())
+            .await
+            .expect("write rlen");
+        stream.write_all(&resp).await.expect("write resp");
+    });
+
+    let tcp_binder_calls = Arc::new(AtomicUsize::new(0));
+    let tcp_binder_ref = Arc::clone(&tcp_binder_calls);
+    let plain = PlainDnsUpstream::new(fallback_addr)
+        .with_timeout(Duration::from_secs(2))
+        .with_tcp_binder(Arc::new(move |server_addr| {
+            assert_eq!(server_addr, fallback_addr);
+            tcp_binder_ref.fetch_add(1, Ordering::SeqCst);
+            if server_addr.is_ipv6() {
+                TcpSocket::new_v6()
+            } else {
+                TcpSocket::new_v4()
+            }
+        }));
+
+    let q = DnsMessage::build_query(0x3131, "tc-binder.example.com", RecordType::A)
+        .expect("q")
+        .encode()
+        .expect("enc");
+    let resp = DnsMessage::parse(&plain.exchange(&q).await.expect("tcp fallback exchange"))
+        .expect("parse fallback resp");
+    assert_eq!(resp.header.id, 0x3131);
+    assert_eq!(
+        resp.extract_ips(),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 12))]
+    );
+    assert_eq!(tcp_binder_calls.load(Ordering::SeqCst), 1);
+
+    udp_srv.await.expect("udp join");
+    tcp_srv.await.expect("tcp join");
+}

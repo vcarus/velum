@@ -110,7 +110,7 @@ impl ResourceCache {
         meta: &CachedResourceMeta,
     ) -> Result<(), FetchError> {
         let (bin_path, meta_path) = self.entry_paths(key)?;
-        fs::create_dir_all(&self.dir).await?;
+        create_private_dir_all(&self.dir).await?;
         let meta_json = serde_json::to_vec_pretty(meta)?;
         // Write payload before metadata so readers never see metadata pointing at a missing body.
         atomic_write(&self.dir, &bin_path, key, body).await?;
@@ -256,6 +256,27 @@ fn validate_cache_key(key: &str) -> Result<(), FetchError> {
     Ok(())
 }
 
+#[cfg(unix)]
+async fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(dir).await
+}
+
+#[cfg(not(unix))]
+async fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir).await
+}
+
+async fn open_private_temp_file(path: &Path) -> io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    // Restrict cached subscription bodies and metadata URLs to owner-only access (`0o600`, V001).
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path).await
+}
+
 async fn atomic_write(
     dir: &Path,
     dest: &Path,
@@ -265,11 +286,7 @@ async fn atomic_write(
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!(".{key}.{}.{seq}.tmp", std::process::id()));
     let write_res = async {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .await?;
+        let mut file = open_private_temp_file(&tmp_path).await?;
         file.write_all(contents).await?;
         file.sync_all().await?;
         drop(file);

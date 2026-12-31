@@ -136,12 +136,52 @@ fn check_text_chars(label: &str, text: &str, violations: &mut Vec<String>) {
     }
 }
 
+fn without_go_sum_checksum(line: &[u8]) -> &[u8] {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return line;
+    };
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    let mut fields = text.split(' ');
+    let (Some(module), Some(version), Some(checksum), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return line;
+    };
+    let is_hash = checksum.strip_prefix("h1:").is_some_and(|hash| {
+        hash.len() == 44
+            && hash.ends_with('=')
+            && hash.as_bytes()[..43]
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    });
+    if is_hash && !module.is_empty() && !version.is_empty() {
+        &line[..module.len() + 1 + version.len()]
+    } else {
+        line
+    }
+}
+
 fn check_patterns(
     label: &str,
     bytes: &[u8],
     patterns_lower: &[Vec<u8>],
     violations: &mut Vec<String>,
 ) {
+    let is_go_sum = Path::new(label).file_name() == Some("go.sum".as_ref());
+    if is_go_sum {
+        for (idx, raw_line) in bytes.split(|&b| b == b'\n').enumerate() {
+            let stripped = without_go_sum_checksum(raw_line);
+            for (pat_idx, needle) in patterns_lower.iter().enumerate() {
+                if contains_ascii_case_insensitive(stripped, needle) {
+                    violations.push(format!(
+                        "{label}:{} matches redacted scrub pattern #{pat_idx}",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+        return;
+    }
     for (pat_idx, needle) in patterns_lower.iter().enumerate() {
         if contains_ascii_case_insensitive(bytes, needle) {
             // Never print the literal itself: CI logs are public.

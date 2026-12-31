@@ -17,7 +17,7 @@ pub const DEFAULT_DNS_LISTEN_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(19
 
 pub use doq::{
     DEFAULT_DNS_TIMEOUT, DOQ_ALPN, DnsUpstream, DnsUpstreamError, DoqClient, MAX_DNS_MESSAGE_BYTES,
-    PlainDnsUpstream, UdpSocketBinder, default_doq_tls_config,
+    PlainDnsUpstream, TcpSocketBinder, UdpSocketBinder, default_doq_tls_config,
 };
 pub use engine::{
     DnsEngine, DnsEngineConfig, MAX_CONCURRENT_DNS_SERVE, PreMatchRejectFn, is_canary_domain,

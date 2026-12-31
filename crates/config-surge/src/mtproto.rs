@@ -14,8 +14,8 @@ use crate::error::ConfigError;
 /// Fixed 16-byte MTProto secret key length.
 const MTPROTO_KEY_LEN: usize = 16;
 
-/// Maximum length of a DNS hostname per RFC 1035.
-const MAX_COVER_DOMAIN_LEN: usize = 253;
+/// Maximum cover-domain length accepted by TDLib `ProxySecret::MAX_DOMAIN_LENGTH` (182 bytes).
+const MAX_COVER_DOMAIN_LEN: usize = 182;
 
 /// Prefix byte selecting padded intermediate `obfuscated2` framing.
 const PADDED_DD_PREFIX: u8 = 0xdd;
@@ -267,7 +267,7 @@ fn decode_base64_any(s: &str) -> Option<Vec<u8>> {
 fn validate_cover_domain(domain: &str) -> Result<(), ConfigError> {
     if domain.is_empty() || domain.len() > MAX_COVER_DOMAIN_LEN {
         return Err(ConfigError::new(
-            "mtproto-secret ee cover domain must be 1..=253 bytes",
+            "mtproto-secret ee cover domain must be 1..=182 bytes",
         ));
     }
     if !domain.is_ascii() {

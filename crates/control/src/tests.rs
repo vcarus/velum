@@ -1,0 +1,764 @@
+//! Integration and unit tests for `velum-control`: Unix socket RPC round-trip, peer verifier
+//! enforcement, frame size caps, lossless CST mutations, secret-redacted `ProfileView`, and
+//! `RedactedLogBuffer` scrubbing (V001).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
+use velum_config_surge::{ProfileDocument, ProxyGroupKind, import_surge_profile_with_raw_toml};
+use velum_core_types::{BoxFuture, DomainSource, InboundSource, TransportProtocol};
+
+use crate::client::ControlClient;
+use crate::logs::{LogLevel, MAX_LOG_ENTRIES, RedactedLogBuffer, redact_secrets, redact_url_token};
+use crate::rpc::{ControlHandler, MAX_CONTROL_FRAME_BYTES, RpcError, read_frame, write_frame};
+use crate::schema::{
+    ConfigMutation, ConnectionFilter, ConnectionSnapshot, ControlErrorCode, ControlRequest,
+    ControlResponse, DiagnosticsBundle, DnsProbeResult, DryRunRuleResult, ExternalResourceKind,
+    ExternalResourceStatus, GroupMemberStatus, LatencyProbeResult, LockdownState, OverviewSnapshot,
+    PoliciesSnapshot, PolicyCard, ProfileInfo, ProfileView, ProxyGroupCard, SurgeImportPreview,
+    TelegramLinksResponse, TrafficTotals, apply_config_mutations,
+};
+use crate::server::{PeerVerifier, serve_control_stream, serve_unix_socket};
+
+struct MockControlHandler {
+    calls: AtomicUsize,
+    logs: RedactedLogBuffer,
+}
+
+impl MockControlHandler {
+    fn new() -> Self {
+        let logs = RedactedLogBuffer::new();
+        logs.push(
+            LogLevel::Info,
+            "engine",
+            "started with password=supersecretvalue and obfuscation-key=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=",
+        );
+        Self {
+            calls: AtomicUsize::new(0),
+            logs,
+        }
+    }
+}
+
+impl ControlHandler for MockControlHandler {
+    fn handle(&self, req: ControlRequest) -> BoxFuture<'_, ControlResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            match req {
+                ControlRequest::Ping => ControlResponse::Pong {
+                    daemon_version: "0.1.0-test".to_owned(),
+                },
+                ControlRequest::GetOverview => ControlResponse::Overview(sample_overview()),
+                ControlRequest::SetSystemProxy { .. }
+                | ControlRequest::SetEnhancedMode { .. }
+                | ControlRequest::SetLockdown { .. }
+                | ControlRequest::TriggerCaptiveBypass { .. }
+                | ControlRequest::SelectGroupMember { .. }
+                | ControlRequest::SwitchProfile { .. } => ControlResponse::Ok,
+                ControlRequest::ListPolicies => ControlResponse::Policies(PoliciesSnapshot {
+                    groups: vec![ProxyGroupCard {
+                        name: "SMART".to_owned(),
+                        kind: ProxyGroupKind::Smart,
+                        hidden: false,
+                        selected: Some("EdgeBauta".to_owned()),
+                        members: vec![GroupMemberStatus {
+                            name: "EdgeBauta".to_owned(),
+                            protocol_chips: vec!["bauta".to_owned(), "FEC".to_owned()],
+                            underlying_proxy: Some("RelayHK".to_owned()),
+                            tcp_rtt_ms: Some(42),
+                            udp_rtt_ms: Some(45),
+                            ewma_score_ms: Some(43),
+                            in_cooldown: false,
+                        }],
+                    }],
+                    proxies: vec![PolicyCard {
+                        name: "EdgeBauta".to_owned(),
+                        kind: "bauta".to_owned(),
+                        protocol_chips: vec!["bauta".to_owned(), "FEC".to_owned()],
+                        underlying_proxy: Some("RelayHK".to_owned()),
+                        supports_udp: true,
+                        tcp_rtt_ms: Some(42),
+                        udp_rtt_ms: Some(45),
+                    }],
+                }),
+                ControlRequest::TestPolicyLatency { policy, udp } => {
+                    ControlResponse::LatencyResults(vec![LatencyProbeResult {
+                        policy,
+                        tcp_rtt_ms: if udp { None } else { Some(38) },
+                        udp_rtt_ms: if udp { Some(41) } else { None },
+                        error: None,
+                    }])
+                }
+                ControlRequest::TestGroupLatency { group, .. } => {
+                    ControlResponse::LatencyResults(vec![LatencyProbeResult {
+                        policy: format!("{group}/member1"),
+                        tcp_rtt_ms: Some(25),
+                        udp_rtt_ms: None,
+                        error: None,
+                    }])
+                }
+                ControlRequest::ListConnections { .. } => {
+                    ControlResponse::Connections(vec![ConnectionSnapshot {
+                        flow_id: 7,
+                        active: true,
+                        protocol: TransportProtocol::Tcp,
+                        inbound: InboundSource::MtProto { dc: 2 },
+                        src_addr: Some("127.0.0.1:51000".to_owned()),
+                        process_pid: Some(4242),
+                        process_name: Some("Telegram".to_owned()),
+                        process_path: Some("/Applications/Telegram.app".to_owned()),
+                        target_host: "192.0.2.51".to_owned(),
+                        target_port: 443,
+                        domain_source: Some(DomainSource::FakeIp),
+                        rule_action: "SMART".to_owned(),
+                        rule_summary: "FINAL,SMART".to_owned(),
+                        rule_index: 3,
+                        rule_line: 12,
+                        rule_set_name: Some("telegram".to_owned()),
+                        rule_set_line: Some(4),
+                        eval_micros: 14,
+                        outbound_chain: vec!["SMART".to_owned(), "EdgeBauta".to_owned()],
+                        handshake_ms: Some(22),
+                        rtt_ms: Some(40),
+                        tx_bytes: 1024,
+                        rx_bytes: 4096,
+                        started_unix_ms: 1_700_000_000_000,
+                        closed_unix_ms: None,
+                    }])
+                }
+                ControlRequest::KillConnection { .. } | ControlRequest::DrainPolicy { .. } => {
+                    ControlResponse::Killed { count: 1 }
+                }
+                ControlRequest::ListProfiles => ControlResponse::Profiles(vec![ProfileInfo {
+                    name: "default".to_owned(),
+                    active: true,
+                    proxy_count: 2,
+                    rule_count: 5,
+                }]),
+                ControlRequest::GetRawProfile => ControlResponse::RawProfile {
+                    name: "default".to_owned(),
+                    content: sample_profile_conf().to_owned(),
+                },
+                ControlRequest::ReloadProfile
+                | ControlRequest::GetCompiledProfile
+                | ControlRequest::SaveRawProfile { .. } => {
+                    let doc = ProfileDocument::parse(sample_profile_conf()).expect("parse");
+                    let compiled = doc.compile().expect("compile");
+                    ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled))
+                }
+                ControlRequest::ApplyConfigMutations { mutations } => {
+                    let mut doc = ProfileDocument::parse(sample_profile_conf()).expect("parse");
+                    match apply_config_mutations(&mut doc, &mutations) {
+                        Ok(()) => match doc.compile() {
+                            Ok(compiled) => {
+                                ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled))
+                            }
+                            Err(err) => ControlResponse::Error {
+                                code: ControlErrorCode::InvalidRequest,
+                                message: err.to_string(),
+                            },
+                        },
+                        Err(err) => ControlResponse::Error {
+                            code: ControlErrorCode::InvalidRequest,
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                ControlRequest::GetTelegramLinks { cover_domain, .. } => {
+                    ControlResponse::TelegramLinks(TelegramLinksResponse {
+                        listen: Some("127.0.0.1:1090".to_owned()),
+                        cover_domain,
+                        links: vec![
+                            "tg://proxy?server=127.0.0.1&port=1090&secret=00112233445566778899aabbccddeeff"
+                                .to_owned(),
+                        ],
+                    })
+                }
+                ControlRequest::PreviewSurgeImport {
+                    surge_conf,
+                    bauta_tomls,
+                } => match import_surge_profile_with_raw_toml(&surge_conf, &bauta_tomls) {
+                    Ok((doc, report)) => ControlResponse::SurgeImportPreview(SurgeImportPreview {
+                        converted_conf: doc.to_string(),
+                        report,
+                    }),
+                    Err(err) => ControlResponse::Error {
+                        code: ControlErrorCode::InvalidRequest,
+                        message: err.to_string(),
+                    },
+                },
+                ControlRequest::ApplySurgeImport {
+                    profile_name,
+                    surge_conf,
+                    bauta_tomls,
+                } => match import_surge_profile_with_raw_toml(&surge_conf, &bauta_tomls) {
+                    Ok((_doc, report)) => ControlResponse::SurgeImportApplied {
+                        profile_name,
+                        report,
+                    },
+                    Err(err) => ControlResponse::Error {
+                        code: ControlErrorCode::InvalidRequest,
+                        message: err.to_string(),
+                    },
+                },
+                ControlRequest::ListExternalResources
+                | ControlRequest::RefreshExternalResources { .. } => {
+                    ControlResponse::ExternalResources(vec![ExternalResourceStatus {
+                        name: "reject-list".to_owned(),
+                        kind: ExternalResourceKind::RuleSet,
+                        url_redacted: "https://example.com/[REDACTED]".to_owned(),
+                        entry_count: 120,
+                        fetched_unix_secs: Some(1_700_000_000),
+                        etag: Some("\"v1\"".to_owned()),
+                    }])
+                }
+                ControlRequest::DryRunRule { host, .. } => {
+                    ControlResponse::DryRunRule(DryRunRuleResult {
+                        action: "SMART".to_owned(),
+                        rule_summary: format!("DOMAIN,{host},SMART"),
+                        rule_index: 0,
+                        rule_line: 10,
+                        rule_set_name: None,
+                        rule_set_line: None,
+                        eval_micros: 8,
+                        resolved_ip: Some("192.0.2.1".to_owned()),
+                        outbound_chain: vec!["SMART".to_owned(), "EdgeBauta".to_owned()],
+                    })
+                }
+                ControlRequest::ProbeDns {
+                    domain,
+                    record_type,
+                } => ControlResponse::DnsProbe(DnsProbeResult {
+                    domain,
+                    record_type,
+                    fake_ip: Some("198.18.0.12".to_owned()),
+                    tier1_ips: vec!["192.0.2.10".to_owned()],
+                    tier1_rtt_ms: Some(12),
+                    tier1_error: None,
+                    tier2_ips: vec!["198.51.100.20".to_owned()],
+                    tier2_rtt_ms: Some(48),
+                    tier2_error: None,
+                }),
+                ControlRequest::QueryLogs {
+                    min_level,
+                    subsystem,
+                    after_seq,
+                    limit,
+                } => {
+                    let level = min_level.as_deref().and_then(LogLevel::parse);
+                    let entries = self.logs.query(level, subsystem.as_deref(), after_seq, limit);
+                    ControlResponse::Logs(entries)
+                }
+                ControlRequest::ExportDiagnosticsBundle => {
+                    ControlResponse::DiagnosticsBundle(DiagnosticsBundle {
+                        generated_unix_secs: 1_700_000_100,
+                        overview: sample_overview(),
+                        profile_warnings: Vec::new(),
+                        external_resources: Vec::new(),
+                        recent_logs: self.logs.query(None, None, None, 50),
+                    })
+                }
+            }
+        })
+    }
+}
+
+fn sample_overview() -> OverviewSnapshot {
+    OverviewSnapshot {
+        daemon_version: "0.1.0-test".to_owned(),
+        uptime_secs: 120,
+        active_profile: "default".to_owned(),
+        system_proxy_enabled: true,
+        enhanced_mode_enabled: true,
+        lockdown_state: LockdownState::ArmedLockdown,
+        primary_interface: Some("en0".to_owned()),
+        utun_interface: Some("utun4".to_owned()),
+        utun_mtu: Some(4064),
+        upload_bps: 1024,
+        download_bps: 8192,
+        sparkline_up_bps: vec![512, 1024],
+        sparkline_down_bps: vec![4096, 8192],
+        active_tcp_flows: 3,
+        active_udp_flows: 1,
+        traffic_totals: TrafficTotals {
+            direct_tx: 100,
+            direct_rx: 200,
+            proxy_tx: 300,
+            proxy_rx: 400,
+            rejected_flows: 2,
+            tcp_tx: 350,
+            tcp_rx: 550,
+            udp_tx: 50,
+            udp_rx: 50,
+            dns_queries: 15,
+        },
+        tier1_dns_rtt_ms: Some(11),
+        tier2_dns_rtt_ms: Some(44),
+        pf_anchor_active: true,
+        clock_skew_warning: None,
+    }
+}
+
+fn sample_profile_conf() -> &'static str {
+    concat!(
+        "# Top profile comment\n",
+        "[General]\n",
+        "http-listen = 127.0.0.1:6152 # local http\n",
+        "socks5-listen = 127.0.0.1:6153\n",
+        "mtproto-listen = 127.0.0.1:1090\n",
+        "mtproto-secret = ee00112233445566778899aabbccddeeff6578616d706c652e636f6d\n",
+        "vif-lockdown = true\n",
+        "udp-policy-not-supported-behaviour = REJECT\n",
+        "\n",
+        "[Proxy]\n",
+        "# Core proxies\n",
+        "RelayHK = ss, 192.0.2.10, 443, encrypt-method=aes-256-gcm, password=secret-ss-pass, udp-relay=true # relay comment\n",
+        "EdgeBauta = bauta, 198.51.100.20, 443, username=alice, password=secret-bauta-pass, sni=volto.example.com, server-cert-fingerprint-sha256=00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF, obfuscation-key=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=, fec=true, underlying-proxy=RelayHK\n",
+        "\n",
+        "[Proxy Group]\n",
+        "SMART = smart, EdgeBauta, RelayHK, policy-path=https://example.com/sub?token=supersecret123, hidden=false # smart comment\n",
+        "\n",
+        "[Host]\n",
+        "local.example.com = 127.0.0.1\n",
+        "\n",
+        "[Rule]\n",
+        "# Rule comment\n",
+        "DOMAIN,ads.example.com,REJECT # block ads\n",
+        "DOMAIN-SUFFIX,example.org,DIRECT\n",
+        "FINAL,SMART\n",
+    )
+}
+
+#[tokio::test]
+async fn unix_socket_rpc_round_trip_and_peer_verifier() {
+    let dir = std::env::temp_dir().join(format!("velum-control-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let sock_path = dir.join("control.sock");
+    let _ = std::fs::remove_file(&sock_path);
+
+    let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind unix");
+    let handler = Arc::new(MockControlHandler::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handler_obj: Arc<dyn ControlHandler> = handler.clone();
+    let server = tokio::spawn(serve_unix_socket(listener, handler_obj, None, shutdown_rx));
+
+    let mut client = ControlClient::connect_unix(&sock_path)
+        .await
+        .expect("connect unix");
+
+    assert_eq!(
+        client.request(ControlRequest::Ping).await.expect("ping"),
+        ControlResponse::Pong {
+            daemon_version: "0.1.0-test".to_owned(),
+        }
+    );
+
+    let overview = client
+        .request(ControlRequest::GetOverview)
+        .await
+        .expect("overview");
+    assert!(matches!(overview, ControlResponse::Overview(o) if o.pf_anchor_active));
+
+    let policies = client
+        .request(ControlRequest::ListPolicies)
+        .await
+        .expect("policies");
+    assert!(matches!(policies, ControlResponse::Policies(p) if p.groups.len() == 1));
+
+    let conns = client
+        .request(ControlRequest::ListConnections {
+            filter: ConnectionFilter {
+                query: None,
+                active_only: true,
+                policy: Some("SMART".to_owned()),
+            },
+        })
+        .await
+        .expect("conns");
+    assert!(matches!(conns, ControlResponse::Connections(c) if c.len() == 1));
+
+    let dry_run = client
+        .request(ControlRequest::DryRunRule {
+            host: "example.com".to_owned(),
+            port: 443,
+            protocol: TransportProtocol::Tcp,
+            process_name: Some("curl".to_owned()),
+            inbound_port: Some(6152),
+        })
+        .await
+        .expect("dry run");
+    assert!(matches!(dry_run, ControlResponse::DryRunRule(r) if r.action == "SMART"));
+
+    let dns_probe = client
+        .request(ControlRequest::ProbeDns {
+            domain: "example.com".to_owned(),
+            record_type: "A".to_owned(),
+        })
+        .await
+        .expect("probe dns");
+    assert!(matches!(dns_probe, ControlResponse::DnsProbe(p) if p.fake_ip.is_some()));
+
+    let logs = client
+        .request(ControlRequest::QueryLogs {
+            min_level: Some("info".to_owned()),
+            subsystem: Some("engine".to_owned()),
+            after_seq: None,
+            limit: 10,
+        })
+        .await
+        .expect("logs");
+    if let ControlResponse::Logs(entries) = logs {
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].message.contains("supersecretvalue"));
+        assert!(!entries[0].message.contains("QUFBQUFB"));
+    } else {
+        panic!("expected Logs response");
+    }
+
+    let bundle = client
+        .request(ControlRequest::ExportDiagnosticsBundle)
+        .await
+        .expect("bundle");
+    assert!(matches!(bundle, ControlResponse::DiagnosticsBundle(_)));
+
+    let preview = client
+        .request(ControlRequest::PreviewSurgeImport {
+            surge_conf: sample_profile_conf().to_owned(),
+            bauta_tomls: BTreeMap::new(),
+        })
+        .await
+        .expect("preview");
+    assert!(matches!(preview, ControlResponse::SurgeImportPreview(_)));
+
+    let _ = shutdown_tx.send(true);
+    server.await.expect("join").expect("serve ok");
+    let _ = std::fs::remove_file(&sock_path);
+
+    // Verify PeerVerifier rejects unauthorized clients BEFORE invoking ControlHandler.
+    let sock_denied = dir.join("denied.sock");
+    let _ = std::fs::remove_file(&sock_denied);
+    let denied_listener = tokio::net::UnixListener::bind(&sock_denied).expect("bind denied");
+    let denied_handler = Arc::new(MockControlHandler::new());
+    let (tx2, rx2) = watch::channel(false);
+    let reject_all: PeerVerifier = Arc::new(|_stream| Err("invalid CDHash".to_owned()));
+    let denied_obj: Arc<dyn ControlHandler> = denied_handler.clone();
+    let denied_srv = tokio::spawn(serve_unix_socket(
+        denied_listener,
+        denied_obj,
+        Some(reject_all),
+        rx2,
+    ));
+
+    let mut denied_client = ControlClient::connect_unix(&sock_denied)
+        .await
+        .expect("connect denied");
+    let err = denied_client.request(ControlRequest::Ping).await;
+    assert!(err.is_err());
+    assert_eq!(denied_handler.calls.load(Ordering::SeqCst), 0);
+
+    let _ = tx2.send(true);
+    denied_srv.await.expect("join denied").expect("serve ok");
+    let _ = std::fs::remove_file(&sock_denied);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+#[tokio::test]
+async fn frame_size_cap_empty_frame_and_clean_eof() {
+    // 1. Oversized frame header (> 4 MiB) is rejected without allocating the body.
+    let (mut client_w, mut server_r) = tokio::io::duplex(64);
+    let oversize = u32::try_from(MAX_CONTROL_FRAME_BYTES + 1).expect("u32");
+    client_w
+        .write_all(&oversize.to_be_bytes())
+        .await
+        .expect("write len");
+    let err = read_frame::<_, ControlRequest>(&mut server_r).await;
+    assert!(matches!(err, Err(RpcError::FrameTooLarge { .. })));
+
+    // 2. Zero-length frame header is rejected as FrameEmpty.
+    let (mut client_w2, mut server_r2) = tokio::io::duplex(64);
+    client_w2
+        .write_all(&0u32.to_be_bytes())
+        .await
+        .expect("write 0");
+    let err2 = read_frame::<_, ControlRequest>(&mut server_r2).await;
+    assert!(matches!(err2, Err(RpcError::FrameEmpty)));
+
+    // 3. Clean EOF returns Ok(None).
+    let (client_w3, mut server_r3) = tokio::io::duplex(64);
+    drop(client_w3);
+    let eof = read_frame::<_, ControlRequest>(&mut server_r3)
+        .await
+        .expect("clean eof");
+    assert!(eof.is_none());
+
+    // 4. In-memory transport-agnostic stream round-trip via serve_control_stream.
+    let (c_end, s_end) = tokio::io::duplex(64 * 1024);
+    let handler = Arc::new(MockControlHandler::new());
+    let srv = tokio::spawn(serve_control_stream(s_end, handler));
+    let mut client = ControlClient::new(c_end);
+    let resp = client.request(ControlRequest::Ping).await.expect("ping");
+    assert!(matches!(resp, ControlResponse::Pong { .. }));
+    drop(client);
+    srv.await.expect("join").expect("clean stream close");
+
+    // 5. write_frame + read_frame round-trip.
+    let (mut w, mut r) = tokio::io::duplex(1024);
+    write_frame(
+        &mut w,
+        &ControlRequest::TriggerCaptiveBypass { duration_secs: 180 },
+    )
+    .await
+    .expect("write");
+    let decoded: ControlRequest = read_frame(&mut r).await.expect("read").expect("some");
+    assert_eq!(
+        decoded,
+        ControlRequest::TriggerCaptiveBypass { duration_secs: 180 }
+    );
+}
+
+#[test]
+fn cst_mutations_preserve_comments_and_profile_view_redacts_all_secrets() {
+    let mut doc = ProfileDocument::parse(sample_profile_conf()).expect("parse");
+
+    let mutations = vec![
+        ConfigMutation::SetGeneralKey {
+            key: "http-listen".to_owned(),
+            value: "127.0.0.1:7890".to_owned(),
+        },
+        ConfigMutation::SetGeneralKey {
+            key: "ipv6".to_owned(),
+            value: "true".to_owned(),
+        },
+        ConfigMutation::RemoveGeneralKey {
+            key: "socks5-listen".to_owned(),
+        },
+        ConfigMutation::UpsertProxy {
+            name: "DirectAlias".to_owned(),
+            spec_rhs: "direct".to_owned(),
+        },
+        ConfigMutation::ReorderProxies {
+            ordered_names: vec!["EdgeBauta".to_owned(), "RelayHK".to_owned()],
+        },
+        ConfigMutation::UpsertProxyGroup {
+            name: "Manual".to_owned(),
+            spec_rhs: "select, EdgeBauta, DIRECT".to_owned(),
+        },
+        ConfigMutation::SetProxyGroupMembers {
+            group: "SMART".to_owned(),
+            members: vec!["RelayHK".to_owned(), "EdgeBauta".to_owned()],
+        },
+        ConfigMutation::ReorderProxyGroups {
+            ordered_names: vec!["Manual".to_owned(), "SMART".to_owned()],
+        },
+        ConfigMutation::InsertRule {
+            index: 1,
+            rule_line: "DOMAIN,new.example.com,SMART".to_owned(),
+        },
+        ConfigMutation::SetRuleEnabled {
+            index: 0,
+            enabled: false,
+        },
+        ConfigMutation::UpdateRule {
+            index: 2,
+            rule_line: "DOMAIN-SUFFIX,example.net,DIRECT".to_owned(),
+        },
+        ConfigMutation::ReorderRules {
+            permutation: vec![1, 0, 2, 3],
+        },
+        ConfigMutation::UpsertHost {
+            host: "api.example.com".to_owned(),
+            value: "192.0.2.99".to_owned(),
+        },
+        ConfigMutation::RemoveHost {
+            host: "local.example.com".to_owned(),
+        },
+        ConfigMutation::RemoveProxy {
+            name: "DirectAlias".to_owned(),
+        },
+        ConfigMutation::RemoveProxyGroup {
+            name: "Manual".to_owned(),
+        },
+        ConfigMutation::RemoveRule { index: 1 },
+    ];
+
+    apply_config_mutations(&mut doc, &mutations).expect("apply all 16 mutation kinds");
+
+    let rendered = doc.to_string();
+    assert!(rendered.contains("# Top profile comment"));
+    assert!(rendered.contains("http-listen = 127.0.0.1:7890 # local http"));
+    assert!(rendered.contains("# relay comment"));
+    assert!(rendered.contains("# smart comment"));
+    assert!(rendered.contains("# Rule comment"));
+    assert!(rendered.contains("api.example.com = 192.0.2.99"));
+    assert!(!rendered.contains("local.example.com"));
+
+    // Compile and project into redacted ProfileView; verify zero secret leakage in JSON output.
+    let compiled = doc.compile().expect("compile mutated doc");
+    let view = ProfileView::from_profile(&compiled);
+    let json = serde_json::to_string(&view).expect("serialize view");
+
+    assert!(view.general.mtproto_secret_configured);
+    assert_eq!(
+        view.general.mtproto_cover_domain.as_deref(),
+        Some("example.com")
+    );
+    assert!(!json.contains("secret-ss-pass"));
+    assert!(!json.contains("secret-bauta-pass"));
+    assert!(!json.contains("QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="));
+    assert!(!json.contains("00112233445566778899aabbccddeeff"));
+    assert!(!json.contains("supersecret123"));
+    assert!(json.contains("https://example.com/[REDACTED]"));
+}
+
+#[test]
+fn redacted_log_buffer_scrubs_secrets_and_enforces_2048_cap() {
+    let raw = concat!(
+        "dial failed password=my-pass-123, ",
+        "obfuscation-key=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=, ",
+        "mtproto-secret = ee00112233445566778899aabbccddeeff6578616d706c652e636f6d, ",
+        "link=tg://proxy?server=127.0.0.1&port=1090&secret=abcdef0123456789abcdef0123456789, ",
+        "policy-path=https://user:pw@example.com/sub/path?token=xyz987, ",
+        "Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=, ",
+        "rawhex=0123456789abcdef0123456789abcdef01234567, ",
+        "rawb64=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/== ",
+        "host=example.com"
+    );
+
+    let scrubbed = redact_secrets(raw);
+    assert!(!scrubbed.contains("my-pass-123"), "scrubbed: {scrubbed}");
+    assert!(!scrubbed.contains("QUFBQUFB"), "scrubbed: {scrubbed}");
+    assert!(
+        !scrubbed.contains("0011223344556677"),
+        "scrubbed: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("abcdef0123456789"),
+        "scrubbed: {scrubbed}"
+    );
+    assert!(!scrubbed.contains("xyz987"), "scrubbed: {scrubbed}");
+    assert!(!scrubbed.contains("user:pw@"), "scrubbed: {scrubbed}");
+    assert!(
+        !scrubbed.contains("dXNlcjpzZWNyZXQ="),
+        "scrubbed: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("0123456789abcdef0123456789abcdef"),
+        "scrubbed: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("AbCdEfGhIjKlMnOp"),
+        "scrubbed: {scrubbed}"
+    );
+    assert!(scrubbed.contains("https://example.com/[REDACTED]"));
+    assert!(scrubbed.contains("host=example.com"));
+
+    assert_eq!(
+        redact_url_token("https://user:pass@example.net:8443/sub?token=abc"),
+        "https://example.net:8443/[REDACTED]"
+    );
+
+    let buf = RedactedLogBuffer::new();
+    for i in 0..(MAX_LOG_ENTRIES + 100) {
+        let level = if i % 2 == 0 {
+            LogLevel::Info
+        } else {
+            LogLevel::Debug
+        };
+        buf.push(
+            level,
+            "inbound.http",
+            &format!("event {i} password=secret{i}"),
+        );
+    }
+    assert_eq!(buf.len(), MAX_LOG_ENTRIES);
+
+    let info_only = buf.query(Some(LogLevel::Info), Some("inbound"), None, 5);
+    assert_eq!(info_only.len(), 5);
+    assert!(info_only.iter().all(|e| e.level <= LogLevel::Info));
+    assert!(info_only.iter().all(|e| !e.message.contains("secret")));
+
+    let after = buf.query(None, None, Some(info_only[0].seq), 2);
+    assert_eq!(after.len(), 2);
+    assert!(after[0].seq > info_only[0].seq);
+}
+
+#[test]
+fn redact_secrets_scrubs_json_keys_trailing_periods_and_128bit_base64_psks() {
+    // 1. JSON quoted keys (`"password": "shortsecret"`, `'token': 'abc'`).
+    let json_log =
+        r#"payload={"password": "shortsecret", "token": "mini123", "host": "example.com"}"#;
+    let scrubbed_json = redact_secrets(json_log);
+    assert!(
+        !scrubbed_json.contains("shortsecret"),
+        "scrubbed_json: {scrubbed_json}"
+    );
+    assert!(
+        !scrubbed_json.contains("mini123"),
+        "scrubbed_json: {scrubbed_json}"
+    );
+    assert!(
+        scrubbed_json.contains("\"host\": \"example.com\""),
+        "scrubbed_json: {scrubbed_json}"
+    );
+
+    // 2. Sentence-trailing period after hex or Base64 token is preserved while scrubbing secret.
+    let hex_sentence = "Rejected peer key 0123456789abcdef0123456789abcdef.";
+    let scrubbed_hex = redact_secrets(hex_sentence);
+    assert_eq!(scrubbed_hex, "Rejected peer key [REDACTED].");
+
+    // 3. 128-bit Base64 SS-2022 PSK (24 chars ending in `==`) and colon-separated EIH pair.
+    let psk_sentence =
+        "SS-2022 PSK QUFBQUFBQUFBQUFBQUFBQQ==:QkJCQkJCQkJCQkJCQkJCQg==. failed for example.org.";
+    let scrubbed_psk = redact_secrets(psk_sentence);
+    assert!(
+        !scrubbed_psk.contains("QUFBQUFB"),
+        "scrubbed_psk: {scrubbed_psk}"
+    );
+    assert!(
+        !scrubbed_psk.contains("QkJCQkJC"),
+        "scrubbed_psk: {scrubbed_psk}"
+    );
+    assert!(
+        scrubbed_psk.contains("[REDACTED]:[REDACTED]."),
+        "scrubbed_psk: {scrubbed_psk}"
+    );
+    assert!(
+        scrubbed_psk.contains("example.org."),
+        "scrubbed_psk: {scrubbed_psk}"
+    );
+}
+
+#[tokio::test]
+async fn control_rpc_mid_frame_stall_times_out_cleanly() {
+    use std::io;
+    use std::time::Duration;
+
+    assert_eq!(
+        crate::rpc::CONTROL_FRAME_READ_TIMEOUT,
+        Duration::from_secs(10)
+    );
+    let short_timeout = Duration::from_millis(50);
+
+    // 1. Client writes only 1 byte of the 4-byte length prefix and stalls.
+    let (mut cli_w1, mut srv_r1) = tokio::io::duplex(64);
+    cli_w1.write_all(&[0x00]).await.expect("write 1 byte");
+    let err1 = crate::rpc::read_frame_with_timeout::<_, ControlRequest>(&mut srv_r1, short_timeout)
+        .await
+        .expect_err("partial header stall must time out");
+    assert!(matches!(err1, RpcError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut));
+
+    // 2. Client writes full 4-byte length header declaring 32 bytes, writes 2 payload bytes, then stalls.
+    let (mut cli_w2, mut srv_r2) = tokio::io::duplex(64);
+    cli_w2
+        .write_all(&32u32.to_be_bytes())
+        .await
+        .expect("write len");
+    cli_w2.write_all(b"{\" ").await.expect("write partial body");
+    let err2 = crate::rpc::read_frame_with_timeout::<_, ControlRequest>(&mut srv_r2, short_timeout)
+        .await
+        .expect_err("partial payload stall must time out");
+    assert!(matches!(err2, RpcError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut));
+}

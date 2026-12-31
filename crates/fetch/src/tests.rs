@@ -496,7 +496,8 @@ async fn atomic_etag_disk_cache_load_first_and_refresh() {
     .await;
 
     let temp = TempDir::new().expect("tempdir");
-    let cache = ResourceCache::new(temp.path());
+    let cache_dir = temp.path().join("private-cache");
+    let cache = ResourceCache::new(&cache_dir);
     let dialer = LoopbackDialer::routed_to(addr);
     let fetcher = ResourceFetcher::with_tls_config(client_cfg);
     let url = "https://mmdb.example.org/Country.mmdb";
@@ -516,6 +517,31 @@ async fn atomic_etag_disk_cache_load_first_and_refresh() {
     assert_eq!(&first.resource.body[..], b"payload-v1");
     assert_eq!(first.resource.meta.etag.as_deref(), Some("\"ver-1\""));
     assert_eq!(dialer.count(), 1);
+
+    // Cache directory must be 0o700 and cached payload/metadata files must be 0o600 on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir_mode = std::fs::metadata(&cache_dir)
+            .expect("cache dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "cache directory must be owner-only 0o700");
+
+        for name in ["country_mmdb.bin", "country_mmdb.meta.json"] {
+            let file_mode = std::fs::metadata(cache_dir.join(name))
+                .expect("cache file metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                file_mode, 0o600,
+                "cached file {name} must be owner-only 0o600"
+            );
+        }
+    }
 
     // Second startup serves immediately from disk with zero network dials.
     let second = cache
@@ -551,7 +577,7 @@ async fn atomic_etag_disk_cache_load_first_and_refresh() {
     }
 
     // Corrupting the payload length triggers graceful fallback to live fetch on load_cache_first.
-    tokio::fs::write(temp.path().join("country_mmdb.bin"), b"short")
+    tokio::fs::write(cache_dir.join("country_mmdb.bin"), b"short")
         .await
         .expect("corrupt bin");
     assert!(matches!(

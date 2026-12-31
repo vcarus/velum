@@ -1,0 +1,17 @@
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+//! Unprivileged `_velum:_velum` proxy engine library (`velumd`) assembling inbounds, two-tier DNS,
+//! rule evaluation, outbounds, policy groups, external resource caching, and control RPC (V001).
+
+pub mod cli;
+pub mod control;
+pub mod dns_builder;
+pub mod engine;
+pub mod resources;
+
+pub use cli::{Cli, ResolvedPaths};
+pub use control::RedactedLogLayer;
+pub use engine::{
+    BoundAddrs, CheckReport, EngineOptions, VelumRuntime, check_profile, validated_default_utun_mtu,
+};

@@ -6,59 +6,185 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A pull request keeps one group per ref and cancels its superseded run. Every push to main keys on
+# its own commit instead, so no queued main run can be cancelled by a later push.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The token every job gets unless it says otherwise. Nothing here writes to the repository.
 permissions:
   contents: read
 
+# Every action is pinned to a full commit SHA with the release in a trailing comment; a tag can be
+# moved, a SHA cannot. Dependabot reads the comment and bumps both together. On the `msrv` job,
+# `dtolnay/rust-toolchain@1.101` is kept in ref form because `tests/it_docs.rs` asserts MSRV parity
+# against both `MSRV: "1.101"` and `dtolnay/rust-toolchain@1.101`.
+
 env:
   CARGO_TERM_COLOR: always
+  # Nothing here is an incremental rebuild, and the cache stays smaller without incremental
+  # artifacts. Every job builds the committed lockfile with `--locked`.
   CARGO_INCREMENTAL: 0
-  MSRV: "1.101"
 
 jobs:
-  rustfmt:
+  fmt:
     name: rustfmt
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt
       - run: cargo fmt --check
+      - run: cargo fmt --check --manifest-path tests/interop/ssserver/Cargo.toml
 
-  check-and-test:
-    name: clippy, doc, graph, test (ubuntu-latest)
+  clippy:
+    name: clippy
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install cmake and libclang
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev
-      - uses: dtolnay/rust-toolchain@1.101
+        uses: ./.github/actions/cmake-libclang
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Rustdoc
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --no-deps --locked
-      - name: Assert single aws-lc-sys and single quinn
+        run: cargo doc --workspace --no-deps --document-private-items --locked
+      - name: Assert single aws-lc-sys, aws-lc-rs, quinn, and quinn-proto
         shell: bash
         run: |
-          dupes="$(cargo tree --workspace --locked -d)"
+          set -euo pipefail
+          dupes="$(cargo tree --workspace --locked --target all -d)"
           printf '%s\n' "$dupes"
-          if printf '%s\n' "$dupes" | grep -E '^(aws-lc-sys|quinn) v'; then
-            echo "duplicate aws-lc-sys or quinn detected" >&2
+          if printf '%s\n' "$dupes" | grep -E '^(aws-lc-sys|aws-lc-rs|quinn|quinn-proto) v'; then
+            echo "::error::duplicate aws-lc-sys, aws-lc-rs, quinn, or quinn-proto detected in workspace dependency graph" >&2
             exit 1
           fi
+
+  msrv:
+    # Verify the workspace still compiles on the declared MSRV rather than only on `stable`.
+    name: msrv
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MSRV: "1.101"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cmake and libclang
+        uses: ./.github/actions/cmake-libclang
+      - name: Assert the pin matches Cargo.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          declared="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          if [ "$declared" != "$MSRV" ]; then
+            echo "::error::Cargo.toml declares rust-version ${declared:-<none>} but this job pins $MSRV" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@1.101
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --workspace --all-targets --locked
+
+  deny:
+    # RustSec advisories, allowed dependency sources (crates.io plus pinned `vcarus/volto`), and
+    # licence compatibility (`deny.toml`) for both the root workspace and the standalone
+    # `tests/interop/ssserver` workspace.
+    name: deny (advisories, sources and licences)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # cargo-deny 0.22.3 (2026-12-03), pinned by version and SHA-256 digest of the exact asset.
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install cargo-deny
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL -o "${name}.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${name}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  ${name}.tar.gz" | sha256sum --check --strict -
+          mkdir -p "$HOME/.local/bin"
+          tar xzf "${name}.tar.gz" -C "$HOME/.local/bin" --strip-components=1 "${name}/cargo-deny"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Check root workspace advisories, licences, and sources
+        run: |
+          cargo deny --manifest-path Cargo.toml --locked check \
+            --warn unmaintained --warn unsound --warn notice \
+            advisories licenses sources
+      - name: Check interop ssserver workspace advisories, licences, and sources
+        run: |
+          cargo deny --manifest-path tests/interop/ssserver/Cargo.toml --locked check \
+            --config deny.toml \
+            --warn unmaintained --warn unsound --warn notice \
+            advisories licenses sources
+
+  test:
+    name: test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cmake and libclang
+        uses: ./.github/actions/cmake-libclang
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Workspace tests
         env:
+          # Repository secret carrying private literals for `tests/it_scrub.rs`.
           VELUM_SCRUB_PATTERNS: ${{ secrets.VELUM_SCRUB_PATTERNS }}
         run: cargo test --workspace --locked
+
+  interop:
+    # Cross-stack wire interoperability between `velumd`, the official Rust `shadowsocks-service`
+    # server (`velum-interop-ssserver`), pinned Go `sing-box`, and third-party Go Telegram MTProto
+    # client `gotd/td` over loopback.
+    name: interop
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cmake and libclang
+        uses: ./.github/actions/cmake-libclang
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            tests/interop/ssserver -> tests/interop/ssserver/target
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tests/interop/singbox/go.mod
+          cache-dependency-path: tests/interop/singbox/go.sum
+      - name: Build velumd
+        run: cargo build --locked -p velumd --bin velumd
+      - name: Build standalone official Rust shadowsocks server
+        run: cargo build --locked --manifest-path tests/interop/ssserver/Cargo.toml
+      - name: Run cross-stack interop suite
+        working-directory: tests/interop/singbox
+        env:
+          VELUMD_BINARY: ${{ github.workspace }}/target/debug/velumd
+          VELUM_SSSERVER_BINARY: ${{ github.workspace }}/tests/interop/ssserver/target/debug/velum-interop-ssserver
+        run: go test -v -count=1 -timeout 600s ./...
 
   apple-portable-targets:
     # Reserved for Milestone 4 (no paid Apple Developer entitlement yet): gated to manual
@@ -71,11 +197,12 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.101
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: aarch64-apple-ios,aarch64-apple-tvos
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check portable crates for aarch64-apple-ios
         shell: bash
         run: |

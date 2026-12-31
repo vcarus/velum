@@ -160,3 +160,48 @@ fn markdown_anchor_links_resolve() {
         "expected at least {ANCHOR_FLOOR} anchor links across README.md and docs/, found {checked}"
     );
 }
+
+#[test]
+fn dependabot_auto_merge_paths_match_allowlist_verbatim() {
+    let root = repo_root();
+    let wf = read_text(&root.join(".github/workflows/dependabot-auto-merge.yml"));
+
+    let mut trigger_paths = Vec::new();
+    let mut in_paths = false;
+    for line in wf.lines() {
+        let trimmed = line.trim();
+        if trimmed == "paths:" {
+            in_paths = true;
+            continue;
+        }
+        if in_paths {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                trigger_paths.push(item.trim().to_owned());
+            } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                break;
+            }
+        }
+    }
+    assert!(
+        !trigger_paths.is_empty(),
+        "dependabot-auto-merge.yml must declare on.pull_request.paths"
+    );
+
+    let (_, after_allowed) = wf
+        .split_once("allowed='")
+        .expect("dependabot-auto-merge.yml must define allowed='...'");
+    let (allowed_block, _) = after_allowed
+        .split_once('\'')
+        .expect("allowed='...' block must close with single quote");
+    let allowed_paths: Vec<String> = allowed_block
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    assert_eq!(
+        trigger_paths, allowed_paths,
+        "on.pull_request.paths and allowed='...' in dependabot-auto-merge.yml must match verbatim"
+    );
+}

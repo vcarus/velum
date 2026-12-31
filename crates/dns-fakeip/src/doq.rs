@@ -18,7 +18,7 @@ use rustls::crypto::aws_lc_rs;
 use rustls_pki_types::ServerName;
 use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
@@ -48,6 +48,11 @@ const PROXY_DATAGRAM_QUEUE_CAP: usize = 128;
 /// Callback creating a bound standard UDP socket (for example applying `IP_BOUND_IF` /
 /// `IPV6_BOUND_IF` on Apple platforms in Milestone 2 without adding OS socket dependencies here).
 pub type UdpSocketBinder = Arc<dyn Fn(SocketAddr) -> io::Result<std::net::UdpSocket> + Send + Sync>;
+
+/// Callback creating a configured Tokio TCP socket (for example applying `IP_BOUND_IF` /
+/// `IPV6_BOUND_IF` on Apple platforms) before connecting during plain-DNS `TC=1` TCP fallback
+/// (V001).
+pub type TcpSocketBinder = Arc<dyn Fn(SocketAddr) -> io::Result<TcpSocket> + Send + Sync>;
 
 /// Failure returned by an upstream DNS transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -683,6 +688,7 @@ pub struct PlainDnsUpstream {
     server_addr: SocketAddr,
     timeout: Duration,
     udp_binder: Option<UdpSocketBinder>,
+    tcp_binder: Option<TcpSocketBinder>,
 }
 
 impl fmt::Debug for PlainDnsUpstream {
@@ -691,6 +697,7 @@ impl fmt::Debug for PlainDnsUpstream {
             .field("server_addr", &self.server_addr)
             .field("timeout", &self.timeout)
             .field("has_udp_binder", &self.udp_binder.is_some())
+            .field("has_tcp_binder", &self.tcp_binder.is_some())
             .finish()
     }
 }
@@ -703,6 +710,7 @@ impl PlainDnsUpstream {
             server_addr,
             timeout: DEFAULT_DNS_TIMEOUT,
             udp_binder: None,
+            tcp_binder: None,
         }
     }
 
@@ -717,6 +725,14 @@ impl PlainDnsUpstream {
     #[must_use]
     pub fn with_udp_binder(mut self, binder: UdpSocketBinder) -> Self {
         self.udp_binder = Some(binder);
+        self
+    }
+
+    /// Injects a custom TCP socket binder used during RFC 1035 `TC=1` TCP fallback (for example to
+    /// apply `IP_BOUND_IF` / `IPV6_BOUND_IF` so fallback traffic never loops into `utun`).
+    #[must_use]
+    pub fn with_tcp_binder(mut self, binder: TcpSocketBinder) -> Self {
+        self.tcp_binder = Some(binder);
         self
     }
 
@@ -789,9 +805,18 @@ impl PlainDnsUpstream {
         let len_u16 = u16::try_from(wire_query.len()).map_err(|_| {
             DnsUpstreamError::Protocol("DNS query exceeds TCP framing limit".into())
         })?;
-        let mut stream = TcpStream::connect(self.server_addr)
-            .await
-            .map_err(|err| DnsUpstreamError::Transport(err.to_string()))?;
+        let mut stream = if let Some(binder) = &self.tcp_binder {
+            let socket = binder(self.server_addr)
+                .map_err(|err| DnsUpstreamError::Transport(err.to_string()))?;
+            socket
+                .connect(self.server_addr)
+                .await
+                .map_err(|err| DnsUpstreamError::Transport(err.to_string()))?
+        } else {
+            TcpStream::connect(self.server_addr)
+                .await
+                .map_err(|err| DnsUpstreamError::Transport(err.to_string()))?
+        };
         stream
             .write_all(&len_u16.to_be_bytes())
             .await

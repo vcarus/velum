@@ -2,8 +2,34 @@
 #![warn(missing_docs)]
 
 //! Transport-agnostic control RPC contract shared by `velumd`, `velumctl`, and `Velum.app`
-//! (telemetry, live connection snapshots, CST configuration edits, and rule/DNS dry-run testers)
-//! (V001).
+//! (telemetry, live connection snapshots, CST configuration edits, diagnostics bench, and
+//! secret-redacted logs) (V001).
+
+pub mod client;
+pub mod logs;
+pub mod rpc;
+pub mod schema;
+pub mod server;
+
+#[cfg(test)]
+mod tests;
+
+pub use client::ControlClient;
+pub use logs::{
+    LogEntry, LogLevel, MAX_LOG_ENTRIES, RedactedLogBuffer, redact_secrets, redact_url_token,
+};
+pub use rpc::{ControlHandler, MAX_CONTROL_FRAME_BYTES, RpcError, read_frame, write_frame};
+pub use schema::{
+    ConfigMutation, ConnectionFilter, ConnectionSnapshot, ControlErrorCode, ControlRequest,
+    ControlResponse, DiagnosticsBundle, DnsProbeResult, DryRunRuleResult, ExternalResourceKind,
+    ExternalResourceStatus, GeneralView, GroupMemberStatus, LatencyProbeResult, LockdownState,
+    OverviewSnapshot, PoliciesSnapshot, PolicyCard, ProfileInfo, ProfileView, ProxyGroupCard,
+    ProxyGroupView, ProxyView, SurgeImportPreview, TelegramLinksResponse, TrafficTotals,
+    apply_config_mutations,
+};
+pub use server::serve_control_stream;
+#[cfg(unix)]
+pub use server::{MAX_CONTROL_CONNS, PeerVerifier, serve_unix_socket};
 
 /// Default Unix domain socket path served by `velumd` for verified local clients.
 pub const DEFAULT_CONTROL_SOCKET: &str = "/var/run/velum/velumd.sock";

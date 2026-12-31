@@ -1,8 +1,25 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! Policy groups (`select` and `smart` with `PreConnect` failover) and HTTP/UDP latency probers
-//! (V001).
+//! Policy groups (`select` and `smart` with `PreConnect` failover), HTTP/UDP latency probers, and
+//! DAG policy registry (V001).
+
+mod error;
+mod probe;
+mod registry;
+mod select;
+mod smart;
+#[cfg(test)]
+mod tests;
+
+pub use error::{GroupError, ProbeError};
+pub use probe::{probe_tcp_http, probe_udp_dns};
+pub use registry::{
+    GroupProbeReport, GroupSnapshot, GroupSpec, MemberProbeOutcome, MemberScoreSnapshot,
+    PolicyNode, PolicyRegistry, ProbeTarget,
+};
+pub use select::{SelectGroup, SelectionPersistence};
+pub use smart::{MemberStats, SmartConfig, SmartGroup};
 
 /// Policy group selection mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

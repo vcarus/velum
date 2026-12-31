@@ -1,0 +1,50 @@
+# Dependabot touches registry dependencies, pinned GitHub Actions, the standalone interop
+# `shadowsocks-service` workspace, and the Go interop module driving `sing-box` and `gotd/td`
+# against `velumd`.
+#
+# Four entries are watched below: the Rust crates in `Cargo.toml`, the standalone interop Rust
+# Shadowsocks server in `tests/interop/ssserver/Cargo.toml`, the SHA-pinned GitHub Actions in
+# `.github/workflows/` and `.github/actions/cmake-libclang`, and the independent Go module in
+# `tests/interop/singbox`. Watching `shadowsocks-service`, `sing-box`, and `gotd/td` keeps the
+# cross-stack interop suite current against upstream Shadowsocks, SS-2022, HTTP, SOCKS5, and
+# Telegram MTProto behaviour.
+#
+# Transitive-only Cargo crates stay outside Dependabot's reach; refresh `Cargo.lock` manually
+# (`cargo update`) before cutting a release.
+#
+# A pull request that changes only the interop manifests (`tests/interop/singbox/go.{mod,sum}` and
+# `tests/interop/ssserver/Cargo.{toml,lock}`) is enabled for GitHub auto-merge once required checks
+# pass (`.github/workflows/dependabot-auto-merge.yml`). Every other Dependabot PR is merged by
+# hand.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  # Standalone official Rust Shadowsocks server workspace used solely by the `interop` CI job.
+  - package-ecosystem: cargo
+    directory: "/tests/interop/ssserver"
+    schedule:
+      interval: weekly
+
+  # Actions are pinned to full commit SHAs with the release in a trailing comment; Dependabot
+  # updates the SHA and the comment together. `/` covers workflows under `.github/workflows/`, and
+  # `/.github/actions/cmake-libclang` covers the composite action's own pinned `actions/cache`.
+  - package-ecosystem: github-actions
+    directories:
+      - "/"
+      - "/.github/actions/cmake-libclang"
+    schedule:
+      interval: weekly
+
+  # The sing-box and gotd/td cross-stack interop module behind the `interop` CI job. `ci.yml` also
+  # reads the Go toolchain version from `tests/interop/singbox/go.mod` (`go-version-file`), so a
+  # bump to its `go` directive reaches the runner automatically. `tools.go` keeps `sing-box` a
+  # direct requirement so Dependabot tracks it.
+  - package-ecosystem: gomod
+    directory: "/tests/interop/singbox"
+    schedule:
+      interval: weekly

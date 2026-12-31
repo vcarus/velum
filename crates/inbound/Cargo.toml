@@ -21,6 +21,7 @@ velum-core-types.workspace = true
 velum-dns-fakeip.workspace = true
 velum-rule-engine.workspace = true
 velum-sniff.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

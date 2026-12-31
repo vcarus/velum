@@ -1,0 +1,68 @@
+# cargo-deny, run by the `deny` job in `.github/workflows/ci.yml` on the root workspace. Three
+# checks: RustSec advisories, where a dependency comes from, and under what licence. There is no
+# ban list, and the job does not run the `bans` check.
+
+[graph]
+# Every feature of the workspace members, so a dependency that a feature turns on is judged even
+# when no build here turns it on. No `targets` list is given, so every target is judged, which is
+# cargo-deny's default: a dependency that only a Windows or wasm build pulls is judged too. The
+# lockfile holds those entries whether or not they are ever built here.
+all-features = true
+
+[sources]
+# Every registry dependency comes from crates.io, and the sole permitted git dependency is the
+# sibling `vcarus/volto` repository pinned by 40-character commit revision for in-process `bauta`
+# and `masque` outbounds (V001). Any other git source or second registry fails the check because
+# the advisory check skips non-registry entries silently.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/vcarus/volto"]
+
+[licenses]
+# The licences the dependency graph carries today, each compatible with shipping a statically
+# linked MIT binary. A dependency under any other licence fails the check and is then read before
+# it is added here. Where a crate offers a choice, one allowed licence is enough.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "Unlicense",
+]
+# A crate whose licence cargo-deny has to guess from its files must match a known text this closely.
+confidence-threshold = 0.9
+# Keep unused allowed licences non-fatal when platform-gated dependencies move across updates.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Unpublished workspace crates are covered by the repository's MIT licence.
+ignore = true
+
+[advisories]
+# The RustSec database, cargo-deny's default. A vulnerability is an error in cargo-deny 0.22
+# whatever this table says, and fails the job. The job keeps an unmaintained, unsound or notice
+# advisory as a warning, which only its command line can do: cargo-deny 0.22 either fails on one
+# of these or drops it without a word, by the scopes below, and `--warn unmaintained --warn
+# unsound --warn notice` turns the failure into a warning. So both scopes are `all`, which reports
+# every one of them; a narrower scope would drop the rest unseen. A local run takes the same flags
+# (ci.yml, the `deny` job).
+unmaintained = "all"
+unsound = "all"
+# A yanked crate is a warning.
+yanked = "warn"
+# An advisory accepted on purpose goes here as
+# `{ id = "RUSTSEC-YYYY-NNNN", reason = "..." }`; cargo-deny still notes it when it is seen.
+ignore = []
+
+[bans]
+# Not run by CI: the `deny` job does not name the `bans` check. For a bare local `cargo deny
+# check`: no bans, and two versions of one crate are a warning, not an error, since transitive
+# upstream crates move on independent schedules.
+multiple-versions = "warn"

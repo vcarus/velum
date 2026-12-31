@@ -1,0 +1,478 @@
+//! Latency- and failure-aware `smart` policy group with `PreConnect` failover (V001, volto D170).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use tracing::debug;
+use velum_core_types::{
+    BoxFuture, DialError, OutboundDialer, ProxyDatagram, ProxyStream, TargetAddr,
+};
+
+use crate::GroupError;
+
+/// Configuration knobs governing EWMA smoothing, incumbent stickiness, and failure backoff inside
+/// [`SmartGroup`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmartConfig {
+    /// Exponential moving average smoothing factor in `(0.0, 1.0]`.
+    pub ewma_alpha: f64,
+    /// Hysteresis margin in milliseconds granted to the incumbent sticky member to suppress noise
+    /// flapping between similarly fast outbounds.
+    pub tolerance_ms: f64,
+    /// Latency penalty in milliseconds added per consecutive failure.
+    pub failure_penalty_ms: f64,
+    /// Initial failure cooldown duration applied after the first failure; doubles per consecutive
+    /// failure up to `max_cooldown`.
+    pub base_cooldown: Duration,
+    /// Upper bound on per-member exponential failure cooldown duration.
+    pub max_cooldown: Duration,
+    /// Baseline score in milliseconds assigned to members that have not yet recorded an RTT sample.
+    pub unknown_rtt_ms: f64,
+}
+
+impl Default for SmartConfig {
+    fn default() -> Self {
+        Self {
+            ewma_alpha: 0.3,
+            tolerance_ms: 100.0,
+            failure_penalty_ms: 250.0,
+            base_cooldown: Duration::from_secs(5),
+            max_cooldown: Duration::from_secs(60),
+            unknown_rtt_ms: 500.0,
+        }
+    }
+}
+
+impl SmartConfig {
+    fn sanitized(mut self) -> Self {
+        if !self.ewma_alpha.is_finite() || self.ewma_alpha <= 0.0 || self.ewma_alpha > 1.0 {
+            self.ewma_alpha = 0.3;
+        }
+        if !self.tolerance_ms.is_finite() || self.tolerance_ms < 0.0 {
+            self.tolerance_ms = 0.0;
+        }
+        if !self.failure_penalty_ms.is_finite() || self.failure_penalty_ms < 0.0 {
+            self.failure_penalty_ms = 250.0;
+        }
+        if !self.unknown_rtt_ms.is_finite() || self.unknown_rtt_ms < 0.0 {
+            self.unknown_rtt_ms = 500.0;
+        }
+        if self.max_cooldown < self.base_cooldown {
+            self.max_cooldown = self.base_cooldown;
+        }
+        self
+    }
+}
+
+/// Snapshot of per-member health and latency telemetry exposed by [`SmartGroup`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberStats {
+    /// Policy name of this member.
+    pub name: Arc<str>,
+    /// Exponentially weighted moving average round-trip time in milliseconds, if measured.
+    pub ewma_rtt_ms: Option<f64>,
+    /// Most recently observed round-trip time in milliseconds, if measured.
+    pub last_rtt_ms: Option<u64>,
+    /// Effective ranking score combining EWMA RTT (or unknown baseline) with failure penalty.
+    pub effective_score_ms: f64,
+    /// Number of consecutive dial or probe failures since the last success.
+    pub consecutive_failures: u32,
+    /// `true` while the member is inside an active failure cooldown window.
+    pub in_cooldown: bool,
+    /// Total successful dials and probes recorded on this member.
+    pub total_successes: u64,
+    /// Total failed dials and probes recorded on this member.
+    pub total_failures: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MemberTelemetry {
+    ewma_rtt_ms: Option<f64>,
+    last_rtt_ms: Option<u64>,
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    total_successes: u64,
+    total_failures: u64,
+}
+
+impl MemberTelemetry {
+    fn effective_score(&self, config: &SmartConfig) -> f64 {
+        let base = self.ewma_rtt_ms.unwrap_or(config.unknown_rtt_ms);
+        let penalty = f64::from(self.consecutive_failures) * config.failure_penalty_ms;
+        base + penalty
+    }
+
+    fn is_cooling(&self, now: Instant) -> bool {
+        self.cooldown_until.is_some_and(|until| until > now)
+    }
+
+    fn record_rtt(&mut self, rtt: Duration, alpha: f64) {
+        let sample_ms = rtt.as_secs_f64() * 1000.0;
+        let updated = match self.ewma_rtt_ms {
+            Some(prev) => alpha * sample_ms + (1.0 - alpha) * prev,
+            None => sample_ms,
+        };
+        self.ewma_rtt_ms = Some(updated);
+        self.last_rtt_ms = Some(u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX));
+        self.consecutive_failures = 0;
+        self.cooldown_until = None;
+        self.total_successes = self.total_successes.saturating_add(1);
+    }
+
+    fn record_failure(&mut self, now: Instant, config: &SmartConfig) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.total_failures = self.total_failures.saturating_add(1);
+        // Cap the exponent at 16 so bit shifts never overflow even under long failure streaks.
+        let shift = self.consecutive_failures.saturating_sub(1).min(16);
+        let multiplier = 1u32 << shift;
+        let backoff = config
+            .base_cooldown
+            .saturating_mul(multiplier)
+            .min(config.max_cooldown);
+        self.cooldown_until = if backoff.is_zero() {
+            None
+        } else {
+            Some(now + backoff)
+        };
+    }
+}
+
+struct SmartState {
+    incumbent: Option<Arc<str>>,
+    telemetry: HashMap<Arc<str>, MemberTelemetry>,
+}
+
+/// Latency- and failure-aware policy group that ranks candidates by EWMA score, applies
+/// `tolerance_ms` hysteresis to the incumbent sticky member, and safely fails over across
+/// [`DialError::PreConnect`] and [`DialError::Refused`] errors while replaying client early bytes
+/// (V001, volto D170).
+pub struct SmartGroup {
+    name: Arc<str>,
+    config: SmartConfig,
+    members: ArcSwap<Vec<Arc<dyn OutboundDialer>>>,
+    state: Mutex<SmartState>,
+}
+
+impl SmartGroup {
+    /// Creates a new `smart` group from non-empty `members` using `config`.
+    pub fn new(
+        name: impl Into<Arc<str>>,
+        members: Vec<Arc<dyn OutboundDialer>>,
+        config: SmartConfig,
+    ) -> Result<Self, GroupError> {
+        let name = name.into();
+        if members.is_empty() {
+            return Err(GroupError::EmptyGroup {
+                group: name.to_string(),
+            });
+        }
+        let incumbent = Some(Arc::from(members[0].name()));
+        let mut telemetry = HashMap::with_capacity(members.len());
+        for member in &members {
+            telemetry.insert(Arc::from(member.name()), MemberTelemetry::default());
+        }
+        Ok(Self {
+            name,
+            config: config.sanitized(),
+            members: ArcSwap::from_pointee(members),
+            state: Mutex::new(SmartState {
+                incumbent,
+                telemetry,
+            }),
+        })
+    }
+
+    /// Returns the sanitized configuration governing this group.
+    #[must_use]
+    pub const fn config(&self) -> SmartConfig {
+        self.config
+    }
+
+    /// Returns the ordered list of member names in this group.
+    #[must_use]
+    pub fn members(&self) -> Vec<Arc<str>> {
+        self.members
+            .load()
+            .iter()
+            .map(|m| Arc::from(m.name()))
+            .collect()
+    }
+
+    /// Returns a snapshot of member dialers in declaration order.
+    #[must_use]
+    pub fn member_dialers(&self) -> Vec<Arc<dyn OutboundDialer>> {
+        self.members.load().as_ref().clone()
+    }
+
+    /// Returns the currently highest-ranked member name (honoring incumbent hysteresis).
+    #[must_use]
+    pub fn selected_name(&self) -> Arc<str> {
+        let ranked = self.rank_candidates_at(Instant::now());
+        ranked
+            .first()
+            .map(|m| Arc::from(m.name()))
+            .unwrap_or_else(|| Arc::from(""))
+    }
+
+    /// Replaces the member list while preserving telemetry and incumbency for surviving member
+    /// names.
+    pub fn reload_members(
+        &self,
+        new_members: Vec<Arc<dyn OutboundDialer>>,
+    ) -> Result<(), GroupError> {
+        if new_members.is_empty() {
+            return Err(GroupError::EmptyGroup {
+                group: self.name.to_string(),
+            });
+        }
+        let mut state = self.lock_state();
+        let mut next_telemetry = HashMap::with_capacity(new_members.len());
+        for member in &new_members {
+            let key: Arc<str> = Arc::from(member.name());
+            let entry = state.telemetry.remove(&key).unwrap_or_default();
+            next_telemetry.insert(key, entry);
+        }
+        if !state
+            .incumbent
+            .as_ref()
+            .is_some_and(|inc| next_telemetry.contains_key(inc))
+        {
+            state.incumbent = Some(Arc::from(new_members[0].name()));
+        }
+        state.telemetry = next_telemetry;
+        drop(state);
+        self.members.store(Arc::new(new_members));
+        Ok(())
+    }
+
+    /// Records a measured handshake or probe RTT for `member_name` and clears any active failure
+    /// streak or cooldown.
+    pub fn record_probe_rtt(&self, member_name: &str, rtt: Duration) {
+        let mut state = self.lock_state();
+        if let Some(entry) = state.telemetry.get_mut(member_name) {
+            entry.record_rtt(rtt, self.config.ewma_alpha);
+        }
+    }
+
+    /// Records a failure on `member_name`, incrementing its failure penalty and applying
+    /// exponential cooldown backoff.
+    pub fn record_failure(&self, member_name: &str) {
+        self.record_failure_at(member_name, Instant::now());
+    }
+
+    /// Returns a diagnostic snapshot of every member's current EWMA score, failure counters, and
+    /// cooldown state in declaration order.
+    #[must_use]
+    pub fn stats(&self) -> Vec<MemberStats> {
+        let now = Instant::now();
+        let members = self.members.load();
+        let state = self.lock_state();
+        members
+            .iter()
+            .map(|member| {
+                let name: Arc<str> = Arc::from(member.name());
+                let tel = state.telemetry.get(&name);
+                match tel {
+                    Some(t) => MemberStats {
+                        name,
+                        ewma_rtt_ms: t.ewma_rtt_ms,
+                        last_rtt_ms: t.last_rtt_ms,
+                        effective_score_ms: t.effective_score(&self.config),
+                        consecutive_failures: t.consecutive_failures,
+                        in_cooldown: t.is_cooling(now),
+                        total_successes: t.total_successes,
+                        total_failures: t.total_failures,
+                    },
+                    None => MemberStats {
+                        name,
+                        ewma_rtt_ms: None,
+                        last_rtt_ms: None,
+                        effective_score_ms: self.config.unknown_rtt_ms,
+                        consecutive_failures: 0,
+                        in_cooldown: false,
+                        total_successes: 0,
+                        total_failures: 0,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Returns the members ordered for the next dial attempt at `now`.
+    ///
+    /// Healthy members come first sorted by effective score, with `tolerance_ms` hysteresis keeping
+    /// the sticky incumbent in position 0 unless another healthy member beats it by more than
+    /// `tolerance_ms`. Members currently in failure cooldown follow as last-resort fallbacks so a
+    /// transient outage across all members never permanently blackholes traffic.
+    #[must_use]
+    pub fn rank_candidates(&self) -> Vec<Arc<dyn OutboundDialer>> {
+        self.rank_candidates_at(Instant::now())
+    }
+
+    fn rank_candidates_at(&self, now: Instant) -> Vec<Arc<dyn OutboundDialer>> {
+        let members = self.members.load();
+        let state = self.lock_state();
+
+        let mut healthy: Vec<(usize, f64, Arc<dyn OutboundDialer>)> =
+            Vec::with_capacity(members.len());
+        let mut cooling: Vec<(usize, Instant, f64, Arc<dyn OutboundDialer>)> = Vec::new();
+
+        for (idx, member) in members.iter().enumerate() {
+            let tel = state.telemetry.get(member.name());
+            let score = tel
+                .map(|t| t.effective_score(&self.config))
+                .unwrap_or(self.config.unknown_rtt_ms);
+            if let Some(until) = tel.and_then(|t| t.cooldown_until).filter(|&u| u > now) {
+                cooling.push((idx, until, score, Arc::clone(member)));
+            } else {
+                healthy.push((idx, score, Arc::clone(member)));
+            }
+        }
+
+        healthy.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        // Keep the incumbent at the front of healthy candidates when within `tolerance_ms` of the
+        // best score so minor RTT jitter does not flap established affinity.
+        if let Some(incumbent_name) = state.incumbent.as_deref()
+            && let Some(best_score) = healthy.first().map(|item| item.1)
+            && let Some(pos) = healthy
+                .iter()
+                .position(|item| item.2.name() == incumbent_name)
+            && pos > 0
+            && healthy[pos].1 <= best_score + self.config.tolerance_ms
+        {
+            let incumbent = healthy.remove(pos);
+            healthy.insert(0, incumbent);
+        }
+
+        cooling.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut ordered = Vec::with_capacity(members.len());
+        ordered.extend(healthy.into_iter().map(|(_, _, m)| m));
+        ordered.extend(cooling.into_iter().map(|(_, _, _, m)| m));
+        ordered
+    }
+
+    fn record_dial_success(&self, member_name: &str, rtt: Duration) {
+        let mut state = self.lock_state();
+        if let Some(entry) = state.telemetry.get_mut(member_name) {
+            entry.record_rtt(rtt, self.config.ewma_alpha);
+        }
+        state.incumbent = Some(Arc::from(member_name));
+    }
+
+    fn record_failure_at(&self, member_name: &str, now: Instant) {
+        let mut state = self.lock_state();
+        if let Some(entry) = state.telemetry.get_mut(member_name) {
+            entry.record_failure(now, &self.config);
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SmartState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl OutboundDialer for SmartGroup {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+        early: &'a [u8],
+    ) -> BoxFuture<'a, Result<Box<dyn ProxyStream>, DialError>> {
+        Box::pin(async move {
+            let candidates = self.rank_candidates();
+            let mut last_err = None;
+
+            for member in candidates {
+                let start = Instant::now();
+                match member.dial_tcp(target, early).await {
+                    Ok(stream) => {
+                        self.record_dial_success(member.name(), start.elapsed());
+                        return Ok(stream);
+                    }
+                    Err(err) if err.is_failover_safe() => {
+                        // Zero target bytes were delivered (V001, volto D170); penalize this member
+                        // and replay the exact `early` first-flight slice on the next candidate.
+                        self.record_failure(member.name());
+                        debug!(
+                            group = %self.name,
+                            member = %member.name(),
+                            target = %target,
+                            error = %err,
+                            "smart group failover on pre-connect TCP error"
+                        );
+                        last_err = Some(err);
+                    }
+                    Err(err) => {
+                        // Post-connect failure: target bytes may already have been delivered, so
+                        // stop immediately rather than duplicating a non-idempotent TCP write.
+                        self.record_failure(member.name());
+                        debug!(
+                            group = %self.name,
+                            member = %member.name(),
+                            target = %target,
+                            error = %err,
+                            "smart group halting failover on post-connect TCP error"
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+
+            Err(last_err.unwrap_or_else(|| {
+                DialError::PreConnect(format!("smart group '{}' has no members", self.name))
+            }))
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+    ) -> BoxFuture<'a, Result<Box<dyn ProxyDatagram>, DialError>> {
+        Box::pin(async move {
+            let candidates = self.rank_candidates();
+            let mut last_err = None;
+
+            for member in candidates {
+                let start = Instant::now();
+                match member.dial_udp(target).await {
+                    Ok(datagram) => {
+                        self.record_dial_success(member.name(), start.elapsed());
+                        return Ok(datagram);
+                    }
+                    Err(err) if err.is_failover_safe() => {
+                        self.record_failure(member.name());
+                        debug!(
+                            group = %self.name,
+                            member = %member.name(),
+                            target = %target,
+                            error = %err,
+                            "smart group failover on pre-connect UDP error"
+                        );
+                        last_err = Some(err);
+                    }
+                    Err(err) => {
+                        self.record_failure(member.name());
+                        return Err(err);
+                    }
+                }
+            }
+
+            Err(last_err.unwrap_or_else(|| {
+                DialError::PreConnect(format!("smart group '{}' has no members", self.name))
+            }))
+        })
+    }
+}
