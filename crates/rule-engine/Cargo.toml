@@ -12,4 +12,11 @@ publish = false
 workspace = true
 
 [dependencies]
+arc-swap.workspace = true
+maxminddb.workspace = true
+serde.workspace = true
 velum-core-types.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true

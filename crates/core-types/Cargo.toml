@@ -13,4 +13,5 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
+serde.workspace = true
 tokio.workspace = true

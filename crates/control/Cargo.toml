@@ -12,4 +12,9 @@ publish = false
 workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+velum-config-surge.workspace = true
 velum-core-types.workspace = true

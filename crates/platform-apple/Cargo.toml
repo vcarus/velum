@@ -12,4 +12,12 @@ publish = false
 workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
+libc.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 velum-core-types.workspace = true

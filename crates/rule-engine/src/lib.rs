@@ -4,13 +4,25 @@
 //! Two-phase Surge rule evaluator backed by an arena byte-trie, IPv4/IPv6 CIDR tables,
 //! `maxminddb` `GEOIP`/`IP-ASN` lookup, and `ArcSwap` hot-reload snapshots (V001).
 
-/// Policy action chosen by evaluating a compiled rule snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RuleAction {
-    /// Send traffic directly out the primary physical interface.
-    Direct,
-    /// Terminate the flow immediately (TCP `RST` or ICMP unreachable).
-    Reject,
-    /// Route traffic through the named proxy or policy group.
-    Policy(String),
-}
+mod engine;
+mod mmdb;
+mod parser;
+mod rule;
+mod trie;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use engine::{Phase1Result, RouterEngine, RouterSnapshot};
+pub use mmdb::{EmptyGeoAsn, GeoAsnLookup, MaxMindGeoAsn, MmdbReader, StaticGeoAsnMap};
+pub use parser::{
+    MAX_RULE_NESTING_DEPTH, ParsedRuleLine, RuleResources, parse_domain_set, parse_rule_line,
+    parse_rule_set, parse_rules_text,
+};
+pub use rule::{CompiledRule, CompiledRuleKind, Condition, RuleSetEntry};
+pub use trie::DomainTrie;
+pub use types::{
+    CompileWarning, IpCidrNet, PortRange, PortSpec, ProtocolPredicate, RuleAction, RuleAttribution,
+    RuleDecision, RuleParseError,
+};

@@ -12,4 +12,15 @@ publish = false
 workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 velum-core-types.workspace = true
+velum-dns-fakeip.workspace = true
+velum-rule-engine.workspace = true
+velum-sniff.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

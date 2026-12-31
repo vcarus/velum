@@ -12,4 +12,10 @@ publish = false
 workspace = true
 
 [dependencies]
+bytes.workspace = true
+libc.workspace = true
+rustix.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 velum-core-types.workspace = true

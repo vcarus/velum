@@ -3,16 +3,17 @@
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{PacketBuf, TargetAddr};
 
 /// Layer-4 transport protocol of a proxied session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TransportProtocol {
     /// Stream-oriented TCP flow.
     Tcp,
@@ -21,7 +22,7 @@ pub enum TransportProtocol {
 }
 
 /// Inbound listener or interface that accepted a client session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InboundSource {
     /// Enhanced Mode `utun` interface.
     Tun,
@@ -37,7 +38,7 @@ pub enum InboundSource {
 }
 
 /// Mechanism that recovered a domain name for rule evaluation and activity inspection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DomainSource {
     /// Reverse lookup from the Fake-IP pool (`198.18.0.0/15` or `fd00:198:18::/48`).
     FakeIp,
@@ -166,6 +167,54 @@ pub trait TunDevice: Send + Sync {
 
     /// Writes a batch of L3 IP packets to the interface, returning the number of packets written.
     fn send_batch<'a>(&'a self, packets: &'a [PacketBuf]) -> BoxFuture<'a, io::Result<usize>>;
+}
+
+/// Two-tier DNS resolution plane preventing foreign domain leaks to domestic resolvers (V001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DnsTier {
+    /// Domestic/direct DoQ resolver (`encrypted-dns-server` bootstrapped via `dns-server`), used
+    /// strictly for `DIRECT`-decided targets, `always-real-ip` / `[Host]`, and unchained proxy
+    /// server hostnames.
+    DirectTier1,
+    /// Proxied rule-evaluation resolver (`rule-dns-server`), used whenever an unlisted domain
+    /// reaches a non-`no-resolve` IP/GeoIP/ASN rule so foreign names never touch domestic DoQ.
+    RuleTier2,
+}
+
+/// Failure returned by [`DnsResolver::resolve_ips`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsResolveError {
+    /// Name does not exist (`NXDOMAIN`) or returned no `A`/`AAAA` records (`NODATA`).
+    Empty,
+    /// Tier-2 resolution is disabled (`strict-no-resolve` fallback without `rule-dns-server`).
+    Disabled,
+    /// Transport or timeout failure talking to the upstream resolver.
+    Transport(String),
+}
+
+impl fmt::Display for DnsResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "DNS query returned no addresses"),
+            Self::Disabled => write!(f, "DNS resolution disabled for requested tier"),
+            Self::Transport(msg) => write!(f, "DNS transport error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for DnsResolveError {}
+
+/// Cross-crate two-tier DNS and Fake-IP reverse-lookup interface (V001).
+pub trait DnsResolver: Send + Sync {
+    /// Resolves `domain` on the requested `tier`, returning canonical IP addresses.
+    fn resolve_ips<'a>(
+        &'a self,
+        domain: &'a str,
+        tier: DnsTier,
+    ) -> BoxFuture<'a, Result<Vec<IpAddr>, DnsResolveError>>;
+
+    /// Reverse-maps a Fake-IP (`198.18.0.0/15` or `fd00:198:18::/48`) back to its original domain.
+    fn lookup_fake_ip(&self, ip: IpAddr) -> Option<Arc<str>>;
 }
 
 #[cfg(test)]

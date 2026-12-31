@@ -11,6 +11,6 @@ mod traits;
 pub use packet::{HEADROOM, PacketBuf, TAILROOM};
 pub use target::{TargetAddr, TargetHost};
 pub use traits::{
-    BoxFuture, DialError, DomainSource, InboundSource, OutboundDialer, ProxyDatagram, ProxyStream,
-    SessionMeta, TransportProtocol, TunDevice,
+    BoxFuture, DialError, DnsResolveError, DnsResolver, DnsTier, DomainSource, InboundSource,
+    OutboundDialer, ProxyDatagram, ProxyStream, SessionMeta, TransportProtocol, TunDevice,
 };

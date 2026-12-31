@@ -12,5 +12,24 @@ publish = false
 workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+md-5.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-platform-verifier.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
 velum-core-types.workspace = true
 volto.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rcgen.workspace = true
+shadowsocks.workspace = true

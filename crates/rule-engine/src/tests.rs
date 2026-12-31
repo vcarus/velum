@@ -1,0 +1,991 @@
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
+
+use proptest::prelude::*;
+use velum_core_types::{
+    BoxFuture, DnsResolveError, DnsResolver, DnsTier, DomainSource, InboundSource, SessionMeta,
+    TargetAddr, TargetHost, TransportProtocol,
+};
+
+use crate::{
+    CompiledRule, CompiledRuleKind, Condition, DomainTrie, EmptyGeoAsn, GeoAsnLookup, IpCidrNet,
+    MAX_RULE_NESTING_DEPTH, MaxMindGeoAsn, Phase1Result, PortSpec, ProtocolPredicate, RouterEngine,
+    RouterSnapshot, RuleAction, RuleAttribution, RuleDecision, RuleResources, StaticGeoAsnMap,
+    parse_domain_set, parse_rule_line, parse_rule_set,
+};
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut pinned = pin!(future);
+    loop {
+        if let Poll::Ready(val) = pinned.as_mut().poll(&mut cx) {
+            return val;
+        }
+    }
+}
+
+fn domain_meta(domain: &str, port: u16) -> SessionMeta {
+    SessionMeta {
+        protocol: TransportProtocol::Tcp,
+        inbound: InboundSource::Tun,
+        target: TargetAddr::from_domain(domain, port),
+        domain_source: Some(DomainSource::FakeIp),
+        src_addr: Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10)),
+            51000,
+        )),
+        process_name: Some(Arc::from("/usr/bin/curl")),
+        process_pid: Some(4242),
+    }
+}
+
+fn ip_meta(ip: IpAddr, port: u16) -> SessionMeta {
+    SessionMeta {
+        protocol: TransportProtocol::Tcp,
+        inbound: InboundSource::Tun,
+        target: TargetAddr::new(TargetHost::from_ip(ip), port),
+        domain_source: None,
+        src_addr: Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            52000,
+        )),
+        process_name: Some(Arc::from(
+            "/Applications/Example.app/Contents/MacOS/Example",
+        )),
+        process_pid: Some(777),
+    }
+}
+
+struct MockDns {
+    responses: HashMap<String, Result<Vec<IpAddr>, DnsResolveError>>,
+    tier2_calls: AtomicUsize,
+    tier1_calls: AtomicUsize,
+}
+
+impl MockDns {
+    fn new() -> Self {
+        Self {
+            responses: HashMap::new(),
+            tier2_calls: AtomicUsize::new(0),
+            tier1_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn insert(&mut self, domain: &str, res: Result<Vec<IpAddr>, DnsResolveError>) {
+        self.responses.insert(domain.to_ascii_lowercase(), res);
+    }
+
+    fn tier2_calls(&self) -> usize {
+        self.tier2_calls.load(Ordering::SeqCst)
+    }
+
+    fn tier1_calls(&self) -> usize {
+        self.tier1_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl DnsResolver for MockDns {
+    fn resolve_ips<'a>(
+        &'a self,
+        domain: &'a str,
+        tier: DnsTier,
+    ) -> BoxFuture<'a, Result<Vec<IpAddr>, DnsResolveError>> {
+        match tier {
+            DnsTier::DirectTier1 => {
+                self.tier1_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            DnsTier::RuleTier2 => {
+                self.tier2_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let result = self
+            .responses
+            .get(&domain.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or(Err(DnsResolveError::Empty));
+        Box::pin(async move { result })
+    }
+
+    fn lookup_fake_ip(&self, _ip: IpAddr) -> Option<Arc<str>> {
+        None
+    }
+}
+
+/// Minimal MaxMind DB v2.0 binary encoder for verifying real `maxminddb::Reader` decoding.
+struct MiniMmdbBuilder {
+    /// Binary trie nodes: `[left, right]` where `0` = unset, `< 0` = data index, `> 0` = child node.
+    nodes: Vec<[i32; 2]>,
+    data_blobs: Vec<Vec<u8>>,
+}
+
+impl MiniMmdbBuilder {
+    fn new() -> Self {
+        Self {
+            nodes: vec![[0, 0]],
+            data_blobs: Vec::new(),
+        }
+    }
+
+    fn insert_v4(&mut self, addr: Ipv4Addr, prefix_len: u8, iso_code: &str, asn: u32) {
+        let mut bits = [false; 128];
+        // IPv4 lives under ::/96 in IPv6 MaxMind DB trees.
+        let v4 = u32::from(addr);
+        for i in 0..32usize {
+            bits[96 + i] = ((v4 >> (31 - i)) & 1) == 1;
+        }
+        self.insert_bits(&bits[..96 + usize::from(prefix_len)], iso_code, asn);
+    }
+
+    fn insert_v6(&mut self, addr: Ipv6Addr, prefix_len: u8, iso_code: &str, asn: u32) {
+        let mut bits = [false; 128];
+        let v6 = u128::from(addr);
+        for (i, slot) in bits.iter_mut().enumerate() {
+            *slot = ((v6 >> (127 - i)) & 1) == 1;
+        }
+        self.insert_bits(&bits[..usize::from(prefix_len)], iso_code, asn);
+    }
+
+    fn insert_bits(&mut self, prefix_bits: &[bool], iso_code: &str, asn: u32) {
+        let blob = encode_mmdb_record(iso_code, asn);
+        let data_idx = i32::try_from(self.data_blobs.len()).expect("data idx") + 1;
+        self.data_blobs.push(blob);
+
+        let mut cur = 0usize;
+        for (idx, &bit) in prefix_bits.iter().enumerate() {
+            let side = usize::from(bit);
+            if idx + 1 == prefix_bits.len() {
+                self.nodes[cur][side] = -data_idx;
+                return;
+            }
+            if self.nodes[cur][side] <= 0 {
+                let next = self.nodes.len();
+                self.nodes.push([0, 0]);
+                self.nodes[cur][side] = i32::try_from(next).expect("node idx");
+            }
+            cur = usize::try_from(self.nodes[cur][side]).expect("valid child");
+        }
+    }
+
+    fn build(self) -> Vec<u8> {
+        let node_count = u32::try_from(self.nodes.len()).expect("node count fits u32");
+        let mut data_section = Vec::new();
+        let mut data_offsets = Vec::with_capacity(self.data_blobs.len());
+        for blob in &self.data_blobs {
+            data_offsets.push(u32::try_from(data_section.len()).expect("offset fits u32"));
+            data_section.extend_from_slice(blob);
+        }
+
+        let mut out = Vec::new();
+        for [left, right] in &self.nodes {
+            for &entry in &[left, right] {
+                let rec: u32 = if *entry == 0 {
+                    node_count
+                } else if *entry > 0 {
+                    u32::try_from(*entry).expect("child index")
+                } else {
+                    let blob_idx = usize::try_from(-*entry - 1).expect("blob idx");
+                    node_count + 16 + data_offsets[blob_idx]
+                };
+                let bytes = rec.to_be_bytes();
+                out.extend_from_slice(&bytes[1..4]);
+            }
+        }
+        // Mandatory 16-byte zero separator between search tree and data section.
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&data_section);
+        // Metadata marker and encoded metadata map.
+        out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        out.extend_from_slice(&encode_mmdb_metadata(node_count));
+        out
+    }
+}
+
+fn encode_mmdb_utf8(s: &str, out: &mut Vec<u8>) {
+    let bytes = s.as_bytes();
+    assert!(bytes.len() < 29, "test helper expects short strings");
+    let len = u8::try_from(bytes.len()).expect("len < 29");
+    out.push((2u8 << 5) | len);
+    out.extend_from_slice(bytes);
+}
+
+fn encode_mmdb_u16(val: u16, out: &mut Vec<u8>) {
+    if val == 0 {
+        out.push(5u8 << 5);
+    } else if val <= 0xff {
+        out.push((5u8 << 5) | 1);
+        out.push(val.to_be_bytes()[1]);
+    } else {
+        out.push((5u8 << 5) | 2);
+        out.extend_from_slice(&val.to_be_bytes());
+    }
+}
+
+fn encode_mmdb_u32(val: u32, out: &mut Vec<u8>) {
+    let be = val.to_be_bytes();
+    let first_nz = be.iter().position(|&b| b != 0).unwrap_or(4);
+    let slice = &be[first_nz..];
+    let len = u8::try_from(slice.len()).expect("<= 4");
+    out.push((6u8 << 5) | len);
+    out.extend_from_slice(slice);
+}
+
+fn encode_mmdb_u64(val: u64, out: &mut Vec<u8>) {
+    let be = val.to_be_bytes();
+    let first_nz = be.iter().position(|&b| b != 0).unwrap_or(8);
+    let slice = &be[first_nz..];
+    let len = u8::try_from(slice.len()).expect("<= 8");
+    // Extended type 9 (uint64) encodes as type 0 + len in control byte, then 9 - 7 = 2.
+    out.push(len);
+    out.push(2);
+    out.extend_from_slice(slice);
+}
+
+fn encode_mmdb_record(iso_code: &str, asn: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Map with 2 keys: "country" and "autonomous_system_number".
+    out.push((7u8 << 5) | 2);
+    encode_mmdb_utf8("country", &mut out);
+    out.push((7u8 << 5) | 1);
+    encode_mmdb_utf8("iso_code", &mut out);
+    encode_mmdb_utf8(iso_code, &mut out);
+    encode_mmdb_utf8("autonomous_system_number", &mut out);
+    encode_mmdb_u32(asn, &mut out);
+    out
+}
+
+fn encode_mmdb_metadata(node_count: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Map with 9 metadata fields required by MaxMind DB v2.0.
+    out.push((7u8 << 5) | 9);
+
+    encode_mmdb_utf8("binary_format_major_version", &mut out);
+    encode_mmdb_u16(2, &mut out);
+
+    encode_mmdb_utf8("binary_format_minor_version", &mut out);
+    encode_mmdb_u16(0, &mut out);
+
+    encode_mmdb_utf8("build_epoch", &mut out);
+    encode_mmdb_u64(1_700_000_000, &mut out);
+
+    encode_mmdb_utf8("database_type", &mut out);
+    encode_mmdb_utf8("Velum-Test", &mut out);
+
+    encode_mmdb_utf8("description", &mut out);
+    out.push((7u8 << 5) | 1);
+    encode_mmdb_utf8("en", &mut out);
+    encode_mmdb_utf8("Velum MMDB Test", &mut out);
+
+    encode_mmdb_utf8("ip_version", &mut out);
+    encode_mmdb_u16(6, &mut out);
+
+    encode_mmdb_utf8("languages", &mut out);
+    // Extended type 11 (array) encodes as type 0 + len 1, then 11 - 7 = 4.
+    out.push(1);
+    out.push(4);
+    encode_mmdb_utf8("en", &mut out);
+
+    encode_mmdb_utf8("node_count", &mut out);
+    encode_mmdb_u32(node_count, &mut out);
+
+    encode_mmdb_utf8("record_size", &mut out);
+    encode_mmdb_u16(24, &mut out);
+
+    out
+}
+
+#[test]
+fn domain_trie_exact_suffix_boundaries_and_precedence() {
+    let mut trie = DomainTrie::new();
+    trie.insert_suffix("example.com", 10);
+    trie.insert_exact("api.example.com", 5);
+    trie.insert_exact("late.example.com", 25);
+
+    assert_eq!(trie.len(), 3);
+    assert!(trie.node_count() > 0);
+    assert_eq!(trie.lookup("example.com"), Some(10));
+    assert_eq!(trie.lookup("EXAMPLE.COM."), Some(10));
+    assert_eq!(trie.lookup("sub.example.com"), Some(10));
+    assert_eq!(trie.lookup("a.b.example.com"), Some(10));
+    // Must never match partial label suffix.
+    assert_eq!(trie.lookup("notexample.com"), None);
+    // Earlier exact rule (5) beats later suffix rule (10).
+    assert_eq!(trie.lookup("api.example.com"), Some(5));
+    // Earlier suffix rule (10) beats later exact rule (25).
+    assert_eq!(trie.lookup("late.example.com"), Some(10));
+
+    let set =
+        parse_domain_set("# comment\n\n.example.org // trailing comment\nexact.example.net\n");
+    assert!(set.contains("example.org"));
+    assert!(set.contains("sub.example.org"));
+    assert!(!set.contains("notexample.org"));
+    assert!(set.contains("exact.example.net"));
+    assert!(!set.contains("sub.exact.example.net"));
+}
+
+#[test]
+fn ip_cidr_canonical_mapped_and_nat64_matching() {
+    let v4_net = IpCidrNet::parse("192.0.2.0/24").expect("v4 cidr");
+    let v6_net = IpCidrNet::parse("2001:db8::/32").expect("v6 cidr");
+
+    assert!(v4_net.contains(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77))));
+    assert!(!v4_net.contains(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+    // IPv4-mapped IPv6 matches IPv4 CIDR.
+    let mapped: IpAddr = "::ffff:192.0.2.77".parse().expect("mapped v6");
+    assert!(v4_net.contains(mapped));
+    // RFC 6052 NAT64 64:ff9b::/96 extracts embedded IPv4 192.0.2.77 (0xc000:024d).
+    let nat64: IpAddr = "64:ff9b::c000:024d".parse().expect("nat64 v6");
+    assert!(v4_net.contains(nat64));
+    assert!(!v6_net.contains(nat64));
+    assert!(v6_net.contains("2001:db8:abcd::1".parse().expect("doc v6")));
+    assert!(!v6_net.contains(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+}
+
+#[test]
+fn real_maxminddb_binary_decoding_country_asn_and_nat64() {
+    let mut builder = MiniMmdbBuilder::new();
+    builder.insert_v4(Ipv4Addr::new(192, 0, 2, 0), 24, "CN", 64512);
+    builder.insert_v4(Ipv4Addr::new(198, 51, 100, 0), 24, "US", 64513);
+    builder.insert_v6("2001:db8:1::".parse().expect("v6"), 48, "JP", 64514);
+    let mmdb_bytes = Arc::new(builder.build());
+
+    let reader = MaxMindGeoAsn::from_combined_bytes(mmdb_bytes).expect("valid miniature MMDB");
+    assert_eq!(
+        reader
+            .lookup_country(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42)))
+            .as_deref(),
+        Some("CN")
+    );
+    assert_eq!(
+        reader.lookup_asn(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 42))),
+        Some(64512)
+    );
+    assert_eq!(
+        reader
+            .lookup_country("::ffff:198.51.100.9".parse().expect("mapped"))
+            .as_deref(),
+        Some("US")
+    );
+    assert_eq!(
+        reader.lookup_asn("::ffff:198.51.100.9".parse().expect("mapped")),
+        Some(64513)
+    );
+    // RFC 6052 NAT64 64:ff9b::192.0.2.99 (c000:0263) resolves via embedded IPv4!
+    let nat64_cn: IpAddr = "64:ff9b::c000:0263".parse().expect("nat64 cn");
+    assert_eq!(reader.lookup_country(nat64_cn).as_deref(), Some("CN"));
+    assert_eq!(reader.lookup_asn(nat64_cn), Some(64512));
+    assert_eq!(
+        reader
+            .lookup_country("2001:db8:1::99".parse().expect("jp v6"))
+            .as_deref(),
+        Some("JP")
+    );
+    assert_eq!(
+        reader.lookup_asn("2001:db8:1::99".parse().expect("jp v6")),
+        Some(64514)
+    );
+    assert_eq!(
+        reader.lookup_country(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
+        None
+    );
+}
+
+#[test]
+fn parser_rule_set_warnings_attribution_and_all_predicates() {
+    let mut resources = RuleResources::new();
+    resources.insert_domain_set_text("ads.list", ".ads.example.com\ntracker.example.org\n");
+    resources.insert_rule_set_text(
+        "media.list",
+        "\
+# Media rule-set with unsupported entries that must warn and skip
+URL-REGEX,^https://example.com/ad
+USER-AGENT,BadBot*
+DOMAIN-SUFFIX,video.example.net
+IP-CIDR,203.0.113.0/24,no-resolve
+",
+    );
+
+    let rules_text = "\
+DOMAIN-SET,ads.list,REJECT,pre-matching
+DOMAIN,exact.example.com,DIRECT
+DOMAIN-KEYWORD,telemetry,REJECT,pre-matching
+RULE-SET,media.list,MediaProxy
+PROCESS-NAME,curl,CurlPolicy
+IN-PORT,1080-1085,LocalProxy
+DEST-PORT,8443;9000-9010,AltPort
+SRC-IP,192.0.2.0/24,LanPolicy
+PROTOCOL,QUIC,REJECT
+AND,((DOMAIN-SUFFIX,corp.example.org),(DEST-PORT,443)),CorpProxy
+OR,((PROTOCOL,HTTP),(NOT,((DEST-PORT,80)))),OrPolicy
+FINAL,FallbackProxy,dns-failed
+";
+
+    let snapshot = RouterSnapshot::from_rules_text(rules_text, &resources, Arc::new(EmptyGeoAsn))
+        .expect("compile rules");
+
+    // Two unsupported RULE-SET entries (URL-REGEX, USER-AGENT) produced warnings without error.
+    assert_eq!(snapshot.warnings().len(), 2);
+    assert_eq!(snapshot.warnings()[0].source.as_deref(), Some("media.list"));
+    assert_eq!(snapshot.warnings()[0].line, 2);
+    assert_eq!(snapshot.warnings()[1].line, 3);
+
+    // DNS pre-matching rejects ads and telemetry without resolving IPs.
+    let pre = snapshot
+        .evaluate_dns_pre_match("sub.ads.example.com")
+        .expect("pre-match reject");
+    assert_eq!(pre.action, RuleAction::Reject);
+    assert_eq!(pre.attribution.rule_index, 0);
+    assert!(
+        snapshot
+            .evaluate_dns_pre_match("my-telemetry.example.com")
+            .is_some()
+    );
+    assert!(
+        snapshot
+            .evaluate_dns_pre_match("exact.example.com")
+            .is_none()
+    );
+
+    // RULE-SET attribution records both rule_set_name and exact line number inside the file.
+    let media_meta = domain_meta("cdn.video.example.net", 443);
+    let Phase1Result::Decided(media_dec) = snapshot.evaluate_phase1(&media_meta, Some(6152)) else {
+        panic!("expected immediate decision");
+    };
+    assert_eq!(media_dec.action, RuleAction::Policy("MediaProxy".into()));
+    assert_eq!(
+        media_dec.attribution.rule_set_name.as_deref(),
+        Some("media.list")
+    );
+    assert_eq!(media_dec.attribution.rule_set_line, Some(4));
+
+    // PROCESS-NAME matches basename case-insensitively on full executable path.
+    let mut proc_meta = domain_meta("unknown.example.com", 443);
+    proc_meta.process_name = Some(Arc::from("/opt/local/bin/CURL"));
+    let Phase1Result::Decided(proc_dec) = snapshot.evaluate_phase1(&proc_meta, None) else {
+        panic!("expected process match");
+    };
+    assert_eq!(proc_dec.action, RuleAction::Policy("CurlPolicy".into()));
+
+    // IN-PORT range matches.
+    let mut port_meta = domain_meta("unknown.example.com", 443);
+    port_meta.process_name = None;
+    let Phase1Result::Decided(in_dec) = snapshot.evaluate_phase1(&port_meta, Some(1082)) else {
+        panic!("expected in-port match");
+    };
+    assert_eq!(in_dec.action, RuleAction::Policy("LocalProxy".into()));
+
+    // DEST-PORT list + range matches.
+    let mut dest_meta = domain_meta("unknown.example.com", 9005);
+    dest_meta.process_name = None;
+    let Phase1Result::Decided(dest_dec) = snapshot.evaluate_phase1(&dest_meta, None) else {
+        panic!("expected dest-port match");
+    };
+    assert_eq!(dest_dec.action, RuleAction::Policy("AltPort".into()));
+
+    // PROTOCOL,QUIC matches UDP/443 or SniffQuicSni.
+    let mut quic_meta = domain_meta("unknown.example.com", 443);
+    quic_meta.process_name = None;
+    quic_meta.protocol = TransportProtocol::Udp;
+    quic_meta.domain_source = Some(DomainSource::SniffQuicSni);
+    let Phase1Result::Decided(quic_dec) = snapshot.evaluate_phase1(&quic_meta, None) else {
+        panic!("expected quic match");
+    };
+    assert_eq!(quic_dec.action, RuleAction::Reject);
+
+    // AND combinator matches corp.example.org:443.
+    let mut corp_meta = domain_meta("mail.corp.example.org", 443);
+    corp_meta.process_name = None;
+    let Phase1Result::Decided(corp_dec) = snapshot.evaluate_phase1(&corp_meta, None) else {
+        panic!("expected AND match");
+    };
+    assert_eq!(corp_dec.action, RuleAction::Policy("CorpProxy".into()));
+
+    // SRC-IP matches 192.0.2.10.
+    let src_meta = ip_meta(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 80);
+    let Phase1Result::Decided(src_dec) = snapshot.evaluate_phase1(&src_meta, None) else {
+        panic!("expected SRC-IP match");
+    };
+    assert_eq!(src_dec.action, RuleAction::Policy("LanPolicy".into()));
+}
+
+#[test]
+fn two_phase_zero_leak_dns_and_dns_failed_final() {
+    let mut geo = StaticGeoAsnMap::new();
+    geo.insert_country(IpCidrNet::parse("192.0.2.0/24").expect("cn"), "CN");
+    geo.insert_country(IpCidrNet::parse("198.51.100.0/24").expect("us"), "US");
+    geo.insert_asn(IpCidrNet::parse("198.51.100.0/24").expect("us"), 64520);
+
+    let rules_text = "\
+DOMAIN-SUFFIX,direct.example.com,DIRECT
+IP-CIDR,203.0.113.0/24,NoResolveHit,no-resolve
+GEOIP,LAN,DIRECT,no-resolve
+GEOIP,CN,DIRECT
+IP-ASN,64520,AsnProxy
+DEST-PORT,8080,LatePort
+FINAL,ProxyGroup,dns-failed
+";
+    let snapshot = Arc::new(
+        RouterSnapshot::from_rules_text(rules_text, &RuleResources::new(), Arc::new(geo))
+            .expect("compile rules"),
+    );
+    let engine = RouterEngine::new(snapshot);
+
+    let mut dns = MockDns::new();
+    dns.insert(
+        "domestic.example.net",
+        Ok(vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50))]),
+    );
+    dns.insert(
+        "foreign.example.org",
+        Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88))]),
+    );
+    dns.insert(
+        "broken.example.org",
+        Err(DnsResolveError::Transport("timeout".into())),
+    );
+
+    // 1. Earlier DOMAIN-SUFFIX matches in Phase 1 with ZERO DNS calls.
+    let d1 = block_on(engine.evaluate(&domain_meta("a.direct.example.com", 443), None, &dns));
+    assert_eq!(d1.action, RuleAction::Direct);
+    assert_eq!(dns.tier2_calls(), 0);
+    assert_eq!(dns.tier1_calls(), 0);
+
+    // 2. Unlisted domain skips no-resolve IP-CIDR & GEOIP,LAN and pauses at rule 3 (GEOIP,CN).
+    let dom_meta = domain_meta("domestic.example.net", 443);
+    assert_eq!(
+        engine.evaluate_phase1(&dom_meta, None),
+        Phase1Result::NeedsTier2Dns {
+            domain: Arc::from("domestic.example.net"),
+            resume_index: 3,
+        }
+    );
+    let d2 = block_on(engine.evaluate(&dom_meta, None, &dns));
+    assert_eq!(d2.action, RuleAction::Direct);
+    assert_eq!(
+        d2.resolved_ip,
+        Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50)))
+    );
+    assert_eq!(dns.tier2_calls(), 1);
+    assert_eq!(dns.tier1_calls(), 0);
+
+    // 3. Foreign domain misses GEOIP,CN and matches IP-ASN,64520 after single Tier-2 query.
+    let d3 = block_on(engine.evaluate(&domain_meta("foreign.example.org", 443), None, &dns));
+    assert_eq!(d3.action, RuleAction::Policy("AsnProxy".into()));
+    assert_eq!(
+        d3.resolved_ip,
+        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88)))
+    );
+    assert_eq!(dns.tier2_calls(), 2);
+
+    // 4. Transport failure on Tier-2 immediately triggers FINAL,ProxyGroup,dns-failed (skipping LatePort).
+    let d4 = block_on(engine.evaluate(&domain_meta("broken.example.org", 8080), None, &dns));
+    assert_eq!(d4.action, RuleAction::Policy("ProxyGroup".into()));
+    assert_eq!(d4.attribution.rule_index, 6);
+    assert_eq!(dns.tier2_calls(), 3);
+
+    // 5. Real-IP target matching no-resolve IP-CIDR never invokes DNS.
+    let d5 = block_on(engine.evaluate(
+        &ip_meta(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 443),
+        None,
+        &dns,
+    ));
+    assert_eq!(d5.action, RuleAction::Policy("NoResolveHit".into()));
+    assert_eq!(dns.tier2_calls(), 3);
+
+    // 6. Hot reload swap via ArcSwap updates subsequent decisions lock-free.
+    let new_snap = Arc::new(
+        RouterSnapshot::from_rules_text(
+            "FINAL,NewGroup\n",
+            &RuleResources::new(),
+            Arc::new(EmptyGeoAsn),
+        )
+        .expect("new snap"),
+    );
+    let old = engine.swap(new_snap);
+    assert_eq!(old.rules().len(), 7);
+    let d6 = block_on(engine.evaluate(&domain_meta("anything.example.com", 443), None, &dns));
+    assert_eq!(d6.action, RuleAction::Policy("NewGroup".into()));
+}
+
+#[test]
+fn combinators_short_circuit_dns_and_nat64_end_to_end() {
+    let mut geo = StaticGeoAsnMap::new();
+    geo.insert_country(IpCidrNet::parse("192.0.2.0/24").expect("cn"), "CN");
+    geo.insert_asn(IpCidrNet::parse("192.0.2.0/24").expect("cn"), 64599);
+
+    let mut resources = RuleResources::new();
+    resources.insert_rule_set_text(
+        "pre.list",
+        "DOMAIN-SUFFIX,blocked.example.com\nIP-CIDR,192.0.2.0/24\n",
+    );
+
+    let rules_text = "\
+RULE-SET,pre.list,REJECT,no-resolve,pre-matching
+AND,((DOMAIN-SUFFIX,short.example.com),(IP-CIDR,192.0.2.0/24)),ShortAnd
+OR,((DOMAIN-SUFFIX,orhit.example.com),(GEOIP,CN)),OrHit
+NOT,((GEOIP,CN)),NotCn
+DEST-PORT,8080,FallbackPort
+FINAL,DefaultProxy
+";
+    let snapshot =
+        RouterSnapshot::from_rules_text(rules_text, &resources, Arc::new(geo)).expect("compile");
+
+    // RULE-SET with pre-matching rejects domain entries at DNS time and ignores IP entries.
+    let pre = snapshot
+        .evaluate_dns_pre_match("x.blocked.example.com")
+        .expect("pre-match rule-set");
+    assert_eq!(pre.action, RuleAction::Reject);
+    assert_eq!(pre.attribution.rule_set_name.as_deref(), Some("pre.list"));
+    assert_eq!(pre.attribution.rule_set_line, Some(1));
+
+    // OR short-circuits on DOMAIN-SUFFIX without requiring Tier-2 DNS.
+    let Phase1Result::Decided(or_dec) =
+        snapshot.evaluate_phase1(&domain_meta("sub.orhit.example.com", 443), None)
+    else {
+        panic!("OR must short-circuit without DNS");
+    };
+    assert_eq!(or_dec.action, RuleAction::Policy("OrHit".into()));
+
+    // AND fails fast on non-matching DOMAIN-SUFFIX; OR at index 2 pauses for its GEOIP,CN branch.
+    assert_eq!(
+        snapshot.evaluate_phase1(&domain_meta("other.example.net", 8080), None),
+        Phase1Result::NeedsTier2Dns {
+            domain: Arc::from("other.example.net"),
+            resume_index: 2,
+        }
+    );
+
+    // Without dns-failed on FINAL, Transport error skips OR(GEOIP,CN) and matches NOT((GEOIP,CN)).
+    let err = DnsResolveError::Transport("unreachable".into());
+    let phase2_err =
+        snapshot.evaluate_phase2(&domain_meta("other.example.net", 8080), None, 2, Err(&err));
+    assert_eq!(phase2_err.action, RuleAction::Policy("NotCn".into()));
+
+    // With CN IP resolved, OR at index 2 matches OrHit.
+    let cn_ips = [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))];
+    let phase2_cn = snapshot.evaluate_phase2(
+        &domain_meta("other.example.net", 8080),
+        None,
+        2,
+        Ok(&cn_ips),
+    );
+    assert_eq!(phase2_cn.action, RuleAction::Policy("OrHit".into()));
+    assert_eq!(phase2_cn.resolved_ip, Some(cn_ips[0]));
+
+    // RFC 6052 NAT64 64:ff9b::192.0.2.77 (c000:024d) matches IP-CIDR/GEOIP inside RULE-SET & NOT.
+    let nat64_ip: IpAddr = "64:ff9b::c000:024d".parse().expect("nat64");
+    let Phase1Result::Decided(nat64_dec) = snapshot.evaluate_phase1(&ip_meta(nat64_ip, 443), None)
+    else {
+        panic!("IP target decides in Phase 1");
+    };
+    assert_eq!(nat64_dec.action, RuleAction::Reject);
+    assert_eq!(nat64_dec.attribution.rule_set_line, Some(2));
+}
+
+#[test]
+fn parser_enforces_max_rule_nesting_depth_without_stack_overflow() {
+    let build_nested = |depth: usize| -> String {
+        let mut expr = "(DOMAIN,example.com)".to_owned();
+        for _ in 0..depth {
+            expr = format!("(NOT,({expr}))");
+        }
+        // Strip outermost parens so top-level rule starts with NOT,(...)
+        let trimmed = expr
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .expect("wrapped");
+        format!("{trimmed},DIRECT")
+    };
+
+    let resources = RuleResources::new();
+    // Exact MAX_RULE_NESTING_DEPTH succeeds.
+    let at_limit = build_nested(MAX_RULE_NESTING_DEPTH);
+    assert!(parse_rule_line(&at_limit, 1, &resources).is_ok());
+
+    // One past MAX_RULE_NESTING_DEPTH fails cleanly with RuleParseError.
+    let over_limit = build_nested(MAX_RULE_NESTING_DEPTH + 1);
+    let err = parse_rule_line(&over_limit, 7, &resources).expect_err("must reject excessive depth");
+    assert_eq!(err.line, 7);
+    assert!(err.message.contains("nesting depth"));
+
+    // Adversarial deeply nested RULE-SET entry emits a warning and skips cleanly.
+    let mut deep_rs = "(DOMAIN,example.com)".to_owned();
+    for _ in 0..128 {
+        deep_rs = format!("(NOT,({deep_rs}))");
+    }
+    let deep_rs_line = deep_rs
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .expect("wrapped");
+    let (entries, warnings) = parse_rule_set("untrusted.list", deep_rs_line, false);
+    assert!(entries.is_empty());
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].message.contains("nesting depth"));
+}
+
+#[test]
+fn dns_pre_match_respects_earlier_allow_rules_top_to_bottom() {
+    let mut resources = RuleResources::new();
+    resources.insert_rule_set_text("allow.list", "DOMAIN,vip.ads.example.com\n");
+
+    let rules_text = "\
+DOMAIN,safe.ads.example.com,DIRECT
+RULE-SET,allow.list,ProxyGroup
+DOMAIN-SUFFIX,ads.example.com,REJECT,pre-matching
+FINAL,DIRECT
+";
+    let snapshot = RouterSnapshot::from_rules_text(rules_text, &resources, Arc::new(EmptyGeoAsn))
+        .expect("compile");
+
+    // Earlier unconditional allow rules prevent the later pre-matching REJECT from firing.
+    assert_eq!(
+        snapshot.evaluate_dns_pre_match("safe.ads.example.com"),
+        None
+    );
+    assert_eq!(snapshot.evaluate_dns_pre_match("vip.ads.example.com"), None);
+
+    // Other subdomains still hit the pre-matching REJECT rule at DNS time.
+    let rejected = snapshot
+        .evaluate_dns_pre_match("tracker.ads.example.com")
+        .expect("non-whitelisted ad subdomain rejected");
+    assert_eq!(rejected.action, RuleAction::Reject);
+    assert_eq!(rejected.attribution.rule_index, 2);
+}
+
+#[test]
+fn domain_trie_indexes_non_ascii_utf8_and_reports_insertion_status() {
+    let mut trie = DomainTrie::new();
+    assert!(!trie.insert_exact("", 0));
+    assert!(!trie.insert_suffix("...", 1));
+
+    // Internationalized UTF-8 label (non-CJK Latin-1 diacritic) indexes via 256-entry root table.
+    let utf8_domain = "caf\u{00e9}.example.com";
+    let utf8_tld = "example.m\u{00fc}nchen";
+    assert!(trie.insert_exact(utf8_domain, 3));
+    assert!(trie.insert_suffix(utf8_tld, 4));
+    assert_eq!(trie.lookup(utf8_domain), Some(3));
+    assert_eq!(trie.lookup("sub.example.m\u{00fc}nchen"), Some(4));
+    assert_eq!(trie.lookup("notexample.m\u{00fc}nchen"), None);
+
+    let rules_text = format!(
+        "DOMAIN,{utf8_domain},DirectUtf8\nDOMAIN-SUFFIX,{utf8_tld},SuffixUtf8\nFINAL,DIRECT\n"
+    );
+    let snapshot =
+        RouterSnapshot::from_rules_text(&rules_text, &RuleResources::new(), Arc::new(EmptyGeoAsn))
+            .expect("compile utf8 rules");
+    let Phase1Result::Decided(d1) = snapshot.evaluate_phase1(&domain_meta(utf8_domain, 443), None)
+    else {
+        panic!("expected immediate decision");
+    };
+    assert_eq!(d1.action, RuleAction::Policy("DirectUtf8".into()));
+
+    let Phase1Result::Decided(d2) =
+        snapshot.evaluate_phase1(&domain_meta("api.example.m\u{00fc}nchen", 443), None)
+    else {
+        panic!("expected immediate decision");
+    };
+    assert_eq!(d2.action, RuleAction::Policy("SuffixUtf8".into()));
+}
+
+#[test]
+fn parser_quote_aware_comments_unquoting_and_nested_domain_set() {
+    let mut resources = RuleResources::new();
+    resources.insert_domain_set_text("ads", ".ads.example.com\n");
+
+    let rules_text = "\
+DOMAIN,example.com,DIRECT ; semicolon comment
+DOMAIN,tab.example.org,DIRECT\t# tab hash comment
+PROCESS-NAME,\"App, Inc.\", \"Quoted # ; // Group\" // trailing comment
+AND,((DOMAIN-SET,\"ads\"),(DEST-PORT,443)),REJECT ; nested domain-set
+FINAL,\"My Group\" ; final inline comment
+";
+    let snapshot = RouterSnapshot::from_rules_text(rules_text, &resources, Arc::new(EmptyGeoAsn))
+        .expect("compile quoted and commented rules");
+
+    let Phase1Result::Decided(d1) =
+        snapshot.evaluate_phase1(&domain_meta("example.com", 443), None)
+    else {
+        panic!("expected direct");
+    };
+    assert_eq!(d1.action, RuleAction::Direct);
+
+    let Phase1Result::Decided(d2) =
+        snapshot.evaluate_phase1(&domain_meta("tab.example.org", 443), None)
+    else {
+        panic!("expected direct");
+    };
+    assert_eq!(d2.action, RuleAction::Direct);
+
+    let mut proc_meta = domain_meta("other.example.net", 80);
+    proc_meta.process_name = Some(Arc::from("/Applications/App, Inc."));
+    let Phase1Result::Decided(d3) = snapshot.evaluate_phase1(&proc_meta, None) else {
+        panic!("expected quoted process rule");
+    };
+    assert_eq!(d3.action, RuleAction::Policy("Quoted # ; // Group".into()));
+
+    let mut ads_443 = domain_meta("banner.ads.example.com", 443);
+    ads_443.process_name = None;
+    let Phase1Result::Decided(d4) = snapshot.evaluate_phase1(&ads_443, None) else {
+        panic!("expected nested DOMAIN-SET AND match");
+    };
+    assert_eq!(d4.action, RuleAction::Reject);
+
+    let mut ads_80 = domain_meta("banner.ads.example.com", 80);
+    ads_80.process_name = None;
+    let Phase1Result::Decided(d5) = snapshot.evaluate_phase1(&ads_80, None) else {
+        panic!("expected unquoted FINAL match");
+    };
+    assert_eq!(d5.action, RuleAction::Policy("My Group".into()));
+}
+
+#[test]
+fn serde_json_roundtrip_decision_and_value_types() {
+    let decision = RuleDecision {
+        action: RuleAction::Policy("SMART".into()),
+        attribution: RuleAttribution {
+            rule_index: 4,
+            source_line: 19,
+            rule_summary: Arc::from("DOMAIN-SUFFIX,example.com,SMART"),
+            rule_set_name: Some(Arc::from("global.list")),
+            rule_set_line: Some(12),
+            eval_micros: 15,
+        },
+        resolved_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+    };
+    let encoded = serde_json::to_string(&decision).expect("serialize decision");
+    let decoded: RuleDecision = serde_json::from_str(&encoded).expect("deserialize decision");
+    assert_eq!(decoded, decision);
+
+    let cidr = IpCidrNet::parse("2001:db8::/32").expect("v6 cidr");
+    let cidr_json = serde_json::to_string(&cidr).expect("serialize cidr");
+    assert_eq!(cidr_json, "\"2001:db8::/32\"");
+    let cidr_back: IpCidrNet = serde_json::from_str(&cidr_json).expect("deserialize cidr");
+    assert_eq!(cidr_back, cidr);
+
+    let ports = PortSpec::parse("80,443,8000-8080").expect("ports");
+    let ports_json = serde_json::to_string(&ports).expect("serialize ports");
+    let ports_back: PortSpec = serde_json::from_str(&ports_json).expect("deserialize ports");
+    assert_eq!(ports_back, ports);
+
+    let proto_json = serde_json::to_string(&ProtocolPredicate::Quic).expect("serialize proto");
+    let proto_back: ProtocolPredicate =
+        serde_json::from_str(&proto_json).expect("deserialize proto");
+    assert_eq!(proto_back, ProtocolPredicate::Quic);
+}
+
+#[derive(Debug, Clone)]
+enum GenRuleSpec {
+    Domain(String, u8),
+    Suffix(String, u8),
+    Keyword(String, u8),
+    DestPort(u16, u8),
+}
+
+fn reference_linear_eval(rules: &[CompiledRule], domain: &str, port: u16) -> RuleAction {
+    for rule in rules {
+        let matched = match &rule.kind {
+            CompiledRuleKind::Match(Condition::Domain(d)) => domain.eq_ignore_ascii_case(d),
+            CompiledRuleKind::Match(Condition::DomainSuffix(s)) => {
+                domain.eq_ignore_ascii_case(s)
+                    || domain
+                        .to_ascii_lowercase()
+                        .ends_with(&format!(".{}", s.to_ascii_lowercase()))
+            }
+            CompiledRuleKind::Match(Condition::DomainKeyword(k)) => domain
+                .to_ascii_lowercase()
+                .contains(&k.to_ascii_lowercase()),
+            CompiledRuleKind::Match(Condition::DestPort(spec)) => spec.matches(port),
+            CompiledRuleKind::Final { .. } => true,
+            _ => false,
+        };
+        if matched {
+            return rule.action.clone();
+        }
+    }
+    RuleAction::Direct
+}
+
+fn rule_spec_strategy() -> impl Strategy<Value = GenRuleSpec> {
+    let domains = prop_oneof![
+        Just("example.com".to_owned()),
+        Just("api.example.com".to_owned()),
+        Just("sub.api.example.com".to_owned()),
+        Just("notexample.com".to_owned()),
+        Just("example.org".to_owned()),
+    ];
+    let keywords = prop_oneof![
+        Just("api".to_owned()),
+        Just("example".to_owned()),
+        Just("sub".to_owned()),
+    ];
+    let ports = prop_oneof![Just(80u16), Just(443u16), Just(8080u16)];
+    prop_oneof![
+        (domains.clone(), 0u8..4).prop_map(|(d, p)| GenRuleSpec::Domain(d, p)),
+        (domains, 0u8..4).prop_map(|(d, p)| GenRuleSpec::Suffix(d, p)),
+        (keywords, 0u8..4).prop_map(|(k, p)| GenRuleSpec::Keyword(k, p)),
+        (ports, 0u8..4).prop_map(|(pt, p)| GenRuleSpec::DestPort(pt, p)),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn trie_indexed_snapshot_matches_linear_precedence(
+        specs in proptest::collection::vec(rule_spec_strategy(), 1..25),
+        query_domain in prop_oneof![
+            Just("example.com"),
+            Just("api.example.com"),
+            Just("sub.api.example.com"),
+            Just("notexample.com"),
+            Just("other.example.net"),
+        ],
+        query_port in prop_oneof![Just(80u16), Just(443u16), Just(8080u16)],
+    ) {
+        let mut compiled = Vec::with_capacity(specs.len() + 1);
+        for (idx, spec) in specs.into_iter().enumerate() {
+            let line = u32::try_from(idx + 1).expect("line");
+            let (cond, policy_id) = match spec {
+                GenRuleSpec::Domain(d, p) => (Condition::Domain(d), p),
+                GenRuleSpec::Suffix(s, p) => (Condition::DomainSuffix(s), p),
+                GenRuleSpec::Keyword(k, p) => (Condition::DomainKeyword(k), p),
+                GenRuleSpec::DestPort(pt, p) => (Condition::DestPort(PortSpec::single(pt)), p),
+            };
+            compiled.push(CompiledRule {
+                index: idx,
+                source_line: line,
+                summary: Arc::from(format!("rule-{idx}")),
+                kind: CompiledRuleKind::Match(cond),
+                action: RuleAction::Policy(format!("P{policy_id}")),
+                pre_matching: false,
+            });
+        }
+        compiled.push(CompiledRule {
+            index: compiled.len(),
+            source_line: 999,
+            summary: Arc::from("FINAL,DIRECT"),
+            kind: CompiledRuleKind::Final { dns_failed: false },
+            action: RuleAction::Direct,
+            pre_matching: false,
+        });
+
+        let expected = reference_linear_eval(&compiled, query_domain, query_port);
+        let snapshot = RouterSnapshot::new(compiled, Arc::new(EmptyGeoAsn), Vec::new());
+        let meta = domain_meta(query_domain, query_port);
+        let Phase1Result::Decided(actual) = snapshot.evaluate_phase1(&meta, None) else {
+            prop_assert!(false, "domain/port rules must never require DNS");
+            unreachable!();
+        };
+        prop_assert_eq!(actual.action, expected);
+    }
+
+    #[test]
+    fn fuzz_rule_line_parser_never_panics(line in ".*") {
+        let resources = RuleResources::new();
+        let _ = parse_rule_line(&line, 1, &resources);
+        let _ = parse_rule_set("fuzz.list", &line, false);
+    }
+}

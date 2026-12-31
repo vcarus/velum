@@ -35,17 +35,71 @@ as_conversions = "deny"
 
 [workspace.dependencies]
 anyhow = "1"
+arc-swap = "1.9"
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 bytes = "1"
-tokio = { version = "1.50", features = [
-    "rt-multi-thread",
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+maxminddb = "0.35"
+md-5 = { version = "0.11", default-features = false, features = ["alloc"] }
+proptest = "1"
+quinn = { version = "0.11", default-features = false, features = [
+    "runtime-tokio",
+    "aws-lc-rs",
+    "rustls-aws-lc-rs",
+    "bloom",
+] }
+quinn-proto = { version = "0.11", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustix = { version = "1", default-features = false, features = [
+    "fs",
     "net",
+    "process",
+    "std",
+    "system",
+    "time",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "prefer-post-quantum",
+    "std",
+    "tls12",
+] }
+rustls-pki-types = { version = "1.16", default-features = false, features = ["std"] }
+rustls-platform-verifier = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shadowsocks = { version = "1.25", default-features = false, features = [
+    "aead-cipher",
+    "aead-cipher-2022",
+    "aead-cipher-2022-extra",
+] }
+socket2 = { version = "0.6", features = ["all"] }
+tempfile = "3"
+tokio = { version = "1.50", features = [
+    "fs",
     "io-util",
     "macros",
+    "net",
+    "rt-multi-thread",
     "signal",
-    "time",
     "sync",
+    "time",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "aws_lc_rs",
+    "tls12",
 ] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "ansi",
+    "fmt",
+    "smallvec",
+    "std",
+] }
+zeroize = { version = "1", features = ["derive"] }
 # Pinned to `vcarus/volto` `main` commit `23a5c6d6` (PR #330, D172 `InProcessClient` and Apple
 # Darwin target support; tracked in `dev_docs/upstream-gates.md`, V001).
 volto = { git = "https://github.com/vcarus/volto", rev = "23a5c6d615b7636879556061d12bca3e50f2572c" }
