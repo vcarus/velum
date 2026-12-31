@@ -1178,6 +1178,45 @@ G = select, B, policy-path=https://example.com/sub?token=ultra-secret-sub-token
     assert!(!err.message.contains("secret-toml-line-no-equals"));
 }
 
+#[test]
+fn cst_index_tracks_inert_unsupported_rules_across_mutations() {
+    let conf = "\
+[Rule]
+DOMAIN,first.example.com,DIRECT
+URL-REGEX,^https://ads\\.example\\.com,REJECT
+DOMAIN,second.example.com,DIRECT
+USER-AGENT,LegacyClient*,REJECT
+FINAL,DIRECT
+";
+    let mut doc = ProfileDocument::parse(conf).expect("parse");
+    let compiled = doc.compile().expect("compile");
+    assert_eq!(compiled.total_cst_rules, 5);
+    assert_eq!(compiled.rules.len(), 3);
+    assert_eq!(compiled.rules[0].cst_index, 0);
+    assert_eq!(compiled.rules[1].cst_index, 2);
+    assert_eq!(compiled.rules[2].cst_index, 4);
+
+    // Toggling compiled.rules[1] via its cst_index (2) disables second.example.com without
+    // touching the inert URL-REGEX line at CST slot 1.
+    doc.set_rule_enabled(compiled.rules[1].cst_index, false)
+        .expect("disable slot 2");
+    let recompiled = doc.compile().expect("recompile");
+    assert!(recompiled.rules[0].enabled);
+    assert!(!recompiled.rules[1].enabled);
+    assert!(doc.to_string().contains("URL-REGEX,^https://ads"));
+
+    // Swapping compiled.rules[0] (slot 0) and compiled.rules[1] (slot 2) using a full 5-slot
+    // permutation keeps inert rules at slots 1 and 3 anchored in place.
+    doc.reorder_rules(&[2, 1, 0, 3, 4])
+        .expect("reorder 5 CST slots");
+    let after_swap = doc.compile().expect("compile after swap");
+    assert_eq!(after_swap.total_cst_rules, 5);
+    assert!(!after_swap.rules[0].enabled);
+    assert_eq!(after_swap.rules[0].cst_index, 0);
+    assert!(after_swap.rules[1].enabled);
+    assert_eq!(after_swap.rules[1].cst_index, 2);
+}
+
 proptest! {
     #[test]
     fn prop_cst_round_trips_any_surge_like_document(

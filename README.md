@@ -14,10 +14,35 @@ Velum is a modular, memory-safe proxy client written in Rust for macOS first, wi
 - Rust toolchain MSRV `1.101` (Rust 2024 edition).
 - CMake and `libclang` for building `aws-lc-sys`.
 
+## Quick start
+
+Validate an existing profile offline, convert a Surge profile with companion `bauta.toml` files, or inspect a running `velumd` daemon with `velumctl`:
+
+```sh
+# Offline profile validation (syntax, DAG chaining, and group acyclicity)
+velumctl check /path/to/velum.conf
+
+# Convert Surge.conf + companion bauta.toml into a native Velum profile
+velumctl import-surge /path/to/Surge.conf \
+  --bauta-toml /etc/bauta/edge.toml=/path/to/edge.toml \
+  --out /path/to/velum.conf
+
+# Inspect running daemon status, dry-run a rule, and probe two-tier DNS
+velumctl status
+velumctl test-rule api.example.com 443 --process curl
+velumctl probe-dns api.example.com --qtype A
+velumctl lockdown status
+```
+
 ## Documentation
 
-- [Architecture overview](docs/architecture.md#workspace-layout)
+- [Architecture and data-plane flow](docs/architecture.md#data-plane-packet-flow)
+- [Workspace layout and `unsafe` boundaries](docs/architecture.md#workspace-layout)
 - [Privilege separation and VIF lockdown](docs/architecture.md#privilege-separation-and-vif-lockdown)
+- [Configuration reference (`[General]`, `[Proxy]`, `[Rule]`)](docs/configuration.md#general-section)
+- [Telegram MTProto inbound and Surge import](docs/configuration.md#local-telegram-mtproto-inbound)
+- [Operations, `pf` anchor, and `HelperLockdownMachine`](docs/operations.md#enhanced-mode-and-pf-comvelum-anchor)
+- [`velumctl` CLI reference](docs/operations.md#velumctl-cli-reference)
 
 ## License
 

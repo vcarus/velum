@@ -2497,20 +2497,32 @@ fn target_host_to_sni(host: &TargetHost) -> String {
     }
 }
 
-/// Parses a `host:port` or bare IP `proxy-test-udp` string into a [`TargetAddr`].
+/// Parses a `host:port`, bare IP, or Surge `domain@server[:port]` `proxy-test-udp` string into a
+/// [`TargetAddr`].
 #[must_use]
 pub(crate) fn parse_udp_probe_target(raw: &str) -> Option<TargetAddr> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+    let server_part = match trimmed.split_once('@') {
+        Some((domain, srv)) => {
+            let d = domain.trim();
+            let s = srv.trim();
+            if d.is_empty() || s.is_empty() {
+                return None;
+            }
+            s
+        }
+        None => trimmed,
+    };
+    if let Ok(sa) = server_part.parse::<SocketAddr>() {
         return (sa.port() > 0).then(|| TargetAddr::from_socket_addr(sa));
     }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+    if let Ok(ip) = server_part.parse::<IpAddr>() {
         return Some(TargetAddr::new(TargetHost::from_ip(ip), 53));
     }
-    if let Some((host, port_s)) = trimmed.rsplit_once(':')
+    if let Some((host, port_s)) = server_part.rsplit_once(':')
         && let Ok(port) = port_s.parse::<u16>()
         && !host.is_empty()
         && port > 0
@@ -2556,6 +2568,18 @@ mod tests {
             parse_udp_probe_target("dns.example.com:5353"),
             Some(TargetAddr::from_domain("dns.example.com", 5353))
         );
+        assert_eq!(
+            parse_udp_probe_target("example.com@1.1.1.1"),
+            Some(TargetAddr::from_socket_addr(
+                "1.1.1.1:53".parse().expect("valid")
+            ))
+        );
+        assert_eq!(
+            parse_udp_probe_target("example.com@dns.example.com:5353"),
+            Some(TargetAddr::from_domain("dns.example.com", 5353))
+        );
+        assert!(parse_udp_probe_target("@1.1.1.1").is_none());
+        assert!(parse_udp_probe_target("example.com@").is_none());
     }
 
     #[test]

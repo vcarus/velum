@@ -1,14 +1,106 @@
 #![forbid(unsafe_code)]
 
 //! Documentation consistency gate: verifies MSRV parity across `Cargo.toml`, `README.md`, and
-//! `.github/workflows/ci.yml`, and confirms every markdown anchor link under `README.md` and
-//! `docs/` resolves to a real heading (V001).
+//! `.github/workflows/ci.yml`, confirms every markdown anchor link resolves, checks coverage of
+//! `[General]` keys, proxy types, ciphers, `velumctl` subcommands, and Unix sockets, and enforces
+//! single-line unwrapped prose paragraphs across `README.md` and `docs/*.md` (V001).
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ANCHOR_FLOOR: usize = 2;
+const ANCHOR_FLOOR: usize = 6;
+
+const ALL_GENERAL_KEYS: &[&str] = &[
+    "http-listen",
+    "socks5-listen",
+    "mtproto-listen",
+    "mtproto-secret",
+    "allow-wifi-access",
+    "ipv6",
+    "ipv6-vif",
+    "vif-lockdown",
+    "include-all-networks",
+    "include-local-networks",
+    "tun-excluded-routes",
+    "skip-proxy",
+    "exclude-simple-hostnames",
+    "hijack-dns",
+    "dns-server",
+    "encrypted-dns-server",
+    "rule-dns-server",
+    "always-real-ip",
+    "read-etc-hosts",
+    "use-local-host-item-for-proxy",
+    "block-quic",
+    "udp-policy-not-supported-behaviour",
+    "geoip-maxmind-url",
+    "internet-test-url",
+    "proxy-test-url",
+    "proxy-test-udp",
+    "test-timeout",
+];
+
+const ALL_PROXY_TYPES: &[&str] = &["bauta", "masque", "ss"];
+
+const ALL_PROXY_GROUP_TYPES: &[&str] = &["select", "smart"];
+
+const ALL_SHADOWSOCKS_CIPHERS: &[&str] = &[
+    "aes-128-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+];
+
+const ALL_RULE_KEYWORDS: &[&str] = &[
+    "DOMAIN",
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "DOMAIN-SET",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "GEOIP",
+    "IP-ASN",
+    "PROCESS-NAME",
+    "DEST-PORT",
+    "SRC-IP",
+    "IN-PORT",
+    "PROTOCOL",
+    "RULE-SET",
+    "AND",
+    "OR",
+    "NOT",
+    "FINAL",
+];
+
+const ALL_VELUMCTL_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "check",
+    "import-surge",
+    "reload",
+    "policies",
+    "select",
+    "test-policy",
+    "test-group",
+    "tg-link",
+    "connections",
+    "kill-flow",
+    "drain",
+    "test-rule",
+    "probe-dns",
+    "logs",
+    "diagnostics",
+    "lockdown",
+    "captive-bypass",
+];
+
+const ALL_UNIX_SOCKETS: &[&str] = &[
+    "/var/run/velum/daemon/velumd.sock",
+    "/var/run/velum/helper-engine.sock",
+    "/var/run/velum/helper-admin.sock",
+];
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -17,6 +109,19 @@ fn repo_root() -> PathBuf {
 fn read_text(path: &Path) -> String {
     fs::read_to_string(path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))
+}
+
+fn tracked_markdown_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = vec![root.join("README.md")];
+    let docs_dir = root.join("docs");
+    let mut doc_paths: Vec<PathBuf> = fs::read_dir(&docs_dir)
+        .expect("read docs/")
+        .map(|entry| entry.expect("docs entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    doc_paths.sort();
+    files.extend(doc_paths);
+    files
 }
 
 fn workspace_msrv(root: &Path) -> String {
@@ -37,6 +142,8 @@ fn github_slug(heading: &str) -> String {
     for ch in heading.trim().chars() {
         if ch.is_ascii_alphanumeric() {
             slug.push(ch.to_ascii_lowercase());
+        } else if ch == '_' {
+            slug.push('_');
         } else if ch == ' ' || ch == '-' {
             slug.push('-');
         }
@@ -96,6 +203,39 @@ fn extract_anchor_links(markdown: &str) -> Vec<(String, String)> {
     links
 }
 
+fn is_ordered_list_item(trimmed: &str) -> bool {
+    let digit_count = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_count == 0 {
+        return false;
+    }
+    let rest = &trimmed[digit_count..];
+    rest.starts_with(". ") || rest.starts_with(") ")
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 3 && (bytes.iter().all(|&b| b == b'-') || bytes.iter().all(|&b| b == b'*'))
+}
+
+fn is_plain_prose_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('#')
+        || trimmed.starts_with('>')
+        || trimmed.starts_with('|')
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || is_ordered_list_item(trimmed)
+        || is_horizontal_rule(trimmed)
+    {
+        return false;
+    }
+    true
+}
+
 #[test]
 fn msrv_matches_across_manifest_readme_and_ci() {
     let root = repo_root();
@@ -124,14 +264,7 @@ fn msrv_matches_across_manifest_readme_and_ci() {
 #[test]
 fn markdown_anchor_links_resolve() {
     let root = repo_root();
-    let mut sources = vec![root.join("README.md")];
-    let docs_dir = root.join("docs");
-    for entry in fs::read_dir(&docs_dir).expect("read docs/") {
-        let path = entry.expect("docs entry").path();
-        if path.extension().is_some_and(|ext| ext == "md") {
-            sources.push(path);
-        }
-    }
+    let sources = tracked_markdown_files(&root);
 
     let mut checked = 0usize;
     for source in &sources {
@@ -203,5 +336,129 @@ fn dependabot_auto_merge_paths_match_allowlist_verbatim() {
     assert_eq!(
         trigger_paths, allowed_paths,
         "on.pull_request.paths and allowed='...' in dependabot-auto-merge.yml must match verbatim"
+    );
+}
+
+#[test]
+fn configuration_doc_covers_all_general_keys_protocols_and_ciphers() {
+    let root = repo_root();
+    let doc = read_text(&root.join("docs/configuration.md"));
+
+    assert_eq!(
+        ALL_GENERAL_KEYS.len(),
+        27,
+        "expected exactly 27 [General] keys in test list"
+    );
+    for key in ALL_GENERAL_KEYS {
+        let needle = format!("`{key}`");
+        assert!(
+            doc.contains(&needle),
+            "docs/configuration.md must document [General] key {needle}"
+        );
+    }
+
+    for proto in ALL_PROXY_TYPES {
+        let needle = format!("`{proto}`");
+        assert!(
+            doc.contains(&needle),
+            "docs/configuration.md must document proxy type {needle}"
+        );
+    }
+
+    for group in ALL_PROXY_GROUP_TYPES {
+        let needle = format!("`{group}`");
+        assert!(
+            doc.contains(&needle),
+            "docs/configuration.md must document proxy group type {needle}"
+        );
+    }
+
+    for cipher in ALL_SHADOWSOCKS_CIPHERS {
+        let needle = format!("`{cipher}`");
+        assert!(
+            doc.contains(&needle),
+            "docs/configuration.md must document Shadowsocks cipher {needle}"
+        );
+    }
+
+    assert_eq!(
+        ALL_RULE_KEYWORDS.len(),
+        18,
+        "expected exactly 18 [Rule] keywords in test list"
+    );
+    for kw in ALL_RULE_KEYWORDS {
+        let needle = format!("`{kw}`");
+        assert!(
+            doc.contains(&needle),
+            "docs/configuration.md must document [Rule] keyword {needle}"
+        );
+    }
+}
+
+#[test]
+fn operations_doc_covers_all_velumctl_subcommands_and_socket_paths() {
+    let root = repo_root();
+    let doc = read_text(&root.join("docs/operations.md"));
+
+    assert_eq!(
+        ALL_VELUMCTL_SUBCOMMANDS.len(),
+        18,
+        "expected exactly 18 velumctl subcommands in test list"
+    );
+    for subcmd in ALL_VELUMCTL_SUBCOMMANDS {
+        let needle = format!("`{subcmd}`");
+        assert!(
+            doc.contains(&needle),
+            "docs/operations.md must document velumctl subcommand {needle}"
+        );
+    }
+
+    for socket in ALL_UNIX_SOCKETS {
+        let needle = format!("`{socket}`");
+        assert!(
+            doc.contains(&needle),
+            "docs/operations.md must document Unix socket path {needle}"
+        );
+    }
+}
+
+#[test]
+fn tracked_markdown_uses_single_line_unwrapped_paragraphs() {
+    let root = repo_root();
+    let files = tracked_markdown_files(&root);
+    let mut violations = Vec::new();
+
+    for path in &files {
+        let text = read_text(path);
+        let mut in_fence = false;
+        let mut prev_was_prose = false;
+
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                prev_was_prose = false;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let is_prose = is_plain_prose_line(line);
+            if is_prose && prev_was_prose {
+                violations.push(format!(
+                    "{}:{} continues a hard-wrapped prose paragraph from line {}",
+                    path.display(),
+                    idx + 1,
+                    idx
+                ));
+            }
+            prev_was_prose = is_prose;
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "hard-wrapped markdown prose detected:\n{}",
+        violations.join("\n")
     );
 }

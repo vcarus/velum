@@ -8,7 +8,7 @@ use velum_core_types::TargetHost;
 use zeroize::Zeroizing;
 
 use crate::cst::{
-    ProfileDocument, Section, VELUM_DISABLED_PREFIX, is_blank_or_comment,
+    ProfileDocument, Section, VELUM_DISABLED_PREFIX, is_blank_or_comment, is_rule_entry_line,
     split_csv_respecting_quotes_and_parens, split_inline_comment, split_key_value_line,
     unquote_value,
 };
@@ -50,6 +50,7 @@ impl ProfileDocument {
         let mut group_names = HashSet::new();
         let mut hosts = Vec::new();
         let mut rules = Vec::new();
+        let mut total_cst_rules = 0usize;
         let mut warnings = Vec::new();
 
         // Track 1-based physical line numbers across preamble and every section.
@@ -80,7 +81,13 @@ impl ProfileDocument {
             } else if section.name.eq_ignore_ascii_case("Host") {
                 compile_host_section(section, header_line, &mut hosts)?;
             } else if section.name.eq_ignore_ascii_case("Rule") {
-                compile_rule_section(section, header_line, &mut rules, &mut warnings)?;
+                compile_rule_section(
+                    section,
+                    header_line,
+                    &mut total_cst_rules,
+                    &mut rules,
+                    &mut warnings,
+                )?;
             } else {
                 warnings.push(ProfileWarning::new(
                     Some(header_line),
@@ -111,6 +118,7 @@ impl ProfileDocument {
             proxy_groups,
             hosts,
             rules,
+            total_cst_rules,
             warnings,
         })
     }
@@ -818,21 +826,23 @@ fn compile_host_section(
 fn compile_rule_section(
     section: &Section,
     header_line: usize,
+    total_cst_rules: &mut usize,
     rules: &mut Vec<ParsedRuleLine>,
     warnings: &mut Vec<ProfileWarning>,
 ) -> Result<(), ConfigError> {
     for (offset, raw) in section.lines.iter().enumerate() {
         let line_no = header_line + offset + 1;
-        let trimmed = raw.text.trim_start();
-        if trimmed.is_empty() {
+        if !is_rule_entry_line(&raw.text) {
             continue;
         }
+        // Increment the CST slot counter on every `is_rule_entry_line` entry so `cst_index`
+        // stays locked 1-to-1 with `ProfileDocument::rule_slots()` even across inert rules.
+        let cst_index = *total_cst_rules;
+        *total_cst_rules += 1;
 
+        let trimmed = raw.text.trim_start();
         let (enabled, rule_text) = if let Some(rest) = trimmed.strip_prefix(VELUM_DISABLED_PREFIX) {
             (false, rest)
-        } else if trimmed.starts_with('#') || trimmed.starts_with(';') || trimmed.starts_with("//")
-        {
-            continue;
         } else {
             (true, trimmed)
         };
@@ -843,7 +853,7 @@ fn compile_rule_section(
             continue;
         }
 
-        if let Some(parsed) = parse_top_level_rule(body, line_no, enabled, warnings)? {
+        if let Some(parsed) = parse_top_level_rule(body, line_no, cst_index, enabled, warnings)? {
             rules.push(parsed);
         }
     }
@@ -853,6 +863,7 @@ fn compile_rule_section(
 fn parse_top_level_rule(
     body: &str,
     line_no: usize,
+    cst_index: usize,
     enabled: bool,
     warnings: &mut Vec<ProfileWarning>,
 ) -> Result<Option<ParsedRuleLine>, ConfigError> {
@@ -882,6 +893,7 @@ fn parse_top_level_rule(
         let options = parse_rule_options(&tokens[2..], line_no, warnings);
         return Ok(Some(ParsedRuleLine {
             line: line_no,
+            cst_index,
             enabled,
             expr: RuleExpr::Leaf {
                 kind: RuleKind::Final,
@@ -913,6 +925,7 @@ fn parse_top_level_rule(
         let options = parse_rule_options(&tokens[3..], line_no, warnings);
         return Ok(Some(ParsedRuleLine {
             line: line_no,
+            cst_index,
             enabled,
             expr,
             policy,
@@ -957,6 +970,7 @@ fn parse_top_level_rule(
 
     Ok(Some(ParsedRuleLine {
         line: line_no,
+        cst_index,
         enabled,
         expr: RuleExpr::Leaf {
             kind,

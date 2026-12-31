@@ -20,10 +20,30 @@ The Rust workspace contains thirteen library crates under `crates/` and three bi
 | `crates/policy-group` | `select` and `smart` (`PreConnect` failover) policy groups and probers | `forbid(unsafe_code)` |
 | `crates/inbound` | Local HTTP, SOCKS5, Telegram MTProto (`obfuscated2`), and TUN dispatch | `forbid(unsafe_code)` |
 | `crates/control` | Transport-agnostic RPC schema for `velumd`, `velumctl`, and `Velum.app` | `forbid(unsafe_code)` |
-| `crates/platform-apple` | `NWPathMonitor`, cross-UID process lookup, and helper IPC client | `deny(unsafe_op_in_unsafe_fn)` |
+| `crates/platform-apple` | Physical interface monitor (`getifaddrs` + BSD default route), `LOCAL_PEERTOKEN` peer auth, `pcblist_n` process lookup, and `SCM_RIGHTS` helper IPC | `deny(unsafe_code)`, `deny(unsafe_op_in_unsafe_fn)` |
 | `bins/velumd` | Unprivileged `_velum:_velum` engine LaunchDaemon | `forbid(unsafe_code)` |
 | `bins/velum-helper` | Privileged `root` LaunchDaemon for `utun`, routes, DNS, and `pf` | `forbid(unsafe_code)` |
 | `bins/velumctl` | CLI control and diagnostics tool | `forbid(unsafe_code)` |
+
+## Data-plane packet flow
+
+Enhanced Mode captures raw IPv4 and IPv6 packets on `utun`, terminates TCP in userspace (`VirtualTcp`) and relays UDP with zero-copy NAT in `netstack-utun`, then converges with local HTTP, SOCKS5, and Telegram MTProto inbounds inside `crates/inbound` before rule evaluation and outbound dialing.
+
+```mermaid
+flowchart LR
+    UTUN["utun (crates/utun-ffi)"] <-->|"raw IPv4/IPv6 packet batches"| NET["netstack-utun (L3/L4 fast path + VirtualTcp + UDP NAT)"]
+    LOC["Local clients (HTTP / SOCKS5 / MTProto)"] <-->|"TCP streams + SOCKS5 UDP"| INB["inbound (TUN dispatch + 16 KiB SNI sniff)"]
+    NET <-->|"VirtualTcpStream + TunUdpSession"| INB
+    INB -->|"Fake-IP reverse map"| DNS["dns-fakeip (Fake-IP + two-tier DoQ)"]
+    INB <-->|"canonicalized SessionMeta / RuleDecision"| RULE["rule-engine (two-phase trie / CIDR / GEOIP / IP-ASN)"]
+    RULE <-->|"Tier-2 proxied DNS queries"| DNS
+    INB <-->|"dial_tcp / dial_udp + early bytes"| GRP["policy-group (select / smart PreConnect failover)"]
+    GRP <-->|"selected member dial"| OUT["outbound (Direct / bauta / masque / ss / DAG chains)"]
+    OUT <-->|"Tier-1 domestic DoQ bootstrap"| DNS
+    OUT <-->|"TCP/UDP sockets bound to physical NIC"| PHYS["Physical interface (user _velum)"]
+```
+
+Every `PacketBuf` reserves 128 bytes of headroom and 32 bytes of tailroom so encapsulation headers (Shadowsocks, IPv4/IPv6, UDP, and `utun` 4-byte protocol family headers) can be prepended without reallocating payloads. `netstack-utun` synthesizes ICMPv4 Fragmentation Needed and ICMPv6 Packet Too Big packets when a flow exceeds the cumulative path MTU of its selected outbound chain.
 
 ## Privilege separation and VIF lockdown
 
@@ -47,4 +67,16 @@ Enhanced Mode blocks non-`_velum` port `53` and `853` egress on physical interfa
 
 ## Apple SwiftUI shell
 
-`swift/SharedUI` holds multiplatform state stores and views consumed by `swift/VelumMac` (menu bar popover and 6-page `NavigationSplitView` dashboard) and reserved Milestone 4 iOS/tvOS targets under `swift/VelumPacketTunnel`.
+The `swift/` package separates multiplatform SwiftUI state and views from macOS app wiring and the reserved Milestone 4 `NetworkExtension` target.
+
+| Swift target | Platform | Role |
+|---|---|---|
+| `SharedUI` | macOS 15+, iOS 18+, tvOS 18+ | Shared control RPC and emergency helper-admin IPC clients, observable `VelumStore`, six Dashboard pages, and iOS/tvOS adaptive views. |
+| `VelumMac` | macOS 15+ | Menu Bar Popover (`NSStatusItem` / `NSPopover`) and 6-page `NavigationSplitView` desktop shell. |
+| `VelumApp` | macOS 15+ | macOS application executable hosting `MenuBarExtra` and the `VelumMac` Dashboard window scene. |
+| `VelumPacketTunnel` | macOS 15+, iOS 18+, tvOS 18+ | Reserved Milestone 4 `NEPacketTunnelProvider` network settings builder and extension scaffold. |
+
+## Further reading
+
+- [Configuration reference](configuration.md#general-section) for `[General]`, `[Proxy]`, `[Proxy Group]`, `[Host]`, `[Rule]`, and MTProto settings.
+- [Operations and lockdown guide](operations.md#enhanced-mode-and-pf-comvelum-anchor) for LaunchDaemons, the 7-rule `pf` anchor, `velumctl`, and `Velum.app`.

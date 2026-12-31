@@ -1,0 +1,949 @@
+import Darwin
+import Foundation
+import Observation
+
+/// Central `@MainActor @Observable` view-model driving the Menu Bar Popover, 6-page macOS
+/// Dashboard, and iOS/tvOS adaptive shells (V001).
+///
+/// Automatically falls back to `velum-helper`'s `/var/run/velum/helper-admin.sock` whenever
+/// `velumd` is unreachable so `LockdownHold`, emergency lockdown disarm, and captive-portal bypass
+/// remain visible and actionable even during a daemon crash loop (V001).
+@MainActor
+@Observable
+public final class VelumStore {
+    public var overview: OverviewSnapshot?
+    public var policies: PoliciesSnapshot = PoliciesSnapshot()
+    public var connections: [ConnectionSnapshot] = []
+    public var selectedFlowId: UInt64?
+    public var profiles: [ProfileInfo] = []
+    public var compiledProfile: ProfileView?
+    public var rawProfileName: String = ""
+    public var rawProfileText: String = ""
+    public var rawProfileDirty: Bool = false
+    public var externalResources: [ExternalResourceStatus] = []
+    public var telegramLinks: TelegramLinksResponse?
+    public var surgeImportPreview: SurgeImportPreview?
+    public var dryRunResult: DryRunRuleResult?
+    public var dnsProbeResult: DnsProbeResult?
+    public var logs: [LogEntry] = []
+    public var daemonReachable: Bool = false
+    public var helperFallbackMode: LockdownModeState?
+    public var helperPfAnchorLoaded: Bool = false
+    /// Transport reachability error updated by `refreshOverview()`, isolated from `lastError`.
+    public var connectionError: String?
+    /// Action-level error banner surfaced to the user until dismissed or resolved.
+    public var lastError: String?
+    public var isBusy: Bool = false
+    public var connectionFilter: ConnectionFilter = ConnectionFilter()
+    public var logLevelFilter: LogLevel? = nil
+    public var logSubsystemFilter: String = ""
+    public var showHiddenGroups: Bool = false
+
+    private let controlTransport: any VelumControlTransport
+    private let helperTransport: any VelumHelperAdminTransport
+    private var pollingTask: Task<Void, Never>?
+    private var logCursorSeq: UInt64?
+    private var overviewGeneration: UInt64 = 0
+    private var logGeneration: UInt64 = 0
+    private static let maxRetainedLogs = 2048
+
+    public init(
+        controlTransport: any VelumControlTransport = VelumControlClient(),
+        helperTransport: any VelumHelperAdminTransport = VelumHelperAdminClient()
+    ) {
+        self.controlTransport = controlTransport
+        self.helperTransport = helperTransport
+    }
+
+    // MARK: - Computed Properties
+
+    /// Effective lockdown state taking `helper-admin.sock` fallback into account when `velumd` is
+    /// offline so `LockdownHold` is never masked (V001).
+    public var effectiveLockdownState: LockdownState {
+        if daemonReachable, let overview {
+            return overview.lockdownState
+        }
+        if let helperFallbackMode {
+            return helperFallbackMode.asControlLockdownState
+        }
+        return overview?.lockdownState ?? .disarmed
+    }
+
+    /// Returns `true` when the host is currently held in fail-closed `LockdownHold`.
+    public var isInLockdownHold: Bool {
+        effectiveLockdownState.isHold
+    }
+
+    /// Effective pf anchor status using `helper-admin.sock` fallback when `velumd` is unreachable
+    /// so offline emergency disarm reflects immediately (V001).
+    public var effectivePfAnchorActive: Bool {
+        daemonReachable ? (overview?.pfAnchorActive ?? helperPfAnchorLoaded) : helperPfAnchorLoaded
+    }
+
+    /// Clears the user-facing action error banner without affecting transport `connectionError`.
+    public func dismissError() {
+        lastError = nil
+    }
+
+    /// Active connection row selected in the Activity Decision Inspector.
+    public var selectedConnection: ConnectionSnapshot? {
+        guard let selectedFlowId else { return nil }
+        return connections.first(where: { $0.flowId == selectedFlowId })
+    }
+
+    /// Active profile name derived from `overview` or `profiles`.
+    public var activeProfileName: String {
+        if let name = overview?.activeProfile, !name.isEmpty {
+            return name
+        }
+        if let active = profiles.first(where: { $0.active }) {
+            return active.name
+        }
+        return rawProfileName
+    }
+
+    // MARK: - Periodic Polling
+
+    public func startPolling(interval: Duration = .seconds(1)) {
+        // Keep polling idempotent when triggered from both app init and window onAppear.
+        guard pollingTask == nil else { return }
+        pollingTask = Task { [weak self] in
+            var tick: UInt64 = 0
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refreshOverview()
+                if tick % 3 == 0 {
+                    await self.refreshPolicies()
+                }
+                if tick == 0 {
+                    await self.refreshProfiles()
+                    await self.refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
+                }
+                tick &+= 1
+                try? await Task.sleep(for: interval)
+            }
+        }
+    }
+
+    public func stopPolling() {
+        pollingTask?.cancel()
+        pollingTask = nil
+    }
+
+    // MARK: - Overview & Helper Fallback
+
+    public func refreshOverview() async {
+        // Capture generation before awaiting so mutations started mid-poll discard stale snapshots.
+        let gen = overviewGeneration
+        do {
+            let response = try await controlTransport.send(.getOverview)
+            guard gen == overviewGeneration else { return }
+            switch response {
+            case let .overview(snapshot):
+                overview = snapshot
+                daemonReachable = true
+                helperFallbackMode = nil
+                helperPfAnchorLoaded = snapshot.pfAnchorActive
+                connectionError = nil
+            case let .error(code, message):
+                daemonReachable = true
+                connectionError = "Daemon error (\(code.rawValue)): \(message)"
+            default:
+                daemonReachable = true
+                connectionError = "Unexpected response to get_overview"
+            }
+        } catch {
+            guard gen == overviewGeneration else { return }
+            daemonReachable = false
+            connectionError = error.localizedDescription
+            await queryHelperFallbackStatus()
+        }
+    }
+
+    private func queryHelperFallbackStatus() async {
+        do {
+            let response = try await helperTransport.send(.getStatus)
+            switch response {
+            case let .status(mode, pfAnchorLoaded, _):
+                helperFallbackMode = mode
+                helperPfAnchorLoaded = pfAnchorLoaded
+            case let .ok(mode):
+                helperFallbackMode = mode
+            case let .error(message):
+                connectionError = "velumd offline; helper error: \(message)"
+            }
+        } catch {
+            // Keep existing helperFallbackMode if helper is also unreachable.
+        }
+    }
+
+    // MARK: - Mode Switches & Emergency Lockdown Controls
+
+    public func setSystemProxy(_ enabled: Bool) async {
+        overviewGeneration &+= 1
+        await performControlMutation(.setSystemProxy(enabled: enabled))
+        await refreshOverview()
+    }
+
+    public func setEnhancedMode(_ enabled: Bool) async {
+        overviewGeneration &+= 1
+        await performControlMutation(.setEnhancedMode(enabled: enabled))
+        await refreshOverview()
+    }
+
+    /// Arms or disarms fail-closed `vif-lockdown`.
+    ///
+    /// When disarming (`enabled == false`) and `velumd` is unreachable or returns a transport
+    /// error, automatically invokes `emergency_disarm_lockdown` directly on `helper-admin.sock` so
+    /// the user can always unlock a `LockdownHold` state (V001).
+    public func setLockdown(_ enabled: Bool) async {
+        overviewGeneration &+= 1
+        if !enabled && !daemonReachable {
+            await emergencyDisarmViaHelper()
+            return
+        }
+        do {
+            let response = try await controlTransport.send(.setLockdown(enabled: enabled))
+            switch response {
+            case .ok:
+                lastError = nil
+                await refreshOverview()
+            case let .error(code, message):
+                lastError = "Failed to change lockdown (\(code.rawValue)): \(message)"
+            default:
+                lastError = "Unexpected response to set_lockdown"
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+            if !enabled {
+                await emergencyDisarmViaHelper()
+            } else {
+                lastError = error.localizedDescription
+                if isDisconnectError(error) {
+                    await queryHelperFallbackStatus()
+                }
+            }
+        }
+    }
+
+    /// Directly disarms `LockdownHold` via `velum-helper`'s emergency admin socket.
+    public func emergencyDisarmViaHelper() async {
+        overviewGeneration &+= 1
+        do {
+            let response = try await helperTransport.send(.emergencyDisarmLockdown)
+            switch response {
+            case let .ok(mode):
+                helperFallbackMode = mode
+                helperPfAnchorLoaded = false
+                if var current = overview {
+                    current.lockdownState = mode.asControlLockdownState
+                    current.pfAnchorActive = false
+                    overview = current
+                }
+                lastError = nil
+            case let .status(mode, pfAnchorLoaded, _):
+                helperFallbackMode = mode
+                helperPfAnchorLoaded = pfAnchorLoaded
+                lastError = nil
+            case let .error(message):
+                lastError = "Emergency unlock failed: \(message)"
+            }
+        } catch {
+            lastError = "Emergency unlock failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Triggers a time-bounded captive-portal bypass (`1..=300 s`), falling back to
+    /// `helper-admin.sock` when `velumd` is offline (V001).
+    public func triggerCaptiveBypass(durationSecs: UInt16 = 300) async {
+        overviewGeneration &+= 1
+        let clamped = max(1, min(durationSecs, VelumSocketPaths.maxCaptiveBypassSeconds))
+        if !daemonReachable {
+            await captiveBypassViaHelper(durationSecs: clamped)
+            return
+        }
+        do {
+            let response = try await controlTransport.send(
+                .triggerCaptiveBypass(durationSecs: clamped)
+            )
+            switch response {
+            case .ok:
+                lastError = nil
+                await refreshOverview()
+            case let .error(code, message):
+                lastError = "Captive bypass failed (\(code.rawValue)): \(message)"
+            default:
+                lastError = "Unexpected response to trigger_captive_bypass"
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+                await captiveBypassViaHelper(durationSecs: clamped)
+            } else {
+                lastError = error.localizedDescription
+            }
+        }
+    }
+
+    private func captiveBypassViaHelper(durationSecs: UInt16) async {
+        do {
+            let response = try await helperTransport.send(
+                .captivePortalBypass(durationSecs: durationSecs)
+            )
+            switch response {
+            case let .ok(mode):
+                helperFallbackMode = mode
+                if var current = overview {
+                    current.lockdownState = mode.asControlLockdownState
+                    overview = current
+                }
+                lastError = nil
+            case let .status(mode, pfAnchorLoaded, _):
+                helperFallbackMode = mode
+                helperPfAnchorLoaded = pfAnchorLoaded
+                lastError = nil
+            case let .error(message):
+                lastError = "Helper captive bypass failed: \(message)"
+            }
+        } catch {
+            lastError = "Helper captive bypass failed: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Policies & Latency Probing
+
+    public func refreshPolicies() async {
+        do {
+            let response = try await controlTransport.send(.listPolicies)
+            switch response {
+            case let .policies(snapshot):
+                policies = snapshot
+                daemonReachable = true
+            case let .error(code, message):
+                lastError = "Failed to load policies (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+            connectionError = error.localizedDescription
+        }
+    }
+
+    public func selectGroupMember(group: String, member: String) async {
+        await performControlMutation(.selectGroupMember(group: group, member: member))
+        await refreshPolicies()
+    }
+
+    @discardableResult
+    public func testPolicyLatency(policy: String, udp: Bool = false) async -> [LatencyProbeResult] {
+        do {
+            let response = try await controlTransport.send(
+                .testPolicyLatency(policy: policy, udp: udp)
+            )
+            switch response {
+            case let .latencyResults(results):
+                await refreshPolicies()
+                return results
+            case let .error(code, message):
+                lastError = "Latency probe failed (\(code.rawValue)): \(message)"
+                return []
+            default:
+                return []
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return []
+        }
+    }
+
+    @discardableResult
+    public func testGroupLatency(group: String, udp: Bool = false) async -> [LatencyProbeResult] {
+        do {
+            let response = try await controlTransport.send(
+                .testGroupLatency(group: group, udp: udp)
+            )
+            switch response {
+            case let .latencyResults(results):
+                await refreshPolicies()
+                return results
+            case let .error(code, message):
+                lastError = "Group latency probe failed (\(code.rawValue)): \(message)"
+                return []
+            default:
+                return []
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return []
+        }
+    }
+
+    // MARK: - Activity & Connection Management
+
+    public func refreshConnections(filter: ConnectionFilter? = nil) async {
+        let effectiveFilter = filter ?? connectionFilter
+        if let filter {
+            connectionFilter = filter
+        }
+        do {
+            let response = try await controlTransport.send(
+                .listConnections(filter: effectiveFilter)
+            )
+            switch response {
+            case let .connections(rows):
+                connections = rows
+                if let selectedFlowId, !rows.contains(where: { $0.flowId == selectedFlowId }) {
+                    self.selectedFlowId = rows.first?.flowId
+                } else if selectedFlowId == nil {
+                    self.selectedFlowId = rows.first?.flowId
+                }
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Failed to load connections (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func killConnection(flowId: UInt64) async {
+        do {
+            let response = try await controlTransport.send(.killConnection(flowId: flowId))
+            switch response {
+            case .killed:
+                lastError = nil
+                await refreshConnections()
+            case let .error(code, message):
+                lastError = "Kill flow failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func drainPolicy(_ policy: String) async {
+        do {
+            let response = try await controlTransport.send(.drainPolicy(policy: policy))
+            switch response {
+            case .killed:
+                lastError = nil
+                await refreshConnections()
+            case let .error(code, message):
+                lastError = "Drain policy failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    // MARK: - Profiles, Two-Way CST Configuration & Raw Editor
+
+    public func refreshProfiles() async {
+        do {
+            let response = try await controlTransport.send(.listProfiles)
+            switch response {
+            case let .profiles(list):
+                profiles = list
+            case let .error(code, message):
+                lastError = "Failed to list profiles (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func switchProfile(name: String) async {
+        overviewGeneration &+= 1
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(.switchProfile(name: name))
+            switch response {
+            case let .compiledProfile(view):
+                compiledProfile = view
+                lastError = nil
+                // Clear dirty flag before force-reloading so Profile A's draft never overwrites B.
+                rawProfileDirty = false
+                await refreshRawProfile(force: true)
+                await refreshProfiles()
+                await refreshOverview()
+                await refreshPolicies()
+                await refreshExternalResources(name: nil, fetchRemote: false)
+                await refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
+            case let .error(code, message):
+                lastError = "Failed to switch profile (\(code.rawValue)): \(message)"
+                return
+            default:
+                lastError = "Unexpected response to switch_profile"
+                return
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func reloadProfile() async {
+        overviewGeneration &+= 1
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(.reloadProfile)
+            switch response {
+            case let .compiledProfile(view):
+                compiledProfile = view
+                lastError = nil
+                await refreshRawProfile(force: true)
+                await refreshOverview()
+                await refreshPolicies()
+            case let .error(code, message):
+                lastError = "Reload failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func loadConfiguration() async {
+        await refreshProfiles()
+        await refreshCompiledProfile()
+        await refreshRawProfile(force: !rawProfileDirty)
+        await refreshExternalResources(fetchRemote: false)
+        await refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
+    }
+
+    public func refreshCompiledProfile() async {
+        do {
+            let response = try await controlTransport.send(.getCompiledProfile)
+            switch response {
+            case let .compiledProfile(view):
+                compiledProfile = view
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Failed to load compiled profile (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func refreshRawProfile(force: Bool = false) async {
+        if rawProfileDirty && !force {
+            return
+        }
+        do {
+            let response = try await controlTransport.send(.getRawProfile)
+            switch response {
+            case let .rawProfile(name, content):
+                rawProfileName = name
+                rawProfileText = content
+                rawProfileDirty = false
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Failed to load raw profile (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func updateRawProfileDraft(_ text: String) {
+        if rawProfileText != text {
+            rawProfileText = text
+            rawProfileDirty = true
+        }
+    }
+
+    @discardableResult
+    public func saveRawProfile() async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(.saveRawProfile(content: rawProfileText))
+            switch response {
+            case let .compiledProfile(view):
+                compiledProfile = view
+                rawProfileDirty = false
+                lastError = nil
+                await refreshPolicies()
+                await refreshOverview()
+                return true
+            case let .error(code, message):
+                lastError = "Validation error (\(code.rawValue)): \(message)"
+                return false
+            default:
+                lastError = "Unexpected response to save_raw_profile"
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func applyMutations(_ mutations: [ConfigMutation]) async -> Bool {
+        guard !mutations.isEmpty else { return true }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(
+                .applyConfigMutations(mutations: mutations)
+            )
+            switch response {
+            case let .compiledProfile(view):
+                compiledProfile = view
+                lastError = nil
+                await refreshRawProfile(force: true)
+                await refreshPolicies()
+                await refreshOverview()
+                return true
+            case let .error(code, message):
+                lastError = "Configuration mutation rejected (\(code.rawValue)): \(message)"
+                return false
+            default:
+                lastError = "Unexpected response to apply_config_mutations"
+                return false
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Toggles a compiled rule using its exact CST slot index so inert unsupported rules stay
+    /// undisturbed (V001).
+    @discardableResult
+    public func setRuleEnabled(_ rule: ParsedRuleLine, enabled: Bool) async -> Bool {
+        await applyMutations([.setRuleEnabled(index: rule.cstIndex, enabled: enabled)])
+    }
+
+    /// Removes a compiled rule using its exact CST slot index so inert unsupported rules stay
+    /// undisturbed (V001).
+    @discardableResult
+    public func removeRule(_ rule: ParsedRuleLine) async -> Bool {
+        await applyMutations([.removeRule(index: rule.cstIndex)])
+    }
+
+    /// Swaps two compiled rules by their CST slot indices while anchoring inert unsupported rules
+    /// (`URL-REGEX`, `USER-AGENT`) at their exact positions in the `[Rule]` permutation (V001).
+    @discardableResult
+    public func reorderCompiledRule(at index: Int, delta: Int) async -> Bool {
+        let rules = compiledProfile?.rules ?? []
+        let target = index + delta
+        guard rules.indices.contains(index), rules.indices.contains(target) else {
+            return false
+        }
+        let totalSlots = max(
+            compiledProfile?.totalCstRules ?? rules.count,
+            (rules.map(\.cstIndex).max().map { $0 + 1 }) ?? rules.count
+        )
+        let fromSlot = rules[index].cstIndex
+        let toSlot = rules[target].cstIndex
+        guard fromSlot >= 0, fromSlot < totalSlots, toSlot >= 0, toSlot < totalSlots else {
+            return false
+        }
+        var perm = Array(0..<totalSlots)
+        perm.swapAt(fromSlot, toSlot)
+        return await applyMutations([.reorderRules(permutation: perm)])
+    }
+
+    // MARK: - Telegram MTProto Links & Surge Import Wizard
+
+    public func refreshTelegramLinks(regenerateSecret: Bool, coverDomain: String?) async {
+        do {
+            let response = try await controlTransport.send(
+                .getTelegramLinks(regenerateSecret: regenerateSecret, coverDomain: coverDomain)
+            )
+            switch response {
+            case let .telegramLinks(payload):
+                telegramLinks = payload
+                lastError = nil
+                if regenerateSecret {
+                    await refreshCompiledProfile()
+                    await refreshRawProfile(force: true)
+                }
+            case let .error(code, message):
+                lastError = "Telegram links error (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func regenerateTelegramSecret(coverDomain: String?) async {
+        let trimmed = coverDomain?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let domain = (trimmed?.isEmpty == true) ? nil : trimmed
+        await refreshTelegramLinks(regenerateSecret: true, coverDomain: domain)
+    }
+
+    public func previewSurgeImport(surgeConf: String, bautaTomls: [String: String]) async {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(
+                .previewSurgeImport(surgeConf: surgeConf, bautaTomls: bautaTomls)
+            )
+            switch response {
+            case let .surgeImportPreview(preview):
+                surgeImportPreview = preview
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Import preview failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func applySurgeImport(
+        profileName: String,
+        surgeConf: String,
+        bautaTomls: [String: String]
+    ) async -> ImportReport? {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(
+                .applySurgeImport(
+                    profileName: profileName,
+                    surgeConf: surgeConf,
+                    bautaTomls: bautaTomls
+                )
+            )
+            switch response {
+            case let .surgeImportApplied(_, report):
+                lastError = nil
+                await refreshProfiles()
+                return report
+            case let .error(code, message):
+                lastError = "Import failed (\(code.rawValue)): \(message)"
+                return nil
+            default:
+                return nil
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    // MARK: - External Resources
+
+    public func refreshExternalResources(name: String? = nil, fetchRemote: Bool = true) async {
+        do {
+            let request: ControlRequest = fetchRemote
+                ? .refreshExternalResources(name: name)
+                : .listExternalResources
+            let response = try await controlTransport.send(request)
+            switch response {
+            case let .externalResources(items):
+                externalResources = items
+                lastError = nil
+            case let .error(code, message):
+                lastError = "External resources error (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    // MARK: - Diagnostics Bench & Incremental Logs
+
+    public func runDryRunRule(
+        host: String,
+        port: UInt16,
+        protocolKind: TransportProtocol,
+        processName: String?,
+        inboundPort: UInt16?
+    ) async {
+        let trimmedProcess = processName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let proc = (trimmedProcess?.isEmpty == true) ? nil : trimmedProcess
+        do {
+            let response = try await controlTransport.send(
+                .dryRunRule(
+                    host: host.trimmingCharacters(in: .whitespacesAndNewlines),
+                    port: port,
+                    protocolKind: protocolKind,
+                    processName: proc,
+                    inboundPort: inboundPort
+                )
+            )
+            switch response {
+            case let .dryRunRule(result):
+                dryRunResult = result
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Dry-run failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func runDnsProbe(domain: String, recordType: String) async {
+        do {
+            let response = try await controlTransport.send(
+                .probeDns(
+                    domain: domain.trimmingCharacters(in: .whitespacesAndNewlines),
+                    recordType: recordType.uppercased()
+                )
+            )
+            switch response {
+            case let .dnsProbe(result):
+                dnsProbeResult = result
+                lastError = nil
+            case let .error(code, message):
+                lastError = "DNS probe failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Queries redacted logs incrementally using the `after_seq` cursor unless `reset == true`.
+    public func refreshLogs(reset: Bool = false, limit: Int = 200) async {
+        if reset {
+            logGeneration &+= 1
+            logs = []
+            logCursorSeq = nil
+        }
+        // Capture generation so older in-flight queries cannot append rows after a filter reset.
+        let gen = logGeneration
+        let sub = logSubsystemFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let response = try await controlTransport.send(
+                .queryLogs(
+                    minLevel: logLevelFilter?.rawValue,
+                    subsystem: sub.isEmpty ? nil : sub,
+                    afterSeq: logCursorSeq,
+                    limit: limit
+                )
+            )
+            guard gen == logGeneration else { return }
+            switch response {
+            case let .logs(entries):
+                if !entries.isEmpty {
+                    let existing = Set(logs.map(\.seq))
+                    let fresh = entries.filter { !existing.contains($0.seq) }
+                    logs.append(contentsOf: fresh)
+                    if logs.count > Self.maxRetainedLogs {
+                        logs.removeFirst(logs.count - Self.maxRetainedLogs)
+                    }
+                    if let maxSeq = entries.map(\.seq).max() {
+                        logCursorSeq = max(logCursorSeq ?? 0, maxSeq)
+                    }
+                }
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Log query failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            guard gen == logGeneration else { return }
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Exports a pretty-printed, secret-redacted JSON diagnostics bundle from `velumd`.
+    public func exportDiagnosticsJSON() async -> String? {
+        do {
+            let response = try await controlTransport.send(.exportDiagnosticsBundle)
+            switch response {
+            case let .diagnosticsBundle(bundle):
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(bundle)
+                lastError = nil
+                return String(data: data, encoding: .utf8)
+            case let .error(code, message):
+                lastError = "Export failed (\(code.rawValue)): \(message)"
+                return nil
+            default:
+                return nil
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    // MARK: - Private Helpers
+
+    /// Returns `true` only for hard socket disconnects (`connectFailed`, `unexpectedEOF`, or
+    /// `EPIPE`/`ECONNRESET`), preventing slow-RPC read timeouts from marking `velumd` offline.
+    private func isDisconnectError(_ error: Error) -> Bool {
+        guard let transportError = error as? VelumTransportError else {
+            return false
+        }
+        switch transportError {
+        case .connectFailed, .unexpectedEOF:
+            return true
+        case let .ioFailed(code, _):
+            return code == EPIPE || code == ECONNRESET
+        default:
+            return false
+        }
+    }
+
+    private func performControlMutation(_ request: ControlRequest) async {
+        do {
+            let response = try await controlTransport.send(request)
+            switch response {
+            case .ok:
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Request failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+            lastError = error.localizedDescription
+        }
+    }
+}

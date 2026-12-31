@@ -1,0 +1,130 @@
+# Velum Operations
+
+This guide covers privilege-separated macOS deployment, Enhanced Mode networking, the 7-rule `pf` `com.velum` anchor, fail-closed `vif-lockdown` recovery, the `velumctl` CLI, `Velum.app`, and known platform boundaries.
+
+## Privilege-separated macOS deployment
+
+Velum splits runtime privileges across two macOS LaunchDaemons so packet parsing, TLS handshakes, DNS parsing, and proxy logic never execute as `root`.
+
+| Component | User / Group | Socket / State Path | Responsibility |
+|---|---|---|---|
+| `velumd` | `_velum:_velum` | `/var/run/velum/daemon/velumd.sock` | Runs inbounds, `netstack-utun`, `dns-fakeip`, `rule-engine`, `policy-group`, `outbound`, and control RPC. |
+| `velum-helper` (engine IPC) | `root:wheel` | `/var/run/velum/helper-engine.sock` | Opens `utun` (passed via `SCM_RIGHTS`), configures addresses, routes, temporary `SCDynamicStore` DNS, system proxy, and `pf` `com.velum`. |
+| `velum-helper` (admin IPC) | `root:wheel` | `/var/run/velum/helper-admin.sock` | Serves emergency `lockdown off`, `lockdown status`, and temporary `captive-bypass` even when `velumd` is stopped or crash-looping. |
+| Lockdown state file | `root:wheel` (`0600`) | `/var/db/velum/lockdown-state.json` | Persists fail-closed lockdown intent, `include-local-networks`, `ipv6-vif`, `pfctl -E` token, and installed routes across restarts and reboots. |
+
+`velum-helper` authenticates every connection on `/var/run/velum/helper-engine.sock` using macOS `LOCAL_PEERTOKEN` and `csops_audittoken`. The peer must match `euid == _velum`, carry hardened Mach-O code-signing flags (`CS_VALID | CS_HARD | CS_KILL | CS_RUNTIME` with `CS_DEBUGGED` clear), execute from the canonical installed binary path (`/usr/local/libexec/velum/velumd`), and match the pinned 20-byte Mach-O CDHash when configured (`--velumd-cdhash-hex`). Connections on `/var/run/velum/helper-admin.sock` are restricted to `root` (`uid 0`) and members of the macOS `admin` group (`gid 80`).
+
+`/var/db/velum/lockdown-state.json` is written atomically via temp-file creation, `fsync`, `chmod 0600` (`AT_SYMLINK_NOFOLLOW`), and rename inside a `0700` non-symlink directory so crashes or power loss never leave a truncated state file.
+
+## Enhanced Mode and pf com.velum anchor
+
+When Enhanced Mode starts, `velum-helper` allocates a kernel `utun` interface (`1280..=16384` MTU, default baseline `4064`), assigns `198.18.0.1/15` (and `fd00:198:18::1/64` when `ipv6-vif = true`), and transfers the file descriptor to `velumd` over `SCM_RIGHTS`. `velum-helper` installs split-default routes (`0.0.0.0/1` and `128.0.0.0/1` onto `utun`, plus `::/1` and `8000::/1` onto `utun` when `ipv6-vif = true` or onto `lo0` with BSD `RTF_REJECT` when `ipv6-vif = false`) while preserving pre-existing host routes.
+
+For DNS takeover, `velum-helper` writes temporary `SCDynamicStore` keys under `State:/Network/Service/com.velum.dns/{IPv4,IPv6,DNS}` publishing `198.18.0.2` with `SearchOrder = 1` and `OverridePrimary = 1` on both `IPv4` and `IPv6`. Publishing `OverridePrimary = 1` on `IPv6` even when `ipv6-vif = false` prevents `configd` from keeping a physical interface RA RDNSS server as the primary IPv6 resolver.
+
+To activate `pf` without disturbing macOS NAT, RDR, scrub, or dummynet anchors, `velum-helper` acquires a reference token with `/sbin/pfctl -E`, reads filter rules via `/sbin/pfctl -sr`, splices `anchor "com.velum"` ahead of the first `anchor "com.apple/*"` line, and reloads filter rules only via `/sbin/pfctl -R -f -`. The anchor ruleset itself is loaded via `/sbin/pfctl -a com.velum -f -`, and disarming flushes `-a com.velum -F all` and releases the persisted token with `/sbin/pfctl -X <token>`.
+
+The `com.velum` anchor emits up to seven deterministic rule groups in strict evaluation order:
+
+| Order | Rule(s) | Active modes | Purpose |
+|---|---|---|---|
+| 1 | `pass quick on lo0 all` | All active modes | Keeps loopback open for local inbounds, control RPC, and `lo0` `RTF_REJECT` handling. |
+| 2 | `pass quick on <utunN> all` | `ArmedLockdown`, `ArmedFailOpen` (with active `utun`) | Permits packets entering Velum's validated `utun`; omitted unconditionally in `LockdownHold` so a dead engine's `utun` name cannot be reused. |
+| 3 | `pass out quick [inet] proto { tcp, udp } user _velum flags any keep state` | All active modes | Allows only `_velum` sockets to egress physical interfaces; restricted to `inet` when `ipv6-vif = false`. |
+| 4 | DHCPv4 (`udp 68 -> 67`), DHCPv6 (`fe80::/10:546 -> ff02::1:2:547`), IPv6 NDP (`routersol`, `routeradv`, `neighbrsol`, `neighbradv`) | All active modes | Preserves Wi-Fi DHCP renewals and IPv6 neighbor discovery across network changes. |
+| 5 | `block return out quick proto { tcp, udp } to any port { 53, 853 }` (plus `block return out quick inet6 all` when `ipv6-vif = false`) | All active modes | Closes interface-scoped `mDNSResponder`, direct LAN-router `:53`, and `IPV6_BOUND_IF` / SLAAC `/64` leaks even in fail-open or captive-bypass mode. |
+| 6 | `pass out quick [inet] to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24 [, fe80::/10, fc00::/7, ff02::/16] }` | `ArmedLockdown`, `LockdownHold` when `include-local-networks = false` | Permits private LAN and mDNS traffic after rule 5 has already blocked LAN `:53` and `:853`. |
+| 7 | `block return out quick all` | `ArmedLockdown`, `LockdownHold` | Fail-closed catch-all returning immediate TCP RST or ICMP unreachable for any non-`_velum` physical egress. |
+
+## HelperLockdownMachine state transitions
+
+`HelperLockdownMachine` governs all five lockdown states deterministically so no `velumd` crash, EOF, or host reboot can transition from a fail-closed state into fail-open egress.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Disarmed: "Cold boot (no lockdown persisted)"
+    [*] --> LockdownHold: "Boot recovery (desired_lockdown = true)"
+    Disarmed --> ArmedLockdown: "ArmPf (vif_lockdown = true, utun open)"
+    Disarmed --> LockdownHold: "ArmPf (vif_lockdown = true, no utun)"
+    Disarmed --> ArmedFailOpen: "ArmPf (vif_lockdown = false)"
+    ArmedLockdown --> LockdownHold: "EngineDisconnected (crash or EOF)"
+    ArmedLockdown --> CaptivePortalBypass: "AdminCaptivePortalBypass (1..=300 s)"
+    ArmedLockdown --> Disarmed: "DisarmPf or AdminDisarmLockdown"
+    LockdownHold --> ArmedLockdown: "EngineConnected + UtunOpened + ArmPf"
+    LockdownHold --> CaptivePortalBypass: "AdminCaptivePortalBypass (1..=300 s)"
+    LockdownHold --> Disarmed: "DisarmPf or AdminDisarmLockdown"
+    ArmedFailOpen --> Disarmed: "DisarmPf, EngineDisconnected, or AdminDisarmLockdown"
+    CaptivePortalBypass --> ArmedLockdown: "Tick expiry (engine + utun active)"
+    CaptivePortalBypass --> LockdownHold: "Tick expiry (engine disconnected)"
+    CaptivePortalBypass --> Disarmed: "DisarmPf or AdminDisarmLockdown"
+```
+
+When `velumd` exits unexpectedly under `ArmedLockdown`, `velum-helper` transitions immediately to `LockdownHold`, removes rule 2 (`<utunN>`), closes its retained `utun` fd copy, flushes established IPv4 and IPv6 `pf` states (`pfctl -k 0.0.0.0/0` and `pfctl -k ::/0`), and keeps `lo0` `RTF_REJECT` routes in place until `velumd` respawns and re-arms or an administrator explicitly disarms lockdown. On host reboot, `velum-helper` reads `/var/db/velum/lockdown-state.json` and enters `LockdownHold` before `velumd` connects whenever `desired_lockdown` is `true`.
+
+Administrators can always recover networking even when `velumd` is stopped by running `velumctl lockdown off`, which falls back directly to `/var/run/velum/helper-admin.sock` (`EmergencyDisarmLockdown`), removes Velum routes, unpublishes temporary DNS keys, flushes `com.velum`, and releases the `pfctl -E` token. For hotel or airport captive portals, `velumctl captive-bypass --seconds 120` temporarily suspends rule 7 for `1..=300` seconds while keeping rule 5 port `53`/`853` guards active, then automatically rearms `ArmedLockdown` (or `LockdownHold` if `velumd` is disconnected) when the timer expires.
+
+## velumctl CLI reference
+
+`velumctl` talks to `velumd` over Unix domain socket RPC and falls back to `velum-helper`'s admin socket for emergency lockdown status, disarm, and captive-portal bypass.
+
+### Global flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--socket <PATH>` | `/var/run/velum/daemon/velumd.sock` | Unix domain socket path for `velumd` control RPC. |
+| `--helper-admin-socket <PATH>` | `/var/run/velum/helper-admin.sock` | Unix domain socket path for emergency `velum-helper` admin verbs. |
+| `--json` | `false` | Emits structured JSON output instead of human-readable text. |
+
+### Subcommands
+
+| Subcommand | Arguments and flags | Description |
+|---|---|---|
+| `status` | none | Displays daemon version, uptime, active profile, throughput, active flows, DNS RTT, and lockdown status. |
+| `check` | `<profile>` | Parses, compiles, and validates a `.conf` profile offline (including `underlying-proxy` and group DAG checks) without connecting to `velumd`. |
+| `import-surge` | `<surge-conf>` `[--bauta-toml <CONFIG_PATH=FILE>]...` `[--out <PATH>]` `[--via-daemon <PROFILE_NAME>]` | Converts a Surge `.conf` and companion `bauta.toml` files into a native Velum profile. |
+| `reload` | none | Hot-reloads the active profile from disk via `ArcSwap` snapshots without dropping established connections. |
+| `policies` | none | Lists all `[Proxy Group]` and `[Proxy]` cards with protocol chips and measured TCP/UDP latencies. |
+| `select` | `<group>` `<member>` | Switches the active member of a `select` proxy group. |
+| `test-policy` | `<policy>` `[--udp]` | Probes TCP HTTP latency (or UDP DNS latency with `--udp`) for a single policy. |
+| `test-group` | `<group>` `[--udp]` | Probes TCP or UDP latency across all members of a proxy group. |
+| `tg-link` | `[--config <PATH>]` `[--regenerate]` `[--cover-domain <DOMAIN>]` | Prints or regenerates local Telegram MTProto `tg://proxy` deep links (online via `velumd` or offline with `--config`). |
+| `connections` | `[--active]` `[--query <TEXT>]` `[--policy <NAME>]` | Lists active and recently closed flows with rule attribution, domain source, and process metadata. |
+| `kill-flow` | `<id>` | Terminates one active flow immediately by numeric flow ID. |
+| `drain` | `<policy>` | Terminates all active flows currently routed through the specified policy or group. |
+| `test-rule` | `<host>` `<port>` `[--udp]` `[--process <NAME>]` `[--in-port <PORT>]` | Dry-runs two-phase rule matching and outbound chain selection without sending user traffic. |
+| `probe-dns` | `<domain>` `[--qtype <TYPE>]` | Runs a side-by-side Fake-IP, Tier-1 DoQ, and Tier-2 proxied DNS diagnostic probe (default `--qtype A`). |
+| `logs` | `[--level <LEVEL>]` `[--subsystem <PREFIX>]` `[--limit <N>]` | Queries the secret-redacted daemon ring buffer (`--limit` defaults to `100`; `0` returns all entries). |
+| `diagnostics` | `[--out <PATH>]` | Exports a secret-redacted diagnostics bundle as JSON to stdout or `--out`. |
+| `lockdown` | `<status \| on \| off>` | Queries, arms, or disarms fail-closed `pf` `com.velum` `vif-lockdown` (`status` and `off` fall back directly to `velum-helper`). |
+| `captive-bypass` | `[--seconds <1..=300>]` | Suspends `pf` rule 7 for `1..=300` seconds (default `300`) so captive-portal login pages can complete before automatic rearming. |
+
+### Common CLI workflows
+
+```sh
+# Validate a profile offline before reloading
+velumctl check /path/to/velum.conf
+
+# Dry-run rule attribution and inspect two-tier DNS resolution
+velumctl test-rule api.example.com 443 --process curl
+velumctl probe-dns api.example.com --qtype A
+
+# Inspect lockdown state, allow a 120-second captive-portal login, or emergency-disarm
+velumctl lockdown status
+velumctl captive-bypass --seconds 120
+velumctl lockdown off
+```
+
+## Velum.app macOS interface
+
+`Velum.app` connects to `velumd` over `/var/run/velum/daemon/velumd.sock` (and `/var/run/velum/helper-admin.sock` for emergency lockdown controls) and presents two surfaces built on `swift/SharedUI` and `swift/VelumMac`:
+
+- **Menu Bar Popover**: displays live upload and download sparklines, System Proxy and Enhanced Mode toggles, the current `vif-lockdown` status badge, a temporary captive-portal bypass trigger, and quick switching for non-hidden `select` proxy groups.
+- **Six-Page Dashboard (`NavigationSplitView`)**: organizes operations into Overview (throughput, active flow counters, DNS RTT, and clock-skew warnings), Policies & Groups (cards, protocol chips, latency probes, and selection controls), Activity (live and recent flow table with Decision Inspector rule and process attribution), Two-Way CST Configuration (structured editor and raw CST editor with Surge import), Diagnostics Bench (interactive rule dry-run and two-tier DNS probe), and Redacted Logs (live level/subsystem filtering and diagnostics bundle export).
+
+## Known limitations
+
+- **Per-target CONNECT-UDP versus full-cone Shadowsocks UDP**: RFC 9298 `masque` and `bauta` bind one HTTP/3 `CONNECT-UDP` tunnel per destination socket address, whereas Shadowsocks UDP relay carries arbitrary destination addresses inside one server association. Peer-to-peer protocols requiring symmetric-to-full-cone NAT behavior across unsolicited remote peers should route through a UDP-capable `ss` outbound or `DIRECT`.
+- **External DoH plus TLS ECH sniffing boundary**: when a client sends DNS over HTTPS directly to a hardcoded IP address (bypassing Velum's Fake-IP DNS server) and initiates TLS 1.3 with Encrypted ClientHello, SNI sniffing observes only the outer ECH cover hostname and cannot inspect the encrypted inner SNI.
+- **tvOS `NEVPNProtocol.includeAllNetworks` unavailability**: Apple's tvOS `NetworkExtension` SDK does not expose `NEVPNProtocol.includeAllNetworks`, so future Milestone 4 tvOS builds use standard `NEPacketTunnelProvider` routing without system-wide `includeAllNetworks` lockdown.
+- **Explicitly out of scope**: Velum does not implement MITM TLS decryption, scripting, URL or header rewriting (`URL-REGEX`, `USER-AGENT`), Snell, ShadowTLS, or external MTProto outbounds.

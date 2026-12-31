@@ -27,6 +27,9 @@ pub struct VelumProfile {
     pub hosts: Vec<HostEntry>,
     /// Ordered rule lines (both active and `#!velum-disabled `) from `[Rule]`.
     pub rules: Vec<ParsedRuleLine>,
+    /// Total number of rule slots in `[Rule]` inside the CST (including inert unsupported rules).
+    #[serde(default)]
+    pub total_cst_rules: usize,
     /// Non-fatal diagnostics collected while compiling the profile.
     pub warnings: Vec<ProfileWarning>,
 }
@@ -571,6 +574,9 @@ pub enum RuleExpr {
 pub struct ParsedRuleLine {
     /// 1-based line number in the profile.
     pub line: usize,
+    /// 0-based index of this rule inside `ProfileDocument` `[Rule]` CST slots.
+    #[serde(default)]
+    pub cst_index: usize,
     /// `true` when active, `false` when prefixed with `#!velum-disabled `.
     pub enabled: bool,
     /// Parsed leaf or logical matcher expression.

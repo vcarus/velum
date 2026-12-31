@@ -542,6 +542,9 @@ pub struct ProfileView {
     pub hosts: Vec<HostEntry>,
     /// Ordered `[Rule]` entries (active and `#!velum-disabled`).
     pub rules: Vec<ParsedRuleLine>,
+    /// Total CST rule slots in `[Rule]` (including inert unsupported rules).
+    #[serde(default)]
+    pub total_cst_rules: usize,
     /// Non-fatal compilation warnings.
     pub warnings: Vec<ProfileWarning>,
 }
@@ -709,6 +712,7 @@ impl ProfileView {
             proxy_groups,
             hosts: profile.hosts.clone(),
             rules: profile.rules.clone(),
+            total_cst_rules: profile.total_cst_rules,
             warnings: profile.warnings.clone(),
         }
     }
@@ -1044,7 +1048,8 @@ pub enum ControlResponse {
         content: String,
     },
     /// Response to [`ControlRequest::GetCompiledProfile`], [`ControlRequest::SaveRawProfile`],
-    /// [`ControlRequest::ApplyConfigMutations`], or [`ControlRequest::ReloadProfile`].
+    /// [`ControlRequest::ApplyConfigMutations`], [`ControlRequest::ReloadProfile`], or
+    /// [`ControlRequest::SwitchProfile`].
     CompiledProfile(ProfileView),
     /// Response to [`ControlRequest::GetTelegramLinks`].
     TelegramLinks(TelegramLinksResponse),
