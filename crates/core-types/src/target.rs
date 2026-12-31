@@ -124,11 +124,156 @@ fn canonicalize_ip(ip: IpAddr) -> IpAddr {
 
 fn extract_nat64_wkp_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     let segs = v6.segments();
-    if segs[..6] != NAT64_WKP_PREFIX {
+    // Compare each prefix word directly to avoid slice `memcmp` under Kani (volto D169).
+    if segs[0] != NAT64_WKP_PREFIX[0]
+        || segs[1] != NAT64_WKP_PREFIX[1]
+        || segs[2] != NAT64_WKP_PREFIX[2]
+        || segs[3] != NAT64_WKP_PREFIX[3]
+        || segs[4] != NAT64_WKP_PREFIX[4]
+        || segs[5] != NAT64_WKP_PREFIX[5]
+    {
         return None;
     }
     let ipv4_bits = (u32::from(segs[6]) << 16) | u32::from(segs[7]);
     Some(Ipv4Addr::from(ipv4_bits))
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use std::net::{IpAddr, Ipv6Addr};
+
+    use super::TargetHost;
+
+    // Proves IPv4-mapped IPv6 canonicalization, idempotence, and RFC 6052 Well-Known Prefix
+    // extraction across all 2^128 IPv6 bit patterns without heap allocation or `fmt::Debug`
+    // monomorphization (V001, volto D169).
+    #[kani::proof]
+    fn proof_target_ipv4_mapped_and_nat64_canonicalization() {
+        let octets: [u8; 16] = kani::any();
+        let v6 = Ipv6Addr::from(octets);
+        let host = TargetHost::from_ip(IpAddr::V6(v6));
+
+        let is_mapped = octets[0] == 0
+            && octets[1] == 0
+            && octets[2] == 0
+            && octets[3] == 0
+            && octets[4] == 0
+            && octets[5] == 0
+            && octets[6] == 0
+            && octets[7] == 0
+            && octets[8] == 0
+            && octets[9] == 0
+            && octets[10] == 0xff
+            && octets[11] == 0xff;
+
+        match &host {
+            TargetHost::Ip(IpAddr::V4(v4)) => {
+                assert!(is_mapped);
+                let out = v4.octets();
+                assert!(
+                    out[0] == octets[12]
+                        && out[1] == octets[13]
+                        && out[2] == octets[14]
+                        && out[3] == octets[15]
+                );
+                let again = TargetHost::from_ip(IpAddr::V4(*v4));
+                match again {
+                    TargetHost::Ip(IpAddr::V4(v4_again)) => {
+                        let out2 = v4_again.octets();
+                        assert!(
+                            out2[0] == out[0]
+                                && out2[1] == out[1]
+                                && out2[2] == out[2]
+                                && out2[3] == out[3]
+                        );
+                    }
+                    TargetHost::Ip(IpAddr::V6(_)) | TargetHost::Domain(_) => {
+                        panic!("canonicalized IPv4 must remain IPv4");
+                    }
+                }
+            }
+            TargetHost::Ip(IpAddr::V6(v6_out)) => {
+                assert!(!is_mapped);
+                let out = v6_out.octets();
+                assert!(
+                    out[0] == octets[0]
+                        && out[1] == octets[1]
+                        && out[2] == octets[2]
+                        && out[3] == octets[3]
+                        && out[4] == octets[4]
+                        && out[5] == octets[5]
+                        && out[6] == octets[6]
+                        && out[7] == octets[7]
+                        && out[8] == octets[8]
+                        && out[9] == octets[9]
+                        && out[10] == octets[10]
+                        && out[11] == octets[11]
+                        && out[12] == octets[12]
+                        && out[13] == octets[13]
+                        && out[14] == octets[14]
+                        && out[15] == octets[15]
+                );
+                let again = TargetHost::from_ip(IpAddr::V6(*v6_out));
+                match again {
+                    TargetHost::Ip(IpAddr::V6(v6_again)) => {
+                        let out2 = v6_again.octets();
+                        assert!(
+                            out2[0] == out[0]
+                                && out2[1] == out[1]
+                                && out2[2] == out[2]
+                                && out2[3] == out[3]
+                                && out2[4] == out[4]
+                                && out2[5] == out[5]
+                                && out2[6] == out[6]
+                                && out2[7] == out[7]
+                                && out2[8] == out[8]
+                                && out2[9] == out[9]
+                                && out2[10] == out[10]
+                                && out2[11] == out[11]
+                                && out2[12] == out[12]
+                                && out2[13] == out[13]
+                                && out2[14] == out[14]
+                                && out2[15] == out[15]
+                        );
+                    }
+                    TargetHost::Ip(IpAddr::V4(_)) | TargetHost::Domain(_) => {
+                        panic!("non-mapped IPv6 must remain IPv6");
+                    }
+                }
+            }
+            TargetHost::Domain(_) => {
+                panic!("TargetHost::from_ip must never return Domain");
+            }
+        }
+
+        let is_nat64 = octets[0] == 0x00
+            && octets[1] == 0x64
+            && octets[2] == 0xff
+            && octets[3] == 0x9b
+            && octets[4] == 0
+            && octets[5] == 0
+            && octets[6] == 0
+            && octets[7] == 0
+            && octets[8] == 0
+            && octets[9] == 0
+            && octets[10] == 0
+            && octets[11] == 0;
+        match host.extract_nat64_ipv4() {
+            Some(nat_v4) => {
+                assert!(is_nat64);
+                let out = nat_v4.octets();
+                assert!(
+                    out[0] == octets[12]
+                        && out[1] == octets[13]
+                        && out[2] == octets[14]
+                        && out[3] == octets[15]
+                );
+            }
+            None => {
+                assert!(!is_nat64);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

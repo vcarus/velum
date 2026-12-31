@@ -48,7 +48,9 @@ use crate::masque::{
 use crate::shadowsocks::addr::{decode_target_addr, encode_target_addr};
 use crate::shadowsocks::crypto::{hchacha20, increment_le_nonce, unix_timestamp_secs};
 use crate::shadowsocks::tcp::validate_ss2022_tcp_response_header;
-use crate::shadowsocks::udp::{AntiReplayWindow, SessionReplayTracker};
+use crate::shadowsocks::udp::{
+    AntiReplayWindow, MAX_TRACKED_SERVER_SESSIONS, SessionReplayTracker,
+};
 use crate::shadowsocks::{ShadowsocksConfig, ShadowsocksOutbound, udp_mtu_overhead};
 use crate::{IpVersionPref, OutboundError, ShadowsocksCipher, TcpConnectError};
 
@@ -1863,4 +1865,132 @@ proptest! {
             prop_assert_eq!(window.max_packet_id(), max_seen);
         }
     }
+}
+
+#[test]
+fn model_check_ss2022_session_replay_tracker_four_session_lru_rollover() {
+    use std::collections::VecDeque;
+
+    type StateKey = ([u8; MAX_TRACKED_SERVER_SESSIONS], usize);
+
+    // Canonical state: up to `MAX_TRACKED_SERVER_SESSIONS` (4) active sessions ordered LRU-to-MRU,
+    // represented by their seen-packet bitmasks over `packet_id in 0..=2` (`1..=7`). Because
+    // `SessionReplayTracker` is invariant under session-ID relabeling and `AntiReplayWindow` is
+    // insertion-order invariant on `{0, 1, 2}`, this symmetry quotient is an exact bisimulation of
+    // all unbounded-depth traces over 5 distinct sessions (V001, volto D169).
+    let populate_tracker = |tracker: &mut SessionReplayTracker, masks: &[u8]| {
+        tracker.reset_for_test();
+        for (idx, &mask) in masks.iter().enumerate() {
+            let sid = u64::try_from(idx + 1).expect("canonical index fits u64");
+            for pid in 0u64..=2 {
+                if (mask & (1u8 << pid)) != 0 {
+                    assert!(tracker.check_and_insert(sid, pid));
+                }
+            }
+        }
+    };
+
+    let mut visited: HashSet<StateKey> = HashSet::with_capacity(4096);
+    let mut queue: VecDeque<StateKey> = VecDeque::with_capacity(4096);
+    let init: StateKey = ([0; MAX_TRACKED_SERVER_SESSIONS], 0);
+    visited.insert(init);
+    queue.push_back(init);
+
+    let mut tracker = SessionReplayTracker::new();
+    let mut transitions = 0usize;
+    let mut fifth_session_evictions = 0usize;
+
+    while let Some((masks_arr, active_len)) = queue.pop_front() {
+        let masks = &masks_arr[..active_len];
+        populate_tracker(&mut tracker, masks);
+        let (before_len, before) = tracker.tracked_snapshot_for_test();
+        assert_eq!(before_len, active_len);
+
+        for sid in 1u64..=5 {
+            for pid in 0u64..=2 {
+                transitions += 1;
+                populate_tracker(&mut tracker, masks);
+                let accepted = tracker.check_and_insert(sid, pid);
+                let (after_len, after) = tracker.tracked_snapshot_for_test();
+
+                let existing_pos = usize::try_from(sid - 1)
+                    .ok()
+                    .filter(|&idx| idx < active_len);
+
+                let mut next_arr = [0u8; MAX_TRACKED_SERVER_SESSIONS];
+                let next_len = if let Some(pos) = existing_pos {
+                    let bit = 1u8 << pid;
+                    let expected_accepted = (masks[pos] & bit) == 0;
+                    assert_eq!(
+                        accepted, expected_accepted,
+                        "active session {sid} packet {pid} acceptance mismatch"
+                    );
+                    // An active session among the 4 most recently used must never accept a
+                    // duplicate `(session_id, packet_id)` twice.
+                    assert!(
+                        !tracker.check_and_insert(sid, pid),
+                        "duplicate ({sid}, {pid}) accepted for active session"
+                    );
+
+                    // Untouched active sessions keep their relative order and exact replay bitmap.
+                    assert_eq!(after_len, active_len);
+                    let mut out_idx = 0usize;
+                    for i in 0..active_len {
+                        if i != pos {
+                            assert_eq!(after[out_idx], before[i]);
+                            next_arr[out_idx] = masks[i];
+                            out_idx += 1;
+                        }
+                    }
+                    assert_eq!(after[active_len - 1].0, sid);
+                    next_arr[active_len - 1] = masks[pos] | bit;
+                    active_len
+                } else {
+                    assert!(
+                        accepted,
+                        "new session {sid} must accept initial packet {pid}"
+                    );
+                    let new_len = if active_len == MAX_TRACKED_SERVER_SESSIONS {
+                        fifth_session_evictions += 1;
+                        assert_eq!(after_len, MAX_TRACKED_SERVER_SESSIONS);
+                        // Inserting a 5th distinct session evicts strictly the LRU slot (`sid=1`)
+                        // while preserving the other 3 sessions and their replay bitmaps intact.
+                        assert!(
+                            !after[..after_len].iter().any(|&(s, _)| s == before[0].0),
+                            "LRU session must be evicted on 5th session insert"
+                        );
+                        assert_eq!(
+                            &after[..MAX_TRACKED_SERVER_SESSIONS - 1],
+                            &before[1..MAX_TRACKED_SERVER_SESSIONS],
+                            "3 non-LRU sessions must retain exact order and replay bitmaps"
+                        );
+                        assert_eq!(after[MAX_TRACKED_SERVER_SESSIONS - 1].0, sid);
+                        next_arr[..MAX_TRACKED_SERVER_SESSIONS - 1]
+                            .copy_from_slice(&masks[1..MAX_TRACKED_SERVER_SESSIONS]);
+                        next_arr[MAX_TRACKED_SERVER_SESSIONS - 1] = 1u8 << pid;
+                        MAX_TRACKED_SERVER_SESSIONS
+                    } else {
+                        assert_eq!(after_len, active_len + 1);
+                        assert_eq!(&after[..active_len], &before[..active_len]);
+                        assert_eq!(after[active_len].0, sid);
+                        next_arr[..active_len].copy_from_slice(masks);
+                        next_arr[active_len] = 1u8 << pid;
+                        active_len + 1
+                    };
+                    assert!(!tracker.check_and_insert(sid, pid));
+                    new_len
+                };
+
+                let next_key = (next_arr, next_len);
+                if visited.insert(next_key) {
+                    queue.push_back(next_key);
+                }
+            }
+        }
+    }
+
+    // 1 + 7 + 7^2 + 7^3 + 7^4 = 2,801 reachable canonical states across 0..=4 active sessions.
+    assert_eq!(visited.len(), 2_801);
+    assert_eq!(transitions, 2_801 * 15);
+    assert_eq!(fifth_session_evictions, 2_401 * 3);
 }

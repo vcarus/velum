@@ -23,8 +23,8 @@ use velum_core_types::{
 use crate::{
     CLASS_IN, DEFAULT_DNS_LISTEN_V4, DOQ_ALPN, DnsEngine, DnsEngineConfig, DnsHeader, DnsMessage,
     DnsQuestion, DnsRdata, DnsRecord, DnsUpstream, DnsUpstreamError, DnsWireError, DoqClient,
-    FAKE_IP_SLOT_MIN, FAKE_IP_TTL, FakeIpPool, PlainDnsUpstream, RecordType, ResponseCode,
-    decode_name, is_fake_ip, serve_tcp_listener, serve_udp_socket,
+    FAKE_IP_SLOT_MAX, FAKE_IP_SLOT_MIN, FAKE_IP_TTL, FakeIpPool, PlainDnsUpstream, RecordType,
+    ResponseCode, decode_name, is_fake_ip, serve_tcp_listener, serve_udp_socket,
 };
 
 // ---------------------------------------------------------------------------
@@ -1582,4 +1582,172 @@ async fn plain_dns_upstream_invokes_tcp_binder_on_tc_fallback() {
 
     udp_srv.await.expect("udp join");
     tcp_srv.await.expect("tcp join");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Tier-1 exhaustive BFS model checker (volto D169)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn model_check_fakeip_pool_lru_and_bijection_conservation() {
+    use std::collections::{HashSet, VecDeque};
+
+    const DOMAINS: [&str; 4] = ["a.example", "b.example", "c.example", "d.example"];
+    const ALLOC_INPUTS: [(u8, &str); 5] = [
+        (0, "a.example"),
+        (0, "A.EXAMPLE."),
+        (1, "b.example"),
+        (2, "c.example"),
+        (3, "d.example"),
+    ];
+
+    let domain_id = |name: &str| -> u8 {
+        match name {
+            "a.example" => 0,
+            "b.example" => 1,
+            "c.example" => 2,
+            "d.example" => 3,
+            other => panic!("unexpected normalized domain {other}"),
+        }
+    };
+
+    let four_reprs_for_slot = |slot: u32| -> [IpAddr; 4] {
+        let v4 = Ipv4Addr::from(0xC612_0000_u32 + slot);
+        let v6 = Ipv6Addr::from(0xfd00_0198_0018_0000_0000_0000_0000_0000_u128 | u128::from(slot));
+        let mapped = Ipv6Addr::from(
+            0x0000_0000_0000_0000_0000_ffff_0000_0000_u128 | u128::from(u32::from(v4)),
+        );
+        let nat64 = Ipv6Addr::from(
+            0x0064_ff9b_0000_0000_0000_0000_0000_0000_u128 | u128::from(u32::from(v4)),
+        );
+        [
+            IpAddr::V4(v4),
+            IpAddr::V6(v6),
+            IpAddr::V6(mapped),
+            IpAddr::V6(nat64),
+        ]
+    };
+
+    type AbstractState = (Vec<u8>, Vec<(u8, u32)>);
+
+    let snapshot_state = |pool: &FakeIpPool| -> AbstractState {
+        let entries = pool.lru_entries();
+        assert!(pool.len() <= 3);
+        assert_eq!(pool.len(), entries.len());
+
+        let mut lru_order = Vec::with_capacity(entries.len());
+        let mut domain_slots = Vec::with_capacity(entries.len());
+        let mut seen_domains = HashSet::new();
+        let mut seen_slots = HashSet::new();
+        for (dom, slot) in &entries {
+            let id = domain_id(dom.as_ref());
+            assert!(
+                (FAKE_IP_SLOT_MIN..=FAKE_IP_SLOT_MAX).contains(slot),
+                "slot {slot} outside allocatable Fake-IP range"
+            );
+            assert!(seen_domains.insert(id), "duplicate active domain id {id}");
+            assert!(seen_slots.insert(*slot), "duplicate active slot {slot}");
+            lru_order.push(id);
+            domain_slots.push((id, *slot));
+        }
+        domain_slots.sort_by_key(|&(id, _)| id);
+        (lru_order, domain_slots)
+    };
+
+    let start = FakeIpPool::new(3);
+    let start_key = snapshot_state(&start);
+    let mut visited: HashSet<AbstractState> = HashSet::new();
+    let mut queue: VecDeque<FakeIpPool> = VecDeque::new();
+    visited.insert(start_key);
+    queue.push_back(start);
+
+    let mut transitions = 0usize;
+    while let Some(pool) = queue.pop_front() {
+        let (lru_before, map_before) = snapshot_state(&pool);
+
+        // 1. Verify all 4 IP representations for every active domain resolve identically and
+        //    promote LRU recency identically, and enqueue the post-lookup state.
+        for &(id, slot) in &map_before {
+            let reprs = four_reprs_for_slot(slot);
+            let mut expected_post_state: Option<AbstractState> = None;
+            for ip in reprs {
+                assert!(is_fake_ip(ip));
+                let next_pool = pool.deep_clone();
+                let resolved = next_pool.lookup_ip(ip);
+                assert_eq!(resolved.as_deref(), Some(DOMAINS[usize::from(id)]));
+                let post_state = snapshot_state(&next_pool);
+                assert_eq!(post_state.0.first().copied(), Some(id));
+                match &expected_post_state {
+                    Some(prev) => assert_eq!(&post_state, prev),
+                    None => expected_post_state = Some(post_state.clone()),
+                }
+                transitions += 1;
+                if visited.insert(post_state) {
+                    queue.push_back(next_pool);
+                }
+            }
+        }
+
+        // Verify unallocated slots return None across all 4 representations without mutation.
+        for slot in [
+            FAKE_IP_SLOT_MIN,
+            FAKE_IP_SLOT_MIN + 1,
+            FAKE_IP_SLOT_MIN + 2,
+            FAKE_IP_SLOT_MIN + 3,
+        ] {
+            if map_before
+                .iter()
+                .all(|&(_, active_slot)| active_slot != slot)
+            {
+                for ip in four_reprs_for_slot(slot) {
+                    let probe = pool.deep_clone();
+                    assert_eq!(probe.lookup_ip(ip), None);
+                    assert_eq!(
+                        snapshot_state(&probe),
+                        (lru_before.clone(), map_before.clone())
+                    );
+                }
+            }
+        }
+
+        // 2. Explore all Allocate(d) transitions including the case/trailing-dot variant for d=0.
+        for &(id, raw_domain) in &ALLOC_INPUTS {
+            let next_pool = pool.deep_clone();
+            let pair = next_pool.allocate(raw_domain);
+            assert!((FAKE_IP_SLOT_MIN..=FAKE_IP_SLOT_MAX).contains(&pair.slot));
+            let post_state = snapshot_state(&next_pool);
+            assert_eq!(post_state.0.first().copied(), Some(id));
+
+            // If domain was already active, its slot must stay unchanged.
+            if let Some(&(_, old_slot)) = map_before.iter().find(|&&(d, _)| d == id) {
+                assert_eq!(pair.slot, old_slot);
+            } else if lru_before.len() == 3 {
+                // Full pool must evict the LRU tail domain and reuse its exact slot so the evicted
+                // domain can never resolve through any of the 4 IP representations.
+                let victim_id = *lru_before.last().expect("tail exists when len == 3");
+                let victim_slot = map_before
+                    .iter()
+                    .find(|&&(d, _)| d == victim_id)
+                    .expect("victim slot")
+                    .1;
+                assert_eq!(pair.slot, victim_slot);
+                assert!(post_state.1.iter().all(|&(d, _)| d != victim_id));
+                for ip in four_reprs_for_slot(victim_slot) {
+                    let probe = next_pool.deep_clone();
+                    let resolved = probe.lookup_ip(ip);
+                    assert_eq!(resolved.as_deref(), Some(DOMAINS[usize::from(id)]));
+                    assert_ne!(resolved.as_deref(), Some(DOMAINS[usize::from(victim_id)]));
+                }
+            }
+
+            transitions += 1;
+            if visited.insert(post_state) {
+                queue.push_back(next_pool);
+            }
+        }
+    }
+
+    // Complete reachable closure for capacity=3 over 4 domains is 1 + 4 + 24 + 144 = 173 states.
+    assert_eq!(visited.len(), 173);
+    assert!(transitions > 2000);
 }

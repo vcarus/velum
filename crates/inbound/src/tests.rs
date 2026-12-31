@@ -30,7 +30,8 @@ use crate::mtproto::{
     FakeTlsRecordStream, MtProtoConfig, MtProtoError, MtProtoInboundSecret, MtProtoSecretMode,
     OBFUSCATED2_INIT_LEN, PROTO_TAG_ABRIDGED, PROTO_TAG_INTERMEDIATE,
     PROTO_TAG_PADDED_INTERMEDIATE, ReplayCache, build_fake_tls_server_response,
-    decode_obfuscated2_init, serve_mtproto_listener, verify_fake_tls_client_hello,
+    decode_obfuscated2_init, fake_tls_timestamp_in_window, is_protocol_tag_allowed,
+    normalize_dc_id, official_dc_slot, serve_mtproto_listener, verify_fake_tls_client_hello,
 };
 use crate::pipeline::{
     BlockQuicMode, InboundRouter, PolicyLookup, RouteError, RouterConfig, is_peer_allowed,
@@ -2073,5 +2074,142 @@ proptest! {
         ] {
             let _ = decode_obfuscated2_init(&init, &secret);
         }
+    }
+}
+
+#[test]
+fn model_check_mtproto_replay_cache_and_dc_domain() {
+    use std::collections::{HashSet, VecDeque};
+
+    // Part 1: Exhaustive BFS over Fake-TLS ReplayCache(capacity=3) across 4 distinct random tokens.
+    // Proves exact FIFO eviction, bounded capacity, and zero false-accepts on active replays.
+    let token = |id: u8| -> [u8; 32] { [id.wrapping_add(1); 32] };
+    let build_cache = |fifo: &[u8]| -> ReplayCache {
+        let cache = ReplayCache::with_capacity(3);
+        for &id in fifo {
+            assert!(cache.check_and_insert(token(id)));
+        }
+        cache
+    };
+
+    let mut visited: HashSet<Vec<u8>> = HashSet::new();
+    let mut queue: VecDeque<Vec<u8>> = VecDeque::new();
+    visited.insert(Vec::new());
+    queue.push_back(Vec::new());
+
+    let mut transitions = 0usize;
+    while let Some(fifo) = queue.pop_front() {
+        assert!(fifo.len() <= 3);
+        for next_id in 0u8..4 {
+            let cache = build_cache(&fifo);
+            let accepted = cache.check_and_insert(token(next_id));
+            let was_present = fifo.contains(&next_id);
+            assert_eq!(accepted, !was_present);
+
+            let mut next_fifo = fifo.clone();
+            let mut evicted: Option<u8> = None;
+            if !was_present {
+                if next_fifo.len() == 3 {
+                    evicted = Some(next_fifo.remove(0));
+                }
+                next_fifo.push(next_id);
+            }
+
+            // Every token currently in `next_fifo` must still be rejected as a replay.
+            for &active in &next_fifo {
+                assert!(!cache.check_and_insert(token(active)));
+            }
+            // If a token was evicted from the head of the FIFO, it is no longer blocked.
+            if let Some(evicted_id) = evicted {
+                assert!(!next_fifo.contains(&evicted_id));
+                let probe = build_cache(&next_fifo);
+                assert!(probe.check_and_insert(token(evicted_id)));
+            }
+
+            transitions += 1;
+            if visited.insert(next_fifo.clone()) {
+                queue.push_back(next_fifo);
+            }
+        }
+    }
+    // Complete reachable closure for capacity=3 over 4 tokens is 1 + 4 + 12 + 24 = 41 states.
+    assert_eq!(visited.len(), 41);
+    assert_eq!(transitions, 41 * 4);
+
+    // Zero capacity clamps to 1 so an immediate replay is still rejected.
+    let min_cache = ReplayCache::with_capacity(0);
+    assert!(min_cache.check_and_insert(token(0)));
+    assert!(!min_cache.check_and_insert(token(0)));
+    assert!(min_cache.check_and_insert(token(1)));
+    assert!(min_cache.check_and_insert(token(0)));
+
+    // Part 2: Exhaustive DC endpoint domain verification across -10..=10, test DCs, and i16 edges.
+    let official = DcEndpointMap::official();
+    let mut domains: Vec<i16> = (-10..=10).collect();
+    domains.extend(-10_010..=-9_996);
+    domains.extend(9_996..=10_010);
+    domains.push(i16::MIN);
+    domains.push(i16::MAX);
+
+    for dc in domains {
+        let expect_some = (1..=5).contains(&dc)
+            || (-5..=-1).contains(&dc)
+            || (10_001..=10_005).contains(&dc)
+            || (-10_005..=-10_001).contains(&dc);
+        assert_eq!(official_dc_slot(dc).is_some(), expect_some);
+        assert_eq!(normalize_dc_id(dc).is_some(), dc != 0);
+
+        let v4 = official.resolve(dc, false);
+        let v6 = official.resolve(dc, true);
+        assert_eq!(v4.is_some(), expect_some);
+        assert_eq!(v6.is_some(), expect_some);
+        if let (Some(a4), Some(a6)) = (v4, v6) {
+            assert!(a4.is_ipv4());
+            assert!(a6.is_ipv6());
+            assert_eq!(a4.port(), 443);
+            assert_eq!(a6.port(), 443);
+        }
+        if dc != i16::MIN {
+            assert_eq!(official.resolve(dc, false), official.resolve(-dc, false));
+            assert_eq!(official.resolve(dc, true), official.resolve(-dc, true));
+        }
+    }
+
+    // Fallback when only one address family is configured for a DC.
+    let v4_only = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);
+    let custom = DcEndpointMap::empty().with_override(2, Some(v4_only), None);
+    assert_eq!(custom.resolve(2, true), Some(v4_only));
+    assert_eq!(custom.resolve(-2, false), Some(v4_only));
+
+    // Part 3: Timestamp clock-window edge checks and protocol-tag mode checks.
+    assert!(fake_tls_timestamp_in_window(0, 0, 0));
+    assert!(fake_tls_timestamp_in_window(0, 600, 600));
+    assert!(!fake_tls_timestamp_in_window(0, 601, 600));
+    assert!(fake_tls_timestamp_in_window(
+        u32::MAX,
+        u64::from(u32::MAX) + 600,
+        600
+    ));
+    assert!(!fake_tls_timestamp_in_window(u32::MAX, u64::MAX, 600));
+    assert!(fake_tls_timestamp_in_window(0, u64::MAX, u64::MAX));
+
+    for tag in [
+        PROTO_TAG_ABRIDGED,
+        PROTO_TAG_INTERMEDIATE,
+        PROTO_TAG_PADDED_INTERMEDIATE,
+        [0x00, 0x00, 0x00, 0x00],
+    ] {
+        assert_eq!(
+            is_protocol_tag_allowed(MtProtoSecretMode::Standard, tag),
+            tag != [0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            is_protocol_tag_allowed(MtProtoSecretMode::PaddedDd, tag),
+            tag == PROTO_TAG_PADDED_INTERMEDIATE
+        );
+        assert_eq!(
+            is_protocol_tag_allowed(MtProtoSecretMode::FakeTlsEe, tag),
+            tag == PROTO_TAG_PADDED_INTERMEDIATE
+        );
     }
 }

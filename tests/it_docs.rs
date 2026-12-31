@@ -462,3 +462,85 @@ fn tracked_markdown_uses_single_line_unwrapped_paragraphs() {
         violations.join("\n")
     );
 }
+
+fn count_kani_proofs_in_dir(dir: &Path) -> usize {
+    let mut count = 0usize;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            count += count_kani_proofs_in_dir(&path);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let text = read_text(&path);
+            count += text
+                .lines()
+                .filter(|line| line.trim() == "#[kani::proof]")
+                .count();
+        }
+    }
+    count
+}
+
+fn package_name_of_manifest(manifest_path: &Path) -> String {
+    let text = read_text(manifest_path);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("name = \"")
+            && let Some(name) = rest.strip_suffix('"')
+        {
+            return name.to_owned();
+        }
+    }
+    panic!("missing package name in {}", manifest_path.display());
+}
+
+#[test]
+fn kani_workflow_and_workspace_proof_counts_match_exactly() {
+    let root = repo_root();
+    let wf = read_text(&root.join(".github/workflows/kani.yml"));
+    let (_, after_matrix) = wf
+        .split_once("kani_matrix='")
+        .expect("kani.yml must declare kani_matrix='...'");
+    let (matrix_str, _) = after_matrix
+        .split_once('\'')
+        .expect("kani_matrix='...' must close with single quote");
+
+    let mut expected_by_pkg = std::collections::BTreeMap::new();
+    let mut expected_total = 0usize;
+    for entry in matrix_str.split_whitespace() {
+        let (pkg, count_str) = entry
+            .split_once(':')
+            .expect("kani_matrix entry must be pkg:count");
+        let count: usize = count_str.parse().expect("valid kani proof count");
+        assert!(count > 0, "kani_matrix package {pkg} must have > 0 proofs");
+        expected_total += count;
+        assert!(
+            expected_by_pkg.insert(pkg.to_owned(), count).is_none(),
+            "duplicate package {pkg} in kani_matrix"
+        );
+    }
+    assert_eq!(expected_total, 18, "expected 18 Kani proof harnesses");
+
+    let mut actual_by_pkg = std::collections::BTreeMap::new();
+    for group in ["crates", "bins"] {
+        for entry in fs::read_dir(root.join(group)).expect("read workspace group") {
+            let dir = entry.expect("entry").path();
+            let manifest = dir.join("Cargo.toml");
+            if !manifest.is_file() {
+                continue;
+            }
+            let pkg_name = package_name_of_manifest(&manifest);
+            let proofs = count_kani_proofs_in_dir(&dir.join("src"));
+            if proofs > 0 {
+                actual_by_pkg.insert(pkg_name, proofs);
+            }
+        }
+    }
+
+    assert_eq!(
+        actual_by_pkg, expected_by_pkg,
+        "workspace #[kani::proof] distribution must match .github/workflows/kani.yml verbatim"
+    );
+}

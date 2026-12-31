@@ -511,14 +511,20 @@ fn decode_packet_number(largest_pn: Option<u64>, truncated_pn: u64, pn_len: usiz
         return truncated_pn;
     };
     let expected = largest.saturating_add(1);
-    let pn_nbits = u32::try_from(pn_len * 8).unwrap_or(32);
+    let pn_nbits = u32::try_from(pn_len.clamp(1, 4) * 8).unwrap_or(32);
     let pn_win = 1u64 << pn_nbits;
     let pn_hwin = pn_win / 2;
     let pn_mask = pn_win - 1;
-    let candidate = (expected & !pn_mask) | truncated_pn;
-    if candidate + pn_hwin <= expected && candidate < (1u64 << 62).saturating_sub(pn_win) {
+    let candidate = (expected & !pn_mask) | (truncated_pn & pn_mask);
+    // Use checked/saturating half-window bounds so extreme `largest_pn` values near `u64::MAX`
+    // never panic under overflow checks (V001, volto D169).
+    if candidate
+        .checked_add(pn_hwin)
+        .is_some_and(|sum| sum <= expected)
+        && candidate < (1u64 << 62) - pn_win
+    {
         candidate + pn_win
-    } else if candidate > expected + pn_hwin && candidate >= pn_win {
+    } else if candidate > expected.saturating_add(pn_hwin) && candidate >= pn_win {
         candidate - pn_win
     } else {
         candidate
@@ -611,6 +617,77 @@ fn extract_crypto_frames(plaintext: &[u8], reassembler: &mut CryptoReassembler) 
             }
             // Unknown or unexpected Initial frame type; stop safely without losing prior chunks.
             _ => break,
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{decode_packet_number, decode_varint};
+
+    // Proves RFC 9000 Section 16 varint decoding totality, exact length classification, and 62-bit
+    // value bound over all 2^64 byte patterns and prefix lengths 0..=8 (V001, volto D169).
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn proof_quic_decode_varint_totality_and_bounds() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+
+        let expected_ok = len > 0 && len >= (1usize << usize::from(raw[0] >> 6));
+        match decode_varint(&raw[..len]) {
+            Some((val, used)) => {
+                assert!(expected_ok);
+                assert!(used == 1 || used == 2 || used == 4 || used == 8);
+                assert!(used == (1usize << usize::from(raw[0] >> 6)));
+                assert!(used <= len);
+                assert!(val <= (1u64 << 62) - 1);
+            }
+            None => {
+                assert!(!expected_ok);
+            }
+        }
+    }
+
+    // Proves RFC 9000 Appendix A.3 packet number reconstruction is exact for every packet number
+    // inside the half-window `(expected - pn_hwin, expected + pn_hwin]` across all 1..=4 byte
+    // wire widths (V001, volto D169).
+    #[kani::proof]
+    fn proof_quic_decode_packet_number_rfc9000_half_window() {
+        let largest: u64 = kani::any();
+        let pn_len: usize = kani::any();
+        let true_pn: u64 = kani::any();
+        kani::assume(largest <= (1u64 << 62) - 2);
+        kani::assume((1..=4).contains(&pn_len));
+        kani::assume(true_pn <= (1u64 << 62) - 1);
+
+        let expected = largest + 1;
+        let pn_win = 1u64 << (pn_len * 8);
+        let pn_hwin = pn_win / 2;
+        kani::assume(true_pn + pn_hwin > expected && expected + pn_hwin >= true_pn);
+
+        let truncated = true_pn & (pn_win - 1);
+        let decoded = decode_packet_number(Some(largest), truncated, pn_len);
+        assert!(decoded == true_pn);
+    }
+
+    // Proves `decode_packet_number` never overflows or panics for arbitrary 64-bit `largest_pn`,
+    // `truncated_pn`, and `pn_len`, while preserving the low `pn_len` wire bits (V001, volto D169).
+    #[kani::proof]
+    fn proof_quic_decode_packet_number_totality_and_no_overflow() {
+        let has_largest: bool = kani::any();
+        let largest: u64 = kani::any();
+        let truncated_pn: u64 = kani::any();
+        let pn_len: usize = kani::any();
+
+        let largest_opt = if has_largest { Some(largest) } else { None };
+        let decoded = decode_packet_number(largest_opt, truncated_pn, pn_len);
+        if has_largest {
+            let clamped = pn_len.clamp(1, 4);
+            let pn_mask = (1u64 << (clamped * 8)) - 1;
+            assert!((decoded & pn_mask) == (truncated_pn & pn_mask));
+        } else {
+            assert!(decoded == truncated_pn);
         }
     }
 }

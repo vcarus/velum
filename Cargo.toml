@@ -29,6 +29,7 @@ repository = "https://github.com/vcarus/velum"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 as_conversions = "deny"

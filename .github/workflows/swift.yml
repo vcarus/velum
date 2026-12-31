@@ -1,0 +1,35 @@
+name: Swift
+
+# Path-filtered macOS Swift package build and test suite for the SwiftUI menu-bar app, 6-page
+# dashboard, and POSIX AF_UNIX RPC shell (`swift/`). Runs only when `swift/**` or this workflow
+# changes, or on manual dispatch, so routine Rust-only PRs do not consume hosted macOS runners.
+on:
+  push:
+    branches: [main]
+    paths:
+      - swift/**
+      - .github/workflows/swift.yml
+  pull_request:
+    paths:
+      - swift/**
+      - .github/workflows/swift.yml
+  workflow_dispatch:
+
+concurrency:
+  group: swift-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  swift:
+    name: swift (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build Swift package
+        run: swift build --package-path swift
+      - name: Test Swift package
+        run: swift test --package-path swift

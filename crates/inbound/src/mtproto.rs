@@ -211,6 +211,61 @@ impl MtProtoInboundSecret {
     }
 }
 
+/// Official Telegram production (`1..=5`) and test (`10001..=10005`) DC IPv4/IPv6 endpoints on
+/// port 443, shared between [`DcEndpointMap::official`] and formal verification (V001).
+const OFFICIAL_DC_TABLE: [(u16, [u8; 4], [u16; 8]); 10] = [
+    (
+        1,
+        [149, 154, 175, 53],
+        [0x2001, 0x0b28, 0xf23d, 0xf001, 0, 0, 0, 0x000a],
+    ),
+    (
+        2,
+        [149, 154, 167, 51],
+        [0x2001, 0x067c, 0x04e8, 0xf002, 0, 0, 0, 0x000a],
+    ),
+    (
+        3,
+        [149, 154, 175, 100],
+        [0x2001, 0x0b28, 0xf23d, 0xf003, 0, 0, 0, 0x000a],
+    ),
+    (
+        4,
+        [149, 154, 167, 91],
+        [0x2001, 0x067c, 0x04e8, 0xf004, 0, 0, 0, 0x000a],
+    ),
+    (
+        5,
+        [91, 108, 56, 130],
+        [0x2001, 0x0b28, 0xf23f, 0xf005, 0, 0, 0, 0x000a],
+    ),
+    (
+        10_001,
+        [149, 154, 175, 10],
+        [0x2001, 0x0b28, 0xf23d, 0xf001, 0, 0, 0, 0x000e],
+    ),
+    (
+        10_002,
+        [149, 154, 167, 40],
+        [0x2001, 0x067c, 0x04e8, 0xf002, 0, 0, 0, 0x000e],
+    ),
+    (
+        10_003,
+        [149, 154, 175, 117],
+        [0x2001, 0x0b28, 0xf23d, 0xf003, 0, 0, 0, 0x000e],
+    ),
+    (
+        10_004,
+        [149, 154, 167, 40],
+        [0x2001, 0x067c, 0x04e8, 0xf002, 0, 0, 0, 0x000e],
+    ),
+    (
+        10_005,
+        [91, 108, 56, 130],
+        [0x2001, 0x0b28, 0xf23f, 0xf005, 0, 0, 0, 0x000e],
+    ),
+];
+
 /// Telegram datacenter IPv4/IPv6 endpoint table with deterministic override support (V001).
 #[derive(Debug, Clone, Default)]
 pub struct DcEndpointMap {
@@ -231,139 +286,21 @@ impl DcEndpointMap {
     #[must_use]
     pub fn official() -> Self {
         let mut map = Self::empty();
-        // Production datacenters 1..=5 (port 443).
-        map.insert_dc(
-            1,
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(149, 154, 175, 53)),
-                443,
-            )),
-            Some(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(
-                    0x2001, 0x0b28, 0xf23d, 0xf001, 0, 0, 0, 0x000a,
+        for &(dc_abs, v4, v6) in &OFFICIAL_DC_TABLE {
+            map.insert_dc(
+                dc_abs,
+                Some(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(v4[0], v4[1], v4[2], v4[3])),
+                    443,
                 )),
-                443,
-            )),
-        );
-        map.insert_dc(
-            2,
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(149, 154, 167, 51)),
-                443,
-            )),
-            Some(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(
-                    0x2001, 0x067c, 0x04e8, 0xf002, 0, 0, 0, 0x000a,
+                Some(SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::new(
+                        v6[0], v6[1], v6[2], v6[3], v6[4], v6[5], v6[6], v6[7],
+                    )),
+                    443,
                 )),
-                443,
-            )),
-        );
-        map.insert_dc(
-            3,
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(149, 154, 175, 100)),
-                443,
-            )),
-            Some(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(
-                    0x2001, 0x0b28, 0xf23d, 0xf003, 0, 0, 0, 0x000a,
-                )),
-                443,
-            )),
-        );
-        map.insert_dc(
-            4,
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(149, 154, 167, 91)),
-                443,
-            )),
-            Some(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(
-                    0x2001, 0x067c, 0x04e8, 0xf004, 0, 0, 0, 0x000a,
-                )),
-                443,
-            )),
-        );
-        map.insert_dc(
-            5,
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(91, 108, 56, 130)),
-                443,
-            )),
-            Some(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(
-                    0x2001, 0x0b28, 0xf23f, 0xf005, 0, 0, 0, 0x000a,
-                )),
-                443,
-            )),
-        );
-
-        // Test datacenters 10001..=10005 (port 443).
-        map.insert_dc(
-            10_001,
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(149, 154, 175, 10)),
-                443,
-            )),
-            Some(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(
-                    0x2001, 0x0b28, 0xf23d, 0xf001, 0, 0, 0, 0x000e,
-                )),
-                443,
-            )),
-        );
-        map.insert_dc(
-            10_002,
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(149, 154, 167, 40)),
-                443,
-            )),
-            Some(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(
-                    0x2001, 0x067c, 0x04e8, 0xf002, 0, 0, 0, 0x000e,
-                )),
-                443,
-            )),
-        );
-        map.insert_dc(
-            10_003,
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(149, 154, 175, 117)),
-                443,
-            )),
-            Some(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(
-                    0x2001, 0x0b28, 0xf23d, 0xf003, 0, 0, 0, 0x000e,
-                )),
-                443,
-            )),
-        );
-        map.insert_dc(
-            10_004,
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(149, 154, 167, 40)),
-                443,
-            )),
-            Some(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(
-                    0x2001, 0x067c, 0x04e8, 0xf002, 0, 0, 0, 0x000e,
-                )),
-                443,
-            )),
-        );
-        map.insert_dc(
-            10_005,
-            Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(91, 108, 56, 130)),
-                443,
-            )),
-            Some(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(
-                    0x2001, 0x0b28, 0xf23f, 0xf005, 0, 0, 0, 0x000e,
-                )),
-                443,
-            )),
-        );
+            );
+        }
         map
     }
 
@@ -389,16 +326,76 @@ impl DcEndpointMap {
     /// `prefer_ipv6` is `true` and falling back to the alternate address family if present.
     #[must_use]
     pub fn resolve(&self, dc_id: i16, prefer_ipv6: bool) -> Option<SocketAddr> {
-        if dc_id == 0 {
-            return None;
-        }
-        let abs = dc_id.unsigned_abs();
+        let abs = normalize_dc_id(dc_id)?;
         let (v4, v6) = self.entries.get(&abs)?;
         if prefer_ipv6 {
             (*v6).or(*v4)
         } else {
             (*v4).or(*v6)
         }
+    }
+}
+
+/// Maps a signed MTProto `dc_id` to its non-zero absolute datacenter identifier without panicking
+/// or overflowing on `i16::MIN` (V001, volto D169).
+#[must_use]
+pub(crate) const fn normalize_dc_id(dc_id: i16) -> Option<u16> {
+    if dc_id == 0 {
+        None
+    } else {
+        Some(dc_id.unsigned_abs())
+    }
+}
+
+/// Maps a signed Telegram `dc_id` to its zero-based index in the 10-entry official DC endpoint
+/// table (`±1..=5` -> `0..=4`, `±10001..=10005` -> `5..=9`), safely handling `i16::MIN` (V001,
+/// volto D169).
+#[cfg(any(test, kani))]
+#[must_use]
+pub(crate) const fn official_dc_slot(dc_id: i16) -> Option<usize> {
+    let Some(abs) = normalize_dc_id(dc_id) else {
+        return None;
+    };
+    match abs {
+        1 => Some(0),
+        2 => Some(1),
+        3 => Some(2),
+        4 => Some(3),
+        5 => Some(4),
+        10_001 => Some(5),
+        10_002 => Some(6),
+        10_003 => Some(7),
+        10_004 => Some(8),
+        10_005 => Some(9),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `client_ts` falls within `clock_window_secs` of `now_unix_secs` without
+/// integer underflow or overflow across all `u32`/`u64` timestamps (V001, volto D169).
+#[must_use]
+pub(crate) fn fake_tls_timestamp_in_window(
+    client_ts: u32,
+    now_unix_secs: u64,
+    clock_window_secs: u64,
+) -> bool {
+    u64::from(client_ts).abs_diff(now_unix_secs) <= clock_window_secs
+}
+
+/// Returns `true` when `protocol_tag` is permitted for `mode`, comparing scalar 32-bit values
+/// without slice `memcmp` (V001, volto D169).
+#[must_use]
+pub(crate) const fn is_protocol_tag_allowed(
+    mode: MtProtoSecretMode,
+    protocol_tag: [u8; 4],
+) -> bool {
+    let tag = u32::from_be_bytes(protocol_tag);
+    let abridged = u32::from_be_bytes(PROTO_TAG_ABRIDGED);
+    let intermediate = u32::from_be_bytes(PROTO_TAG_INTERMEDIATE);
+    let padded = u32::from_be_bytes(PROTO_TAG_PADDED_INTERMEDIATE);
+    match mode {
+        MtProtoSecretMode::PaddedDd | MtProtoSecretMode::FakeTlsEe => tag == padded,
+        MtProtoSecretMode::Standard => tag == abridged || tag == intermediate || tag == padded,
     }
 }
 
@@ -653,8 +650,7 @@ pub fn verify_fake_tls_client_hello(
         mac_bytes[31] ^ client_random[31],
     ];
     let client_ts = u32::from_le_bytes(ts_bytes);
-    let skew = u64::from(client_ts).abs_diff(now_unix_secs);
-    if skew > clock_window_secs {
+    if !fake_tls_timestamp_in_window(client_ts, now_unix_secs, clock_window_secs) {
         return Err(MtProtoError::TimestampOutOfWindow {
             client_ts,
             server_ts: now_unix_secs,
@@ -912,17 +908,7 @@ pub fn decode_obfuscated2_init(
     decryptor.apply_in_place(&mut decrypted)?;
 
     let protocol_tag = [decrypted[56], decrypted[57], decrypted[58], decrypted[59]];
-    let tag_allowed = match secret.mode() {
-        MtProtoSecretMode::PaddedDd | MtProtoSecretMode::FakeTlsEe => {
-            protocol_tag == PROTO_TAG_PADDED_INTERMEDIATE
-        }
-        MtProtoSecretMode::Standard => {
-            protocol_tag == PROTO_TAG_ABRIDGED
-                || protocol_tag == PROTO_TAG_INTERMEDIATE
-                || protocol_tag == PROTO_TAG_PADDED_INTERMEDIATE
-        }
-    };
-    if !tag_allowed {
+    if !is_protocol_tag_allowed(secret.mode(), protocol_tag) {
         return Err(MtProtoError::UnsupportedProtocolTag(protocol_tag));
     }
 
@@ -1783,7 +1769,7 @@ pub(crate) fn is_forbidden_obfuscated2_prefix(init: &[u8; OBFUSCATED2_INIT_LEN])
     ) {
         return true;
     }
-    init[4..8] == [0x00, 0x00, 0x00, 0x00]
+    u32::from_be_bytes([init[4], init[5], init[6], init[7]]) == 0
 }
 
 fn sha256_bytes(input: &[u8]) -> [u8; 32] {
@@ -1824,4 +1810,87 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves that signed Telegram `dc_id` normalization and official DC slot mapping never panic
+    /// or overflow across all `2^16` `i16` bit patterns including `i16::MIN` (V001, volto D169).
+    #[kani::proof]
+    fn proof_mtproto_dc_id_mapping_total_and_i16_min_safe() {
+        let raw_dc: i16 = kani::any();
+
+        match normalize_dc_id(raw_dc) {
+            None => assert!(raw_dc == 0),
+            Some(abs) => {
+                assert!(raw_dc != 0);
+                assert!(abs >= 1);
+                assert!(abs <= 32_768);
+                if raw_dc == i16::MIN {
+                    assert!(abs == 32_768);
+                } else {
+                    let negated = -raw_dc;
+                    assert!(matches!(normalize_dc_id(negated), Some(other) if other == abs));
+                }
+            }
+        }
+
+        let in_official = (1..=5).contains(&raw_dc)
+            || (-5..=-1).contains(&raw_dc)
+            || (10_001..=10_005).contains(&raw_dc)
+            || (-10_005..=-10_001).contains(&raw_dc);
+        match official_dc_slot(raw_dc) {
+            Some(slot) => {
+                assert!(in_official);
+                assert!(slot < OFFICIAL_DC_TABLE.len());
+                assert!(OFFICIAL_DC_TABLE[slot].0 == raw_dc.unsigned_abs());
+                let mirrored = official_dc_slot(-raw_dc);
+                assert!(matches!(mirrored, Some(s) if s == slot));
+            }
+            None => {
+                assert!(!in_official);
+            }
+        }
+    }
+
+    /// Proves Fake-TLS timestamp clock-window validation never overflows across all `u32`/`u64`
+    /// timestamps and `obfuscated2` protocol tag validation enforces exact secret-mode isolation
+    /// (V001, volto D169).
+    #[kani::proof]
+    fn proof_mtproto_fake_tls_timestamp_window_and_protocol_tag() {
+        let client_ts: u32 = kani::any();
+        let now_unix_secs: u64 = kani::any();
+        let clock_window_secs: u64 = kani::any();
+
+        let client_u64 = u64::from(client_ts);
+        let expected_in_window = if client_u64 <= now_unix_secs {
+            now_unix_secs - client_u64 <= clock_window_secs
+        } else {
+            client_u64 - now_unix_secs <= clock_window_secs
+        };
+        let actual = fake_tls_timestamp_in_window(client_ts, now_unix_secs, clock_window_secs);
+        assert!(actual == expected_in_window);
+
+        if clock_window_secs == 0 {
+            assert!(actual == (client_u64 == now_unix_secs));
+        }
+        if clock_window_secs == u64::MAX {
+            assert!(actual);
+        }
+
+        let tag: [u8; 4] = kani::any();
+        let tag_u32 = u32::from_be_bytes(tag);
+        let is_abridged = tag_u32 == 0xefef_efef;
+        let is_intermediate = tag_u32 == 0xeeee_eeee;
+        let is_padded = tag_u32 == 0xdddd_dddd;
+
+        assert!(
+            is_protocol_tag_allowed(MtProtoSecretMode::Standard, tag)
+                == (is_abridged || is_intermediate || is_padded)
+        );
+        assert!(is_protocol_tag_allowed(MtProtoSecretMode::PaddedDd, tag) == is_padded);
+        assert!(is_protocol_tag_allowed(MtProtoSecretMode::FakeTlsEe, tag) == is_padded);
+    }
 }

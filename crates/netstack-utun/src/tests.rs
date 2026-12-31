@@ -2761,3 +2761,113 @@ fn checksum_64bit_preserves_carries_on_200k_bytes() {
     let expected_u16 = !u16::from_be_bytes([bytes[2], bytes[3]]);
     assert_eq!(internet_checksum(&varied), expected_u16);
 }
+
+#[test]
+fn model_check_tcp_pcb_state_machine_closure_and_no_trap_states() {
+    use std::collections::{HashMap, VecDeque};
+
+    const ALL_STATES: [TcpState; 9] = [
+        TcpState::SynReceived,
+        TcpState::Established,
+        TcpState::FinWait1,
+        TcpState::FinWait2,
+        TcpState::CloseWait,
+        TcpState::Closing,
+        TcpState::LastAck,
+        TcpState::TimeWait,
+        TcpState::Closed,
+    ];
+    const ALL_EVENTS: [TcpEvent; 10] = [
+        TcpEvent::RecvSyn,
+        TcpEvent::RecvAck { acks_fin: false },
+        TcpEvent::RecvAck { acks_fin: true },
+        TcpEvent::RecvFin { acks_fin: false },
+        TcpEvent::RecvFin { acks_fin: true },
+        TcpEvent::RecvRst,
+        TcpEvent::LocalClose,
+        TcpEvent::LocalAbort,
+        TcpEvent::TimeWaitExpire,
+        TcpEvent::RetransmitTimeout,
+    ];
+    const GRACEFUL_EVENTS: [TcpEvent; 7] = [
+        TcpEvent::RecvSyn,
+        TcpEvent::RecvAck { acks_fin: false },
+        TcpEvent::RecvAck { acks_fin: true },
+        TcpEvent::RecvFin { acks_fin: false },
+        TcpEvent::RecvFin { acks_fin: true },
+        TcpEvent::LocalClose,
+        TcpEvent::TimeWaitExpire,
+    ];
+
+    // 1. Forward BFS from `SynReceived` must reach every `TcpState` variant.
+    let mut reachable = HashSet::new();
+    let mut fwd = VecDeque::new();
+    reachable.insert(TcpState::SynReceived);
+    fwd.push_back(TcpState::SynReceived);
+    while let Some(st) = fwd.pop_front() {
+        for ev in ALL_EVENTS {
+            let nxt = next_state(st, ev);
+            if reachable.insert(nxt) {
+                fwd.push_back(nxt);
+            }
+        }
+    }
+    assert_eq!(reachable.len(), ALL_STATES.len());
+
+    // 2. Reverse BFS over graceful events only proves every state reaches `Closed` in <= 4 steps
+    // without needing abort, RST, or retransmit timeout (zero trap or deadlocked states).
+    let mut dist_to_closed: HashMap<TcpState, usize> = HashMap::new();
+    dist_to_closed.insert(TcpState::Closed, 0);
+    let mut rev = VecDeque::new();
+    rev.push_back(TcpState::Closed);
+    while let Some(target) = rev.pop_front() {
+        let d = dist_to_closed[&target];
+        for st in ALL_STATES {
+            if dist_to_closed.contains_key(&st) {
+                continue;
+            }
+            if GRACEFUL_EVENTS
+                .iter()
+                .any(|&ev| next_state(st, ev) == target)
+            {
+                dist_to_closed.insert(st, d + 1);
+                rev.push_back(st);
+            }
+        }
+    }
+    for st in ALL_STATES {
+        let d = dist_to_closed
+            .get(&st)
+            .copied()
+            .unwrap_or_else(|| panic!("{st:?} has no graceful path to Closed"));
+        assert!(
+            d <= 4,
+            "{st:?} requires {d} graceful transitions to reach Closed (limit 4)"
+        );
+    }
+
+    // 3. Direct abort, RST, and retransmit-timeout closure plus `Closed` absorption and
+    // `TimeWait` transition restriction.
+    for st in ALL_STATES {
+        assert_eq!(next_state(st, TcpEvent::LocalAbort), TcpState::Closed);
+        assert_eq!(next_state(st, TcpEvent::RecvRst), TcpState::Closed);
+        assert_eq!(
+            next_state(st, TcpEvent::RetransmitTimeout),
+            TcpState::Closed
+        );
+    }
+    for ev in ALL_EVENTS {
+        assert_eq!(next_state(TcpState::Closed, ev), TcpState::Closed);
+        let tw_next = next_state(TcpState::TimeWait, ev);
+        assert!(
+            matches!(
+                tw_next,
+                TcpState::TimeWait | TcpState::Closed | TcpState::SynReceived
+            ),
+            "unexpected TimeWait transition on {ev:?} -> {tw_next:?}"
+        );
+        if matches!(ev, TcpEvent::RecvSyn) {
+            assert_eq!(tw_next, TcpState::SynReceived);
+        }
+    }
+}

@@ -691,3 +691,50 @@ pub fn build_tcp_packet(
 ) -> Result<PacketBuf, WireError> {
     wrap_tcp_packet(src, dst, seg, PacketBuf::from_payload(payload))
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{IPV6_HEADER_LEN, MAX_IPV6_EXT_HEADERS, parse_ipv4, parse_ipv6};
+
+    // Proves `parse_ipv4` never panics on arbitrary raw bytes of length `0..=44` (covering the
+    // full 20..=44 B IHL header checksum window) and enforces exact slice bounds (V001, volto D169).
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn proof_parse_ipv4_totality_and_slice_bounds() {
+        let raw: [u8; 44] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 44);
+        let slice = &raw[..len];
+
+        if let Ok((hdr, payload)) = parse_ipv4(slice) {
+            assert!(hdr.ihl >= 5);
+            assert!(usize::from(hdr.ihl) * 4 + payload.len() <= len);
+            assert!(payload.len() <= len);
+            assert!(usize::from(hdr.total_len) == usize::from(hdr.ihl) * 4 + payload.len());
+        }
+    }
+
+    // Proves `parse_ipv6` never panics on arbitrary raw bytes of length `0..=112` (covering 0..=8
+    // chained 8-byte extension headers, post-extension Fragment rejection, and 9th-header
+    // TooManyExtensionHeaders rejection) and enforces exact slice bounds (V001, volto D169).
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn proof_parse_ipv6_ext_headers_totality_and_slice_bounds() {
+        let raw: [u8; 112] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 112);
+        let slice = &raw[..len];
+
+        if let Ok((hdr, payload)) = parse_ipv6(slice) {
+            assert!(hdr.l4_offset >= IPV6_HEADER_LEN);
+            assert!(
+                hdr.l4_offset <= IPV6_HEADER_LEN + MAX_IPV6_EXT_HEADERS * 8 || hdr.l4_offset <= len
+            );
+            assert!((hdr.l4_offset - IPV6_HEADER_LEN) % 8 == 0);
+            assert!(IPV6_HEADER_LEN + payload.len() <= len);
+            assert!(hdr.l4_offset + payload.len() == hdr.total_len);
+            assert!(hdr.total_len <= len);
+            assert!(payload.len() <= len);
+        }
+    }
+}

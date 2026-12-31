@@ -71,8 +71,11 @@ pub fn udp_mtu_overhead(cipher: ShadowsocksCipher, eih_count: usize) -> u16 {
         }
         ShadowsocksCipher::Blake3_2022Aes128Gcm | ShadowsocksCipher::Blake3_2022Aes256Gcm => {
             // 16B separate header + 16B per EIH + 1B type + 8B timestamp + 2B padding_len +
-            // 19B IPv6 addr + 16B tag.
-            16 + eih_count.saturating_mul(16) + 1 + 8 + 2 + MAX_IP_ADDR_WIRE_LEN + TAG_LEN
+            // 19B IPv6 addr + 16B tag; saturate the outer addition so huge `eih_count` never
+            // overflows `usize` (V001, volto D169).
+            eih_count
+                .saturating_mul(16)
+                .saturating_add(16 + 1 + 8 + 2 + MAX_IP_ADDR_WIRE_LEN + TAG_LEN)
         }
         ShadowsocksCipher::Blake3_2022ChaCha20Poly1305 => {
             // 24B xnonce + 16B session/packet + 1B type + 8B timestamp + 2B padding_len +
@@ -262,5 +265,37 @@ impl OutboundDialer for ShadowsocksOutbound {
             let boxed: Box<dyn ProxyDatagram> = Box::new(datagram);
             Ok(boxed)
         })
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::udp_mtu_overhead;
+    use crate::ShadowsocksCipher;
+
+    // Proves per-packet Shadowsocks UDP MTU overhead never overflows `usize`, stays at least the
+    // 51-byte classical AEAD floor, and is monotonically non-decreasing in EIH count across all
+    // six ciphers (V001, volto D169).
+    #[kani::proof]
+    fn proof_udp_mtu_overhead_totality_and_monotonicity() {
+        let cipher_idx: u8 = kani::any();
+        kani::assume(cipher_idx < 6);
+        let cipher = match cipher_idx {
+            0 => ShadowsocksCipher::Aes128Gcm,
+            1 => ShadowsocksCipher::Aes256Gcm,
+            2 => ShadowsocksCipher::ChaCha20IetfPoly1305,
+            3 => ShadowsocksCipher::Blake3_2022Aes128Gcm,
+            4 => ShadowsocksCipher::Blake3_2022Aes256Gcm,
+            _ => ShadowsocksCipher::Blake3_2022ChaCha20Poly1305,
+        };
+        let eih_a: usize = kani::any();
+        let eih_b: usize = kani::any();
+        kani::assume(eih_a <= eih_b);
+
+        let oa = udp_mtu_overhead(cipher, eih_a);
+        let ob = udp_mtu_overhead(cipher, eih_b);
+        assert!(oa >= 51);
+        assert!(ob >= 51);
+        assert!(oa <= ob);
     }
 }

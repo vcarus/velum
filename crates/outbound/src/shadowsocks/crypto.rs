@@ -350,3 +350,70 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{
+        NONCE_LEN, SS2022_MAX_TIMESTAMP_SKEW_SECS, increment_le_nonce, timestamp_within_window,
+    };
+
+    fn decode_le_nonce(nonce: &[u8; NONCE_LEN]) -> u128 {
+        u128::from(nonce[0])
+            | (u128::from(nonce[1]) << 8)
+            | (u128::from(nonce[2]) << 16)
+            | (u128::from(nonce[3]) << 24)
+            | (u128::from(nonce[4]) << 32)
+            | (u128::from(nonce[5]) << 40)
+            | (u128::from(nonce[6]) << 48)
+            | (u128::from(nonce[7]) << 56)
+            | (u128::from(nonce[8]) << 64)
+            | (u128::from(nonce[9]) << 72)
+            | (u128::from(nonce[10]) << 80)
+            | (u128::from(nonce[11]) << 88)
+    }
+
+    // Proves 96-bit little-endian stream nonce increment advances by exactly 1 for all non-max
+    // values and refuses to wrap at `2^96 - 1` so `(key, nonce)` is never reused (V001, volto D169).
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn proof_increment_le_nonce_monotonic_and_saturation() {
+        let mut nonce: [u8; NONCE_LEN] = kani::any();
+        let before = decode_le_nonce(&nonce);
+        let advanced = increment_le_nonce(&mut nonce);
+        let after = decode_le_nonce(&nonce);
+        let max_nonce: u128 = (1u128 << 96) - 1;
+        if before == max_nonce {
+            assert!(!advanced);
+            assert!(after == before);
+        } else {
+            assert!(advanced);
+            assert!(after == before + 1);
+        }
+    }
+
+    // Proves SS-2022 timestamp skew checking is symmetric, reflexive, and overflow-free across all
+    // 2^128 `(remote_ts, now_ts)` pairs including `0` and `u64::MAX` (V001, volto D169).
+    #[kani::proof]
+    fn proof_timestamp_within_window_symmetry_and_no_overflow() {
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        let ab = timestamp_within_window(a, b);
+        let ba = timestamp_within_window(b, a);
+        assert!(ab == ba);
+        assert!(timestamp_within_window(a, a));
+        assert!(ab == (a.abs_diff(b) <= SS2022_MAX_TIMESTAMP_SKEW_SECS));
+        assert!(timestamp_within_window(0, SS2022_MAX_TIMESTAMP_SKEW_SECS));
+        assert!(!timestamp_within_window(
+            0,
+            SS2022_MAX_TIMESTAMP_SKEW_SECS + 1
+        ));
+        assert!(timestamp_within_window(
+            u64::MAX,
+            u64::MAX - SS2022_MAX_TIMESTAMP_SKEW_SECS
+        ));
+        assert!(!timestamp_within_window(
+            u64::MAX,
+            u64::MAX - SS2022_MAX_TIMESTAMP_SKEW_SECS - 1
+        ));
+    }
+}

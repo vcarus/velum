@@ -311,7 +311,7 @@ impl SmartGroup {
         self.rank_candidates_at(Instant::now())
     }
 
-    fn rank_candidates_at(&self, now: Instant) -> Vec<Arc<dyn OutboundDialer>> {
+    pub(crate) fn rank_candidates_at(&self, now: Instant) -> Vec<Arc<dyn OutboundDialer>> {
         let members = self.members.load();
         let state = self.lock_state();
 
@@ -367,7 +367,13 @@ impl SmartGroup {
         state.incumbent = Some(Arc::from(member_name));
     }
 
-    fn record_failure_at(&self, member_name: &str, now: Instant) {
+    #[cfg(test)]
+    pub(crate) fn set_incumbent_for_test(&self, member_name: &str) {
+        let mut state = self.lock_state();
+        state.incumbent = Some(Arc::from(member_name));
+    }
+
+    pub(crate) fn record_failure_at(&self, member_name: &str, now: Instant) {
         let mut state = self.lock_state();
         if let Some(entry) = state.telemetry.get_mut(member_name) {
             entry.record_failure(now, &self.config);

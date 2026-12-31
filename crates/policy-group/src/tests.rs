@@ -797,3 +797,452 @@ async fn policy_registry_resolves_dag_detects_cycles_and_probes_group() {
     assert_eq!(smart_snap.selected.as_ref(), "Fast");
     assert_eq!(reg.all_group_snapshots().len(), 3);
 }
+
+#[tokio::test]
+async fn model_check_smart_group_preconnect_failover_vs_postconnect_non_replay() {
+    use std::collections::{HashSet, VecDeque};
+    use std::time::Instant;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Outcome {
+        Ok,
+        PreConnect,
+        Refused503,
+        PostConnectReset,
+        PostConnectInvalidTarget,
+    }
+
+    impl Outcome {
+        const ALL: [Self; 5] = [
+            Self::Ok,
+            Self::PreConnect,
+            Self::Refused503,
+            Self::PostConnectReset,
+            Self::PostConnectInvalidTarget,
+        ];
+
+        fn is_failover_safe(self) -> bool {
+            matches!(self, Self::PreConnect | Self::Refused503)
+        }
+    }
+
+    type AttemptLog = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    struct TracingDialer {
+        name: String,
+        outcome: Outcome,
+        log: AttemptLog,
+    }
+
+    impl OutboundDialer for TracingDialer {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn dial_tcp<'a>(
+            &'a self,
+            _target: &'a TargetAddr,
+            early: &'a [u8],
+        ) -> BoxFuture<'a, Result<Box<dyn ProxyStream>, DialError>> {
+            self.log
+                .lock()
+                .expect("log lock")
+                .push((self.name.clone(), early.to_vec()));
+            let outcome = self.outcome;
+            Box::pin(async move {
+                match outcome {
+                    Outcome::Ok => {
+                        let (client, _server) = tokio::io::duplex(64);
+                        let stream: Box<dyn ProxyStream> = Box::new(client);
+                        Ok(stream)
+                    }
+                    Outcome::PreConnect => Err(DialError::PreConnect("connect timeout".to_owned())),
+                    Outcome::Refused503 => Err(DialError::Refused(503)),
+                    Outcome::PostConnectReset => Err(DialError::PostConnect(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "reset after connect",
+                    ))),
+                    Outcome::PostConnectInvalidTarget => Err(DialError::PostConnect(
+                        io::Error::new(io::ErrorKind::InvalidInput, "invalid target after open"),
+                    )),
+                }
+            })
+        }
+
+        fn dial_udp<'a>(
+            &'a self,
+            target: &'a TargetAddr,
+        ) -> BoxFuture<'a, Result<Box<dyn ProxyDatagram>, DialError>> {
+            self.log
+                .lock()
+                .expect("log lock")
+                .push((self.name.clone(), Vec::new()));
+            let outcome = self.outcome;
+            let target_copy = target.clone();
+            Box::pin(async move {
+                match outcome {
+                    Outcome::Ok => {
+                        let dgram: Box<dyn ProxyDatagram> = Box::new(MockDnsDatagram {
+                            target: target_copy,
+                            inject_wrong_txid_first: false,
+                            set_qr_bit: true,
+                            queue: AsyncMutex::new(Vec::new()),
+                        });
+                        Ok(dgram)
+                    }
+                    Outcome::PreConnect => Err(DialError::PreConnect("udp timeout".to_owned())),
+                    Outcome::Refused503 => Err(DialError::Refused(503)),
+                    Outcome::PostConnectReset => Err(DialError::PostConnect(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "udp post-connect reset",
+                    ))),
+                    Outcome::PostConnectInvalidTarget => Err(DialError::PostConnect(
+                        io::Error::new(io::ErrorKind::InvalidInput, "udp invalid target"),
+                    )),
+                }
+            })
+        }
+    }
+
+    // Part 1: Exhaustively verify all 5^3 = 125 3-member outcome vectors on TCP and UDP.
+    let early_payload = b"CLIENT-FIRST-FLIGHT-BYTES".as_slice();
+    let mut vectors_checked = 0usize;
+    for &o0 in &Outcome::ALL {
+        for &o1 in &Outcome::ALL {
+            for &o2 in &Outcome::ALL {
+                let outcomes = [o0, o1, o2];
+                let names = ["M0", "M1", "M2"];
+
+                for is_tcp in [true, false] {
+                    let log: AttemptLog = Arc::new(Mutex::new(Vec::new()));
+                    let members: Vec<Arc<dyn OutboundDialer>> = (0..3)
+                        .map(|i| {
+                            let d: Arc<dyn OutboundDialer> = Arc::new(TracingDialer {
+                                name: names[i].to_owned(),
+                                outcome: outcomes[i],
+                                log: Arc::clone(&log),
+                            });
+                            d
+                        })
+                        .collect();
+
+                    let smart = SmartGroup::new("MC", members, SmartConfig::default())
+                        .expect("valid smart group");
+                    let expected_order: Vec<String> = smart
+                        .rank_candidates()
+                        .into_iter()
+                        .map(|m| m.name().to_owned())
+                        .collect();
+                    assert_eq!(expected_order, vec!["M0", "M1", "M2"]);
+
+                    let res_ok = if is_tcp {
+                        smart
+                            .dial_tcp(&example_target(), early_payload)
+                            .await
+                            .is_ok()
+                    } else {
+                        smart.dial_udp(&dns_target()).await.is_ok()
+                    };
+
+                    let attempts = log.lock().expect("log lock").clone();
+                    let expected_early = if is_tcp {
+                        early_payload
+                    } else {
+                        b"".as_slice()
+                    };
+
+                    let mut expected_attempts: Vec<usize> = Vec::new();
+                    let mut expected_winner: Option<usize> = None;
+                    for (idx, &out) in outcomes.iter().enumerate() {
+                        expected_attempts.push(idx);
+                        match out {
+                            Outcome::Ok => {
+                                expected_winner = Some(idx);
+                                break;
+                            }
+                            other if other.is_failover_safe() => {}
+                            _ => break,
+                        }
+                    }
+
+                    // Invariant 1: PostConnect/InvalidTarget on first candidate dials strictly 1.
+                    if matches!(
+                        outcomes[0],
+                        Outcome::PostConnectReset | Outcome::PostConnectInvalidTarget
+                    ) {
+                        assert_eq!(attempts.len(), 1);
+                        assert!(!res_ok);
+                    }
+
+                    // Invariant 2: Exact candidate order, exact early replay, and winner accounting.
+                    assert_eq!(attempts.len(), expected_attempts.len());
+                    for (attempt, &idx) in attempts.iter().zip(&expected_attempts) {
+                        assert_eq!(attempt.0, names[idx]);
+                        assert_eq!(attempt.1.as_slice(), expected_early);
+                    }
+
+                    assert_eq!(res_ok, expected_winner.is_some());
+                    let stats = smart.stats();
+                    if let Some(winner) = expected_winner {
+                        assert_eq!(stats[winner].consecutive_failures, 0);
+                        assert!(!stats[winner].in_cooldown);
+                        assert_eq!(stats[winner].total_successes, 1);
+                        assert_eq!(smart.selected_name().as_ref(), names[winner]);
+                    }
+                    for &idx in &expected_attempts {
+                        if Some(idx) != expected_winner {
+                            assert_eq!(stats[idx].consecutive_failures, 1);
+                            assert!(stats[idx].in_cooldown);
+                        }
+                    }
+                }
+                vectors_checked += 1;
+            }
+        }
+    }
+    assert_eq!(vectors_checked, 125);
+
+    // Part 2: Exhaustive BFS over discrete EWMA/incumbent/cooldown transitions using exact
+    // synthetic timestamps (`rank_candidates_at` / `record_failure_at`).
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct MemberModel {
+        rtt_ms: Option<u16>,
+        failures: u8,
+        cooldown_until_sec: Option<u16>,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct SmartModelState {
+        incumbent: usize,
+        now_sec: u16,
+        members: [MemberModel; 3],
+    }
+
+    let cfg = SmartConfig {
+        ewma_alpha: 1.0,
+        tolerance_ms: 50.0,
+        failure_penalty_ms: 250.0,
+        base_cooldown: Duration::from_secs(10),
+        max_cooldown: Duration::from_secs(40),
+        unknown_rtt_ms: 500.0,
+    };
+    let t0 = Instant::now();
+    let names = ["M0", "M1", "M2"];
+
+    let build_group_from_model = |state: &SmartModelState| -> SmartGroup {
+        let log: AttemptLog = Arc::new(Mutex::new(Vec::new()));
+        let dialers: Vec<Arc<dyn OutboundDialer>> = (0..3)
+            .map(|i| {
+                let d: Arc<dyn OutboundDialer> = Arc::new(TracingDialer {
+                    name: names[i].to_owned(),
+                    outcome: Outcome::Ok,
+                    log: Arc::clone(&log),
+                });
+                d
+            })
+            .collect();
+        let group = SmartGroup::new("BfsSmart", dialers, cfg).expect("valid group");
+        group.set_incumbent_for_test(names[state.incumbent]);
+        for (i, m) in state.members.iter().enumerate() {
+            if let Some(rtt) = m.rtt_ms {
+                group.record_probe_rtt(names[i], Duration::from_millis(u64::from(rtt)));
+            }
+        }
+        for (i, m) in state.members.iter().enumerate() {
+            if let Some(until) = m.cooldown_until_sec {
+                // Reconstruct exact failure streak ending at `cooldown_until = t0 + until`.
+                let failures = u32::from(m.failures.max(1));
+                let shift = failures.saturating_sub(1).min(16);
+                let backoff_secs = (10u64.saturating_mul(1u64 << shift)).min(40);
+                let fail_sec = u64::from(until).saturating_sub(backoff_secs);
+                for _ in 0..failures {
+                    group.record_failure_at(names[i], t0 + Duration::from_secs(fail_sec));
+                }
+            }
+        }
+        group
+    };
+
+    // Exhaustive fixed-point BFS over RTT, incumbent (`M0`/`M1`/`M2`), and staggered cooldown
+    // quotient states with zero depth truncation.
+    let init = SmartModelState {
+        incumbent: 0,
+        now_sec: 100,
+        members: [
+            MemberModel {
+                rtt_ms: Some(120),
+                failures: 0,
+                cooldown_until_sec: None,
+            },
+            MemberModel {
+                rtt_ms: Some(70),
+                failures: 0,
+                cooldown_until_sec: None,
+            },
+            MemberModel {
+                rtt_ms: Some(69),
+                failures: 0,
+                cooldown_until_sec: None,
+            },
+        ],
+    };
+
+    let mut visited: HashSet<SmartModelState> = HashSet::new();
+    let mut queue: VecDeque<SmartModelState> = VecDeque::new();
+    visited.insert(init.clone());
+    queue.push_back(init);
+
+    let mut states_checked = 0usize;
+    let mut saw_non_zero_incumbent_stickiness = false;
+    while let Some(st) = queue.pop_front() {
+        let group = build_group_from_model(&st);
+        let now = t0 + Duration::from_secs(u64::from(st.now_sec));
+        let ranked = group.rank_candidates_at(now);
+        let ranked_names: Vec<&str> = ranked.iter().map(|m| m.name()).collect();
+
+        // All 3 members are ALWAYS returned (never blackholed).
+        assert_eq!(ranked_names.len(), 3);
+
+        let effective_score = |i: usize| -> f64 {
+            let base = st.members[i].rtt_ms.map_or(500.0, f64::from);
+            base + f64::from(st.members[i].failures) * 250.0
+        };
+        let is_cooling = |i: usize| -> bool {
+            st.members[i]
+                .cooldown_until_sec
+                .is_some_and(|u| u > st.now_sec)
+        };
+
+        let healthy: Vec<usize> = (0..3).filter(|&i| !is_cooling(i)).collect();
+        if !healthy.is_empty() {
+            // Invariant 3: Incumbent stickiness iff incumbent_score <= best_score + tolerance_ms
+            // across every incumbent (`M0`, `M1`, and `M2`).
+            let best_idx = *healthy
+                .iter()
+                .min_by(|&&a, &&b| {
+                    effective_score(a)
+                        .total_cmp(&effective_score(b))
+                        .then(a.cmp(&b))
+                })
+                .expect("non-empty healthy");
+            let best_score = effective_score(best_idx);
+            let inc = st.incumbent;
+            let expected_first = if healthy.contains(&inc)
+                && effective_score(inc) <= best_score + cfg.tolerance_ms
+            {
+                if inc != 0 && inc != best_idx {
+                    saw_non_zero_incumbent_stickiness = true;
+                }
+                inc
+            } else {
+                best_idx
+            };
+            assert_eq!(ranked_names[0], names[expected_first]);
+        } else {
+            // Invariant 4: When all 3 members are cooling, order by earliest cooldown expiry.
+            let mut expected_cooling = [0usize, 1, 2];
+            expected_cooling.sort_by(|&a, &b| {
+                st.members[a]
+                    .cooldown_until_sec
+                    .cmp(&st.members[b].cooldown_until_sec)
+                    .then_with(|| effective_score(a).total_cmp(&effective_score(b)))
+                    .then_with(|| a.cmp(&b))
+            });
+            let expected_names: Vec<&str> = expected_cooling.iter().map(|&i| names[i]).collect();
+            assert_eq!(ranked_names, expected_names);
+        }
+
+        states_checked += 1;
+
+        // Branch 1: Probe RTT updates around the exact 50 ms tolerance boundary (70 ms vs 69 ms).
+        for idx in 0..3 {
+            for rtt in [69u16, 70, 120] {
+                let mut next = st.clone();
+                next.members[idx].rtt_ms = Some(rtt);
+                next.members[idx].failures = 0;
+                next.members[idx].cooldown_until_sec = None;
+                if visited.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        // Branch 2: Dial-success handoff promoting any healthy member to incumbent.
+        for idx in 0..3 {
+            if !is_cooling(idx) && st.incumbent != idx {
+                let mut next = st.clone();
+                next.incumbent = idx;
+                next.members[idx].failures = 0;
+                next.members[idx].cooldown_until_sec = None;
+                if visited.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        // Branch 3: Staggered failures entering cooldown windows (`110`, `111`, `112`).
+        for idx in 0..3 {
+            if st.members[idx].failures == 0 {
+                let mut next = st.clone();
+                let fail_time = 100u16 + u16::try_from(idx).expect("idx fits u16");
+                next.members[idx].failures = 1;
+                next.members[idx].cooldown_until_sec = Some(fail_time + 10);
+                if visited.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        // Branch 4: Advance clock across partial (`t = 111`) cooldown expiry boundary.
+        if st.now_sec < 111 {
+            let mut next = st.clone();
+            next.now_sec = 111;
+            if visited.insert(next.clone()) {
+                queue.push_back(next);
+            }
+        }
+    }
+    assert_eq!(states_checked, 1296);
+    assert!(saw_non_zero_incumbent_stickiness);
+
+    // Explicit multi-step all-cooldown non-blackhole verification with staggered expiries:
+    // M0 fails at t+0 (expires t+10), M1 fails twice at t+1 (expires t+21), M2 fails at t+2
+    // (expires t+12). At t+3 all 3 are cooling and MUST rank [M0, M2, M1].
+    let log: AttemptLog = Arc::new(Mutex::new(Vec::new()));
+    let all_cool_members: Vec<Arc<dyn OutboundDialer>> = ["M0", "M1", "M2"]
+        .into_iter()
+        .map(|n| {
+            let d: Arc<dyn OutboundDialer> = Arc::new(TracingDialer {
+                name: n.to_owned(),
+                outcome: if n == "M1" {
+                    Outcome::Ok
+                } else {
+                    Outcome::PreConnect
+                },
+                log: Arc::clone(&log),
+            });
+            d
+        })
+        .collect();
+    let cool_group = SmartGroup::new("AllCool", all_cool_members, cfg).expect("valid");
+    cool_group.record_failure_at("M0", t0);
+    cool_group.record_failure_at("M1", t0 + Duration::from_secs(1));
+    cool_group.record_failure_at("M1", t0 + Duration::from_secs(1));
+    cool_group.record_failure_at("M2", t0 + Duration::from_secs(2));
+    let ranked_cool: Vec<String> = cool_group
+        .rank_candidates_at(t0 + Duration::from_secs(3))
+        .into_iter()
+        .map(|m| m.name().to_owned())
+        .collect();
+    assert_eq!(ranked_cool, vec!["M0", "M2", "M1"]);
+    // Live dial_tcp also tries cooling candidates rather than blackholing, succeeding on M1.
+    assert!(
+        cool_group
+            .dial_tcp(&example_target(), b"recover")
+            .await
+            .is_ok()
+    );
+    let stats = cool_group.stats();
+    assert_eq!(stats[1].consecutive_failures, 0);
+    assert!(!stats[1].in_cooldown);
+}

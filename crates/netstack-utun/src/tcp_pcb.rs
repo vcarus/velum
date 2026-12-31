@@ -1037,3 +1037,107 @@ impl TcpPcb {
         false
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{TcpEvent, TcpState, next_state};
+    use crate::checksum::{seq_between, seq_ge, seq_gt, seq_le, seq_lt};
+
+    // Proves RFC 793 32-bit modular sequence-number irreflexivity, asymmetry, antipode neutrality,
+    // duality outside the antipode, and closed modular interval membership across all 2^32 values
+    // (V001, volto D169).
+    #[kani::proof]
+    fn proof_rfc793_modular_seq_algebra() {
+        let a: u32 = kani::any();
+        let b: u32 = kani::any();
+        let d: u32 = kani::any();
+        let w: u32 = kani::any();
+
+        assert!(!seq_lt(a, a));
+        assert!(seq_le(a, a));
+        assert!(seq_ge(a, a));
+        assert!(!(seq_lt(a, b) && seq_lt(b, a)));
+        assert!(seq_gt(a, b) == seq_lt(b, a));
+        assert!(seq_le(a, b) == (a == b || seq_lt(a, b)));
+        assert!(seq_ge(a, b) == (a == b || seq_gt(a, b)));
+
+        // Exact 2^31 antipode is strictly incomparable; away from it, `le`/`gt` and `ge`/`lt` are
+        // exact Boolean complements.
+        let antipode = a.wrapping_add(0x8000_0000);
+        assert!(!seq_lt(a, antipode) && !seq_lt(antipode, a));
+        assert!(!seq_le(a, antipode) && !seq_ge(a, antipode));
+        if b != antipode {
+            assert!(seq_le(a, b) == !seq_gt(a, b));
+            assert!(seq_ge(a, b) == !seq_lt(a, b));
+        }
+
+        if w < 0x8000_0000 {
+            let x = a.wrapping_add(d);
+            let hi = a.wrapping_add(w);
+            if d <= w {
+                assert!(seq_between(a, x, hi));
+            } else if d < 0x8000_0000 {
+                assert!(!seq_between(a, x, hi));
+            }
+        }
+    }
+
+    // Proves `next_state` is total across all 9 `TcpState` variants and all 10 `TcpEvent`
+    // combinations, and that `LocalAbort`, `RecvRst`, and `RetransmitTimeout` always close the PCB
+    // while `Closed` stays absorbing (V001, volto D169).
+    #[kani::proof]
+    fn proof_tcp_next_state_totality_and_abort_closure() {
+        let state_idx: u8 = kani::any();
+        let event_idx: u8 = kani::any();
+        kani::assume(state_idx < 9);
+        kani::assume(event_idx < 10);
+
+        let state = match state_idx {
+            0 => TcpState::SynReceived,
+            1 => TcpState::Established,
+            2 => TcpState::FinWait1,
+            3 => TcpState::FinWait2,
+            4 => TcpState::CloseWait,
+            5 => TcpState::Closing,
+            6 => TcpState::LastAck,
+            7 => TcpState::TimeWait,
+            _ => TcpState::Closed,
+        };
+        let event = match event_idx {
+            0 => TcpEvent::RecvSyn,
+            1 => TcpEvent::RecvAck { acks_fin: false },
+            2 => TcpEvent::RecvAck { acks_fin: true },
+            3 => TcpEvent::RecvFin { acks_fin: false },
+            4 => TcpEvent::RecvFin { acks_fin: true },
+            5 => TcpEvent::RecvRst,
+            6 => TcpEvent::LocalClose,
+            7 => TcpEvent::LocalAbort,
+            8 => TcpEvent::TimeWaitExpire,
+            _ => TcpEvent::RetransmitTimeout,
+        };
+
+        let next = next_state(state, event);
+        assert!(matches!(
+            next_state(state, TcpEvent::LocalAbort),
+            TcpState::Closed
+        ));
+        assert!(matches!(
+            next_state(state, TcpEvent::RecvRst),
+            TcpState::Closed
+        ));
+        assert!(matches!(
+            next_state(state, TcpEvent::RetransmitTimeout),
+            TcpState::Closed
+        ));
+        assert!(matches!(
+            next_state(TcpState::Closed, event),
+            TcpState::Closed
+        ));
+        if matches!(state, TcpState::TimeWait) {
+            assert!(matches!(
+                next,
+                TcpState::TimeWait | TcpState::Closed | TcpState::SynReceived
+            ));
+        }
+    }
+}

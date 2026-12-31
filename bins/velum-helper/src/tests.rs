@@ -533,6 +533,235 @@ fn bfs_proves_zero_fail_open_state_reachable_from_armed_lockdown_without_explici
 }
 
 #[test]
+fn model_check_helper_lockdown_machine_captive_expiry_and_boot_recovery() {
+    // Exhaustive BFS over `HelperLockdownMachine` seeded from both cold boot and persisted
+    // `desired_lockdown = true` boot recovery across discrete clock ticks `t in {100, 150, 401}`
+    // and full admin/engine event transitions (V001, volto D169).
+    let sample_utun = utun("utun0");
+    let make_persisted =
+        |mode: HelperMode, include_local: bool, ipv6_vif: bool| PersistedLockdownState {
+            schema_version: STATE_SCHEMA_VERSION,
+            mode,
+            desired_lockdown: true,
+            include_local_networks: include_local,
+            ipv6_vif,
+            pf_token: Some("777777".to_owned()),
+            installed_routes: Vec::new(),
+            updated_unix_secs: 100,
+        };
+
+    type StateKey = (HelperMode, bool, bool, bool, bool);
+    let key_of = |m: &HelperLockdownMachine| -> StateKey {
+        (
+            m.mode(),
+            m.engine_connected(),
+            m.active_utun().is_some(),
+            m.include_local_networks(),
+            m.ipv6_vif(),
+        )
+    };
+
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<HelperLockdownMachine> = VecDeque::new();
+
+    // Seed 1: Cold boot.
+    let cold = HelperLockdownMachine::new();
+    assert_eq!(cold.mode(), HelperMode::Disarmed);
+    visited.insert(format!("{:?}", key_of(&cold)));
+    queue.push_back(cold);
+
+    // Seed 2: Boot crash recovery from persisted `desired_lockdown = true` across every lockdown
+    // mode (including an interrupted CaptivePortalBypass).
+    for persisted_mode in [
+        HelperMode::ArmedLockdown,
+        HelperMode::LockdownHold,
+        HelperMode::CaptivePortalBypass {
+            expires_unix_secs: 400,
+        },
+    ] {
+        for include_local in [false, true] {
+            for ipv6_vif in [false, true] {
+                let (recovered, effects) = HelperLockdownMachine::recover_from_persisted(Some(
+                    make_persisted(persisted_mode, include_local, ipv6_vif),
+                ));
+                assert_eq!(recovered.mode(), HelperMode::LockdownHold);
+                assert_eq!(effects.pf_effect, PfEffect::Apply(PfRuleMode::LockdownHold));
+                assert!(effects.flush_non_velum_states);
+                assert!(recovered.active_utun().is_none());
+                assert!(!recovered.engine_connected());
+                if visited.insert(format!("{:?}", key_of(&recovered))) {
+                    queue.push_back(recovered);
+                }
+            }
+        }
+    }
+
+    let mut captive_expiry_transitions = 0usize;
+    let mut mid_bypass_disconnect_transitions = 0usize;
+    let mut lockdown_hold_states_checked = 0usize;
+
+    while let Some(state) = queue.pop_front() {
+        // Invariant 2: Whenever mode is LockdownHold, rendered pf rules omit rule 2 (`utun`) and
+        // include rule 5 (`port { 53, 853 }`) and rule 7 (`block return out quick all`).
+        if state.mode() == HelperMode::LockdownHold {
+            lockdown_hold_states_checked += 1;
+            for utun_arg in [state.active_utun(), Some(&sample_utun)] {
+                let rules = render_pf_anchor_rules(&PfAnchorParams {
+                    mode: PfRuleMode::LockdownHold,
+                    velum_user: "_velum",
+                    include_local_networks: state.include_local_networks(),
+                    ipv6_vif: state.ipv6_vif(),
+                    utun_name: utun_arg,
+                });
+                assert!(
+                    !rules.contains("pass quick on utun"),
+                    "LockdownHold must omit rule 2: {rules}"
+                );
+                assert!(
+                    rules.contains(
+                        "block return out quick proto { tcp, udp } to any port { 53, 853 }"
+                    ),
+                    "LockdownHold must include rule 5 (53, 853): {rules}"
+                );
+                assert!(
+                    rules.contains("block return out quick all"),
+                    "LockdownHold must include rule 7 catch-all: {rules}"
+                );
+            }
+        }
+
+        // Cross-check persistence boot recovery from every reachable state that desires lockdown.
+        if state.mode().desires_lockdown() {
+            let persisted = state.to_persisted(150);
+            assert!(persisted.desired_lockdown);
+            let (rebooted, boot_effects) =
+                HelperLockdownMachine::recover_from_persisted(Some(persisted));
+            assert_eq!(rebooted.mode(), HelperMode::LockdownHold);
+            assert_eq!(
+                boot_effects.pf_effect,
+                PfEffect::Apply(PfRuleMode::LockdownHold)
+            );
+            assert!(boot_effects.flush_non_velum_states);
+        }
+
+        let events = [
+            MachineEvent::EngineConnected,
+            MachineEvent::UtunOpened {
+                utun_name: sample_utun.clone(),
+                ipv6_vif: false,
+            },
+            MachineEvent::UtunOpened {
+                utun_name: sample_utun.clone(),
+                ipv6_vif: true,
+            },
+            MachineEvent::ArmPf {
+                vif_lockdown: true,
+                include_local_networks: false,
+                ipv6_vif: false,
+                utun_name: Some(sample_utun.clone()),
+            },
+            MachineEvent::ArmPf {
+                vif_lockdown: true,
+                include_local_networks: true,
+                ipv6_vif: true,
+                utun_name: None,
+            },
+            MachineEvent::ArmPf {
+                vif_lockdown: false,
+                include_local_networks: false,
+                ipv6_vif: false,
+                utun_name: Some(sample_utun.clone()),
+            },
+            MachineEvent::AdminCaptivePortalBypass {
+                duration_secs: 300,
+                now_unix_secs: 100,
+            },
+            MachineEvent::Tick { now_unix_secs: 100 },
+            MachineEvent::Tick { now_unix_secs: 150 },
+            MachineEvent::Tick { now_unix_secs: 401 },
+            MachineEvent::EngineDisconnected,
+            MachineEvent::DisarmPf,
+            MachineEvent::AdminDisarmLockdown,
+        ];
+
+        for ev in events {
+            let mut next = state.clone();
+            match next.handle_event(ev.clone()) {
+                Ok(effects) => {
+                    if let (
+                        HelperMode::CaptivePortalBypass { expires_unix_secs },
+                        MachineEvent::Tick { now_unix_secs },
+                    ) = (state.mode(), &ev)
+                    {
+                        if *now_unix_secs < expires_unix_secs {
+                            assert_eq!(next.mode(), state.mode());
+                            assert_eq!(effects.pf_effect, PfEffect::NoChange);
+                        } else {
+                            // Invariant 1: CaptivePortalBypass expiry ALWAYS rearms ArmedLockdown
+                            // or LockdownHold, NEVER Disarmed or ArmedFailOpen.
+                            captive_expiry_transitions += 1;
+                            assert_ne!(next.mode(), HelperMode::Disarmed);
+                            assert_ne!(next.mode(), HelperMode::ArmedFailOpen);
+                            if state.engine_connected() && state.active_utun().is_some() {
+                                assert_eq!(next.mode(), HelperMode::ArmedLockdown);
+                                assert_eq!(
+                                    effects.pf_effect,
+                                    PfEffect::Apply(PfRuleMode::ArmedLockdown)
+                                );
+                            } else {
+                                assert_eq!(next.mode(), HelperMode::LockdownHold);
+                                assert_eq!(
+                                    effects.pf_effect,
+                                    PfEffect::Apply(PfRuleMode::LockdownHold)
+                                );
+                                assert!(next.active_utun().is_none());
+                            }
+                            assert!(effects.flush_non_velum_states);
+                        }
+                    }
+
+                    if matches!(state.mode(), HelperMode::CaptivePortalBypass { .. })
+                        && matches!(ev, MachineEvent::EngineDisconnected)
+                    {
+                        mid_bypass_disconnect_transitions += 1;
+                        assert!(next.active_utun().is_none());
+                        assert!(!next.engine_connected());
+                        assert!(matches!(
+                            next.mode(),
+                            HelperMode::CaptivePortalBypass { .. }
+                        ));
+                        // Subsequent expiry after mid-bypass disconnect must land in LockdownHold.
+                        let mut expired = next.clone();
+                        let exp_effects = expired
+                            .handle_event(MachineEvent::Tick { now_unix_secs: 401 })
+                            .expect("post-disconnect bypass expiry");
+                        assert_eq!(expired.mode(), HelperMode::LockdownHold);
+                        assert_eq!(
+                            exp_effects.pf_effect,
+                            PfEffect::Apply(PfRuleMode::LockdownHold)
+                        );
+                    }
+
+                    if visited.insert(format!("{:?}", key_of(&next))) {
+                        queue.push_back(next);
+                    }
+                }
+                Err(_) => {
+                    // Only AdminCaptivePortalBypass from non-lockdown modes may fail here.
+                    assert!(matches!(ev, MachineEvent::AdminCaptivePortalBypass { .. }));
+                    assert!(!state.mode().desires_lockdown());
+                }
+            }
+        }
+    }
+
+    assert!(visited.len() >= 24);
+    assert!(captive_expiry_transitions >= 4);
+    assert!(mid_bypass_disconnect_transitions >= 2);
+    assert!(lockdown_hold_states_checked >= 4);
+}
+
+#[test]
 fn cli_and_cdhash_hex_parser_validate_inputs() {
     let hex = "0123456789abcdefABCDEF012345678901234567";
     let parsed = parse_cdhash_hex(hex).expect("valid 40-char CDHash");

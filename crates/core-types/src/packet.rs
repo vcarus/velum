@@ -10,6 +10,23 @@ pub const HEADROOM: usize = 128;
 /// without reallocating (V001).
 pub const TAILROOM: usize = 32;
 
+/// Computes total backing capacity for `payload_cap` bytes plus [`HEADROOM`] and [`TAILROOM`],
+/// saturating at `usize::MAX` without overflow (V001, volto D169).
+#[must_use]
+pub(crate) const fn total_alloc_capacity(payload_cap: usize) -> usize {
+    HEADROOM
+        .saturating_add(payload_cap)
+        .saturating_add(TAILROOM)
+}
+
+/// Computes the clamped front-trim cursor advance for `head <= buf_len` so advancing `head` never
+/// crosses `buf_len` (V001, volto D169).
+#[must_use]
+pub(crate) const fn trim_step(head: usize, buf_len: usize, n: usize) -> usize {
+    let remaining = buf_len.saturating_sub(head);
+    if n < remaining { n } else { remaining }
+}
+
 /// Contiguous packet buffer backed by [`BytesMut`] with reserved [`HEADROOM`] and [`TAILROOM`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacketBuf {
@@ -22,9 +39,7 @@ impl PacketBuf {
     /// [`TAILROOM`].
     #[must_use]
     pub fn with_capacity(payload_cap: usize) -> Self {
-        let total = HEADROOM
-            .saturating_add(payload_cap)
-            .saturating_add(TAILROOM);
+        let total = total_alloc_capacity(payload_cap);
         let mut buf = BytesMut::with_capacity(total);
         // Zero-initialize the headroom slice so safe slicing can write headers in place.
         buf.resize(HEADROOM, 0);
@@ -88,10 +103,7 @@ impl PacketBuf {
             return;
         }
         let payload_len = self.len();
-        let new_total = HEADROOM
-            .saturating_add(prefix.len())
-            .saturating_add(payload_len)
-            .saturating_add(TAILROOM);
+        let new_total = total_alloc_capacity(prefix.len().saturating_add(payload_len));
         let mut next = BytesMut::with_capacity(new_total);
         next.resize(HEADROOM, 0);
         next.extend_from_slice(prefix);
@@ -108,10 +120,7 @@ impl PacketBuf {
             return;
         }
         let payload_len = self.len();
-        let new_total = HEADROOM
-            .saturating_add(payload_len)
-            .saturating_add(suffix.len())
-            .saturating_add(TAILROOM);
+        let new_total = total_alloc_capacity(payload_len.saturating_add(suffix.len()));
         let mut next = BytesMut::with_capacity(new_total);
         next.resize(HEADROOM, 0);
         next.extend_from_slice(self.payload());
@@ -123,7 +132,7 @@ impl PacketBuf {
     /// Advances the front of the active payload by `n` bytes (clamped to `self.len()`) without
     /// copying.
     pub fn trim_front(&mut self, n: usize) {
-        let step = n.min(self.len());
+        let step = trim_step(self.head, self.buf.len(), n);
         self.head += step;
     }
 
@@ -131,6 +140,41 @@ impl PacketBuf {
     #[must_use]
     pub fn into_bytes(mut self) -> Bytes {
         self.buf.split_off(self.head).freeze()
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{HEADROOM, TAILROOM, total_alloc_capacity, trim_step};
+
+    // Proves zero-overflow backing capacity and bounded cursor advancement across all 2^64 usize
+    // inputs without allocating `BytesMut` (V001, volto D169).
+    #[kani::proof]
+    fn proof_packet_buf_capacity_and_trim_bounds() {
+        let payload_cap: usize = kani::any();
+        let total = total_alloc_capacity(payload_cap);
+        assert!(total >= HEADROOM + TAILROOM);
+        if payload_cap <= usize::MAX - HEADROOM - TAILROOM {
+            assert!(total == HEADROOM + payload_cap + TAILROOM);
+        } else {
+            assert!(total == usize::MAX);
+        }
+
+        let head: usize = kani::any();
+        let buf_len: usize = kani::any();
+        let trim_n: usize = kani::any();
+        kani::assume(head <= buf_len);
+
+        let step = trim_step(head, buf_len, trim_n);
+        let new_head = head + step;
+        assert!(head <= new_head && new_head <= buf_len);
+        assert!((buf_len - head) - (new_head - head) == buf_len - new_head);
+        assert!(step <= trim_n);
+        if trim_n <= buf_len - head {
+            assert!(step == trim_n);
+        } else {
+            assert!(new_head == buf_len);
+        }
     }
 }
 

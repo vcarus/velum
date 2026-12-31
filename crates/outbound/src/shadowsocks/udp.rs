@@ -210,6 +210,26 @@ impl SessionReplayTracker {
         self.check_and_insert_with_key(server_session_id, packet_id, None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn reset_for_test(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_snapshot_for_test(
+        &self,
+    ) -> (
+        usize,
+        [(u64, AntiReplayWindow); MAX_TRACKED_SERVER_SESSIONS],
+    ) {
+        let mut out = std::array::from_fn(|_| (0u64, AntiReplayWindow::new()));
+        let len = self.entries.len();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            out[idx] = (entry.server_session_id, entry.window.clone());
+        }
+        (len, out)
+    }
+
     /// Returns a cached AES-2022 AEAD key for `server_session_id`, deriving one without inserting
     /// into the replay table until authentication succeeds.
     fn get_or_derive_aes_key(
@@ -730,5 +750,64 @@ impl ProxyDatagram for ShadowsocksUdpDatagram {
                 }
             }
         })
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::AntiReplayWindow;
+
+    // Proves 64-packet sliding anti-replay window invariants across three arbitrary 64-bit packet
+    // IDs: immediate duplicate rejection, monotonic `max_packet_id`, in-window out-of-order
+    // acceptance, and stale rejection beyond 64 packets (V001, volto D169).
+    #[kani::proof]
+    fn proof_anti_replay_window_sliding_invariants() {
+        let p0: u64 = kani::any();
+        let p1: u64 = kani::any();
+        let p2: u64 = kani::any();
+
+        let mut w = AntiReplayWindow::new();
+        assert!(w.max_packet_id().is_none());
+
+        assert!(w.check_and_insert(p0));
+        assert!(matches!(w.max_packet_id(), Some(m) if m == p0));
+        assert!(!w.check_and_insert(p0));
+
+        let ok1 = w.check_and_insert(p1);
+        if p1 > p0 {
+            assert!(ok1);
+            assert!(matches!(w.max_packet_id(), Some(m) if m == p1));
+            assert!(!w.check_and_insert(p1));
+            assert!(!w.check_and_insert(p0));
+        } else if p1 == p0 {
+            assert!(!ok1);
+            assert!(matches!(w.max_packet_id(), Some(m) if m == p0));
+        } else if p0 - p1 < 64 {
+            assert!(ok1);
+            assert!(matches!(w.max_packet_id(), Some(m) if m == p0));
+            assert!(!w.check_and_insert(p1));
+            assert!(!w.check_and_insert(p0));
+        } else {
+            assert!(!ok1);
+            assert!(matches!(w.max_packet_id(), Some(m) if m == p0));
+        }
+
+        let max_before_p2 = if p1 > p0 { p1 } else { p0 };
+        let ok2 = w.check_and_insert(p2);
+        if p2 > max_before_p2 {
+            assert!(ok2);
+            assert!(matches!(w.max_packet_id(), Some(m) if m == p2));
+            assert!(!w.check_and_insert(p2));
+            assert!(!w.check_and_insert(p0));
+            if ok1 {
+                assert!(!w.check_and_insert(p1));
+            }
+        } else {
+            assert!(matches!(w.max_packet_id(), Some(m) if m == max_before_p2));
+            let seen_before = p2 == p0 || (ok1 && p2 == p1);
+            let in_window = max_before_p2 - p2 < 64;
+            assert!(ok2 == (in_window && !seen_before));
+            assert!(!w.check_and_insert(p2));
+        }
     }
 }

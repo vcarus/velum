@@ -180,3 +180,29 @@ pub const fn seq_ge(a: u32, b: u32) -> bool {
 pub const fn seq_between(lo: u32, x: u32, hi: u32) -> bool {
     seq_le(lo, hi) && x.wrapping_sub(lo) <= hi.wrapping_sub(lo)
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{fold_checksum, internet_checksum};
+
+    // Proves 64-bit RFC 1071 carry folding terminates cleanly across all 2^64 inputs and that
+    // embedding the computed checksum into a zeroed 8-byte header yields a zero verification
+    // checksum across all 2^48 non-checksum bit patterns (V001, volto D169).
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn proof_rfc1071_fold_and_header_self_inverse() {
+        let sum: u64 = kani::any();
+        let folded = fold_checksum(sum);
+        if let Ok(small) = u16::try_from(sum) {
+            assert!(folded == !small);
+        }
+
+        let mut hdr: [u8; 8] = kani::any();
+        hdr[2] = 0;
+        hdr[3] = 0;
+        let cksum = internet_checksum(&hdr).to_be_bytes();
+        hdr[2] = cksum[0];
+        hdr[3] = cksum[1];
+        assert!(internet_checksum(&hdr) == 0);
+    }
+}
