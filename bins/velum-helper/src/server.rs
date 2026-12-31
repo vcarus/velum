@@ -951,7 +951,10 @@ fn ensure_active_session(
     Ok(())
 }
 
-pub(crate) fn bind_unix_socket(path: &Path, mode_bits: u32) -> Result<UnixListener> {
+pub(crate) fn bind_unix_socket(
+    path: &Path,
+    mode_bits: rustix::fs::RawMode,
+) -> Result<UnixListener> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         match fs::symlink_metadata(parent) {
             Ok(meta) => {
@@ -999,11 +1002,7 @@ pub(crate) fn bind_unix_socket(path: &Path, mode_bits: u32) -> Result<UnixListen
 
     #[cfg(unix)]
     {
-        let mode = Mode::from_raw_mode(
-            mode_bits
-                .try_into()
-                .context("Unix socket mode bits overflow")?,
-        );
+        let mode = Mode::from_raw_mode(mode_bits);
         chmod_socket_nofollow(path, mode).with_context(|| {
             format!(
                 "failed to set mode {:o} on Unix socket '{}'",

@@ -642,42 +642,53 @@ async fn send_batch_drops_oversized_packet_without_failing_siblings() {
 
 #[tokio::test]
 async fn send_batch_recovers_from_kernel_emsgsize_on_multi_packet_batch() {
-    // Configure a socket pair with MTU 4064 but tiny SO_SNDBUF (1024 B) so a 3000-byte packet
-    // passes the `pkt.len() <= mtu` check yet triggers a real OS `EMSGSIZE` error.
-    for forced_mode in [None, Some(BatchIoMode::ReadWriteFallback)] {
-        let (sock_a, sock_b) = Socket::pair(Domain::UNIX, Type::DGRAM, None).unwrap();
-        let _ = sock_a.set_send_buffer_size(1024);
-        let _ = sock_b.set_recv_buffer_size(65_536);
-        let tx = AsyncTunDevice::from_owned_fd(sock_a.into(), "utun-emsg0".to_owned(), 4064)
-            .expect("tx");
-        let rx = AsyncTunDevice::from_owned_fd(sock_b.into(), "utun-emsg1".to_owned(), 4064)
-            .expect("rx");
-        if let Some(mode) = forced_mode {
-            tx.set_batch_io_mode(mode);
-            rx.set_batch_io_mode(mode);
-        }
+    // Configure a socket pair with MTU 16000 and SO_SNDBUF = 1024 B (clamped by Linux to
+    // SOCK_MIN_SNDBUF ~4608 B) so a 12000-byte packet passes `pkt.len() <= mtu` yet exceeds
+    // `sk_sndbuf` on both macOS and Linux, triggering a real OS `EMSGSIZE` error instead of
+    // blocking on `EAGAIN`.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for forced_mode in [None, Some(BatchIoMode::ReadWriteFallback)] {
+            let (sock_a, sock_b) = Socket::pair(Domain::UNIX, Type::DGRAM, None).unwrap();
+            let _ = sock_a.set_send_buffer_size(1024);
+            let _ = sock_b.set_recv_buffer_size(65_536);
+            let tx = AsyncTunDevice::from_owned_fd(sock_a.into(), "utun-emsg0".to_owned(), 16_000)
+                .expect("tx");
+            let rx = AsyncTunDevice::from_owned_fd(sock_b.into(), "utun-emsg1".to_owned(), 16_000)
+                .expect("rx");
+            if let Some(mode) = forced_mode {
+                tx.set_batch_io_mode(mode);
+                rx.set_batch_io_mode(mode);
+            }
 
-        let small_a = build_ipv4_packet(80, 21);
-        let big_emsg = build_ipv4_packet(3000, 22);
-        let small_b = build_ipv4_packet(96, 23);
-        let batch = [small_a.clone(), big_emsg, small_b.clone()];
+            let small_a = build_ipv4_packet(80, 21);
+            let big_emsg = build_ipv4_packet(12_000, 22);
+            let small_b = build_ipv4_packet(96, 23);
+            let batch = [small_a.clone(), big_emsg, small_b.clone()];
 
-        let mut offset = 0usize;
-        while offset < batch.len() {
-            let n = tx.send_packets(&batch[offset..]).await.expect("send");
-            assert!(n > 0);
-            offset += n;
-        }
+            let receiver = tokio::spawn(async move {
+                let mut got = Vec::new();
+                while got.len() < 2 {
+                    let n = rx.recv_packets(&mut got, 8).await.unwrap();
+                    assert!(n > 0);
+                }
+                got
+            });
 
-        let mut got = Vec::new();
-        while got.len() < 2 {
-            let n = rx.recv_packets(&mut got, 8).await.unwrap();
-            assert!(n > 0);
+            let mut offset = 0usize;
+            while offset < batch.len() {
+                let n = tx.send_packets(&batch[offset..]).await.expect("send");
+                assert!(n > 0);
+                offset += n;
+            }
+
+            let got = receiver.await.expect("receiver task");
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[0].payload(), small_a.payload());
+            assert_eq!(got[1].payload(), small_b.payload());
         }
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].payload(), small_a.payload());
-        assert_eq!(got[1].payload(), small_b.payload());
-    }
+    })
+    .await
+    .expect("EMSGSIZE multi-packet recovery test timed out");
 }
 
 #[tokio::test]
