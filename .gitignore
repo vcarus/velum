@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target
+/target-*
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/coverage/
+/mutants.out/
+/mutants.out.old/
+
+# macOS and coverage
+.DS_Store
+*.profraw
+
+# Project doc policy: public documentation (README.md, docs/) is tracked;
+# development notes live in dev_docs/ and are NOT tracked.
+/dev_docs/
+CLAUDE.md
+
+# Local debugging and caches
+*.qlog
+*.sslkeylog
+proptest-regressions/
+*.proptest-regressions
+__pycache__/
+/.claude/
+swift/.build/
+swift/.swiftpm/

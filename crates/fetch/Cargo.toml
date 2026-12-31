@@ -1,0 +1,15 @@
+[package]
+name = "velum-fetch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Policy-routed HTTPS resource fetcher with ETag disk cache for rule sets and MMDBs"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+velum-core-types.workspace = true

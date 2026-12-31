@@ -1,0 +1,15 @@
+[package]
+name = "velum-rule-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Two-phase Surge rule evaluator with arena byte-trie, IP CIDR, and GEOIP/ASN tables"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+velum-core-types.workspace = true

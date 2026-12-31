@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  MSRV: "1.101"
+
+jobs:
+  rustfmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  check-and-test:
+    name: clippy, doc, graph, test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cmake and libclang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev
+      - uses: dtolnay/rust-toolchain@1.101
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --locked
+      - name: Assert single aws-lc-sys and single quinn
+        shell: bash
+        run: |
+          dupes="$(cargo tree --workspace --locked -d)"
+          printf '%s\n' "$dupes"
+          if printf '%s\n' "$dupes" | grep -E '^(aws-lc-sys|quinn) v'; then
+            echo "duplicate aws-lc-sys or quinn detected" >&2
+            exit 1
+          fi
+      - name: Workspace tests
+        env:
+          VELUM_SCRUB_PATTERNS: ${{ secrets.VELUM_SCRUB_PATTERNS }}
+        run: cargo test --workspace --locked
+
+  apple-portable-targets:
+    # Reserved for Milestone 4 (no paid Apple Developer entitlement yet): gated to manual
+    # `workflow_dispatch` so routine M1-M3 pushes and PRs never burn hosted macOS runners
+    # cross-compiling AWS-LC for iOS and tvOS. Local incremental checks run on demand via
+    # `dev_docs/scripts/dispatch/apple-targets-check.sh` when dependencies or platform `cfg` gates
+    # change.
+    name: iOS and tvOS portable crate check (on-demand)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.101
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-tvos
+      - uses: Swatinem/rust-cache@v2
+      - name: Check portable crates for aarch64-apple-ios
+        shell: bash
+        run: |
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+          CMAKE_SYSTEM_NAME=iOS \
+          CMAKE_OSX_ARCHITECTURES=arm64 \
+          CMAKE_OSX_SYSROOT="$sdk" \
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--sysroot=$sdk" \
+          cargo check --locked --target aarch64-apple-ios \
+            -p velum-core-types \
+            -p velum-config-surge \
+            -p velum-fetch \
+            -p velum-dns-fakeip \
+            -p velum-sniff \
+            -p velum-rule-engine \
+            -p velum-netstack-utun \
+            -p velum-outbound \
+            -p velum-policy-group \
+            -p velum-inbound \
+            -p velum-control
+      - name: Check portable crates for aarch64-apple-tvos
+        shell: bash
+        run: |
+          sdk="$(xcrun --sdk appletvos --show-sdk-path)"
+          TVOS_DEPLOYMENT_TARGET=17.0 \
+          CMAKE_SYSTEM_NAME=tvOS \
+          CMAKE_OSX_ARCHITECTURES=arm64 \
+          CMAKE_OSX_SYSROOT="$sdk" \
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_tvos="--sysroot=$sdk" \
+          cargo check --locked --target aarch64-apple-tvos \
+            -p velum-core-types \
+            -p velum-config-surge \
+            -p velum-fetch \
+            -p velum-dns-fakeip \
+            -p velum-sniff \
+            -p velum-rule-engine \
+            -p velum-netstack-utun \
+            -p velum-outbound \
+            -p velum-policy-group \
+            -p velum-inbound \
+            -p velum-control

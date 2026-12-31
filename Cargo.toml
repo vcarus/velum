@@ -1,0 +1,88 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/core-types",
+    "crates/config-surge",
+    "crates/fetch",
+    "crates/dns-fakeip",
+    "crates/sniff",
+    "crates/rule-engine",
+    "crates/netstack-utun",
+    "crates/utun-ffi",
+    "crates/outbound",
+    "crates/policy-group",
+    "crates/inbound",
+    "crates/control",
+    "crates/platform-apple",
+    "bins/velumd",
+    "bins/velum-helper",
+    "bins/velumctl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "MIT"
+repository = "https://github.com/vcarus/velum"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+as_conversions = "deny"
+
+[workspace.dependencies]
+anyhow = "1"
+bytes = "1"
+tokio = { version = "1.50", features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "macros",
+    "signal",
+    "time",
+    "sync",
+] }
+tracing = "0.1"
+# Pinned to `vcarus/volto` `main` commit `23a5c6d6` (PR #330, D172 `InProcessClient` and Apple
+# Darwin target support; tracked in `dev_docs/upstream-gates.md`, V001).
+volto = { git = "https://github.com/vcarus/volto", rev = "23a5c6d615b7636879556061d12bca3e50f2572c" }
+
+velum-core-types = { path = "crates/core-types" }
+velum-config-surge = { path = "crates/config-surge" }
+velum-fetch = { path = "crates/fetch" }
+velum-dns-fakeip = { path = "crates/dns-fakeip" }
+velum-sniff = { path = "crates/sniff" }
+velum-rule-engine = { path = "crates/rule-engine" }
+velum-netstack-utun = { path = "crates/netstack-utun" }
+velum-utun-ffi = { path = "crates/utun-ffi" }
+velum-outbound = { path = "crates/outbound" }
+velum-policy-group = { path = "crates/policy-group" }
+velum-inbound = { path = "crates/inbound" }
+velum-control = { path = "crates/control" }
+velum-platform-apple = { path = "crates/platform-apple" }
+
+[package]
+name = "velum"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Modular, memory-safe Apple proxy client workspace"
+publish = false
+
+[lints]
+workspace = true
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+overflow-checks = true

@@ -1,0 +1,16 @@
+[package]
+name = "velum-core-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared packet buffer, normalized target addresses, and async dialer traits for Velum"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+tokio.workspace = true

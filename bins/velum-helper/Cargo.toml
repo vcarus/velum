@@ -1,0 +1,19 @@
+[package]
+name = "velum-helper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Root privilege helper LaunchDaemon for utun, routes, temporary SCDynamicStore DNS, and pf com.velum"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+velum-platform-apple.workspace = true
+velum-utun-ffi.workspace = true

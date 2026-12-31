@@ -1,0 +1,15 @@
+[package]
+name = "velum-policy-group"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Policy group selectors (select, smart) and HTTP/UDP health probers"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+velum-core-types.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "velum-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Transport-agnostic RPC schema for telemetry, live flows, CST config edits, and diagnostics"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+velum-core-types.workspace = true

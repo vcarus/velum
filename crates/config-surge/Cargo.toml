@@ -1,0 +1,15 @@
+[package]
+name = "velum-config-surge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Comment-preserving lossless CST parser and writer for Surge-grammar Velum profiles"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+velum-core-types.workspace = true

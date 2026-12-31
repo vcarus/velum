@@ -1,0 +1,15 @@
+[package]
+name = "velum-platform-apple"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Apple platform integration: NWPathMonitor, process lookup, and helper IPC client"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+velum-core-types.workspace = true

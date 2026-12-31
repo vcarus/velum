@@ -1,0 +1,30 @@
+[package]
+name = "velumd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unprivileged _velum:_velum proxy engine LaunchDaemon"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+velum-config-surge.workspace = true
+velum-control.workspace = true
+velum-core-types.workspace = true
+velum-dns-fakeip.workspace = true
+velum-fetch.workspace = true
+velum-inbound.workspace = true
+velum-netstack-utun.workspace = true
+velum-outbound.workspace = true
+velum-platform-apple.workspace = true
+velum-policy-group.workspace = true
+velum-rule-engine.workspace = true
+velum-sniff.workspace = true
+velum-utun-ffi.workspace = true

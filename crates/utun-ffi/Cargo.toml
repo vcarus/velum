@@ -1,0 +1,15 @@
+[package]
+name = "velum-utun-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Isolated FFI layer for utun file descriptor batch I/O probes and syscalls"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+velum-core-types.workspace = true

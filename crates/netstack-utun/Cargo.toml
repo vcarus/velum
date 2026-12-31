@@ -1,0 +1,15 @@
+[package]
+name = "velum-netstack-utun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Memory-safe userspace L3/L4 packet engine and VirtualTcp stack for utun"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+velum-core-types.workspace = true

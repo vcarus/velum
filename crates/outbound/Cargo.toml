@@ -1,0 +1,16 @@
+[package]
+name = "velum-outbound"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Outbound transports: direct, in-process bauta/masque via volto, Shadowsocks, and DAG chaining"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+velum-core-types.workspace = true
+volto.workspace = true

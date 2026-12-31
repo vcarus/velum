@@ -1,0 +1,15 @@
+[package]
+name = "velum-sniff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bounded 16 KiB TCP TLS/HTTP and multi-datagram QUIC v1/v2 Initial SNI sniffer"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+velum-core-types.workspace = true
