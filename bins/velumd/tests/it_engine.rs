@@ -8,12 +8,15 @@
 //! and Decision Inspector attribution, surgical CST mutations, `SelectGroupMember` persistence,
 //! hot reload without dropping open TCP connections, and offline `velumctl` CLI execution (V001).
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -22,14 +25,22 @@ use tokio::task::JoinHandle;
 use velum_config_surge::MtProtoSecret;
 use velum_control::{
     ConfigMutation, ConnectionFilter, ControlClient, ControlRequest, ControlResponse,
-    RedactedLogBuffer,
+    LockdownState, RedactedLogBuffer,
 };
-use velum_core_types::{DomainSource, TargetHost};
+use velum_core_types::{DomainSource, InboundSource, PacketBuf, TargetHost};
 use velum_dns_fakeip::{DnsMessage, RecordType};
+use velum_helper::{
+    DEFAULT_CAPTIVE_POLL_INTERVAL, DnsPublishSpec, HelperDaemon, HelperServerConfig,
+    MockSystemBackend, PlannedRoute, PrivilegedSystemBackend, RoutePlan, SystemProxySpec,
+};
 use velum_inbound::mtproto::{
     Aes256CtrDecryptor, Aes256CtrEncryptor, FakeTlsRecordStream, MtProtoInboundSecret,
     OBFUSCATED2_INIT_LEN, PROTO_TAG_PADDED_INTERMEDIATE, build_fake_tls_client_hello,
     build_obfuscated2_client_init,
+};
+use velum_netstack_utun::{
+    IPPROTO_TCP, IPPROTO_UDP, TCP_ACK, TCP_FIN, TCP_PSH, TCP_SYN, TcpOptions, TcpSegmentSpec,
+    build_tcp_packet, build_udp_packet, parse_ip, parse_tcp, parse_udp,
 };
 use velum_outbound::ShadowsocksCipher;
 use velum_outbound::shadowsocks::addr::{decode_target_addr, encode_target_addr};
@@ -38,8 +49,10 @@ use velum_outbound::shadowsocks::crypto::{
     derive_2022_session_subkey, fill_random, increment_le_nonce, open_in_place, random_nonzero_u64,
     seal_append, unix_timestamp_secs,
 };
+use velum_platform_apple::{LockdownModeState, PeerAuthPolicy, ValidatedIfName};
 use velum_rule_engine::{IpCidrNet, StaticGeoAsnMap};
-use velumd::{Cli, EngineOptions, VelumRuntime};
+use velum_utun_ffi::{AsyncTunDevice, MAX_UTUN_MTU, MIN_UTUN_MTU};
+use velumd::{Cli, EngineOptions, VelumRuntime, validated_default_utun_mtu};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1068,4 +1081,964 @@ async fn end_to_end_engine_inbounds_ss2022_ipv6_fakeip_cst_reload_and_velumctl()
     tg_dc_task.abort();
     ss_tcp_task.abort();
     ss_udp_task.abort();
+}
+
+/// Short `/tmp/velum-e2e-...` temporary directory keeping Unix socket paths well below macOS's
+/// 104-byte `sun_path` limit.
+struct ShortTmpDir {
+    path: PathBuf,
+}
+
+impl ShortTmpDir {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!("/tmp/velum-e2e-{tag}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create short tmp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ShortTmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Test [`PrivilegedSystemBackend`] backed by real `AF_UNIX` `SOCK_DGRAM` socket pairs so
+/// `SCM_RIGHTS` transfers preserve datagram packet boundaries for [`AsyncTunDevice`], while
+/// delegating all privileged call recording to [`MockSystemBackend`].
+struct TestDatagramHelperBackend {
+    inner: MockSystemBackend,
+    next_utun: AtomicU32,
+    peer_ends: Mutex<Vec<(ValidatedIfName, OwnedFd)>>,
+}
+
+impl TestDatagramHelperBackend {
+    fn new() -> Self {
+        Self {
+            inner: MockSystemBackend::new(),
+            next_utun: AtomicU32::new(7),
+            peer_ends: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_last_utun_peer(&self) -> Option<(ValidatedIfName, OwnedFd)> {
+        self.peer_ends
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop()
+    }
+}
+
+impl PrivilegedSystemBackend for TestDatagramHelperBackend {
+    fn open_utun(&self, mtu: u16, _ipv6_vif: bool) -> anyhow::Result<(ValidatedIfName, OwnedFd)> {
+        if !(MIN_UTUN_MTU..=MAX_UTUN_MTU).contains(&mtu) {
+            anyhow::bail!("MTU {mtu} outside {MIN_UTUN_MTU}..={MAX_UTUN_MTU}");
+        }
+        let idx = self.next_utun.fetch_add(1, Ordering::Relaxed);
+        let name = ValidatedIfName::parse(&format!("utun{idx}"))
+            .map_err(|err| anyhow::anyhow!("invalid mock utun name: {err}"))?;
+        let (client_dgram, peer_dgram) = UnixDatagram::pair()?;
+        let client_fd = OwnedFd::from(client_dgram);
+        let peer_fd = OwnedFd::from(peer_dgram);
+        self.peer_ends
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((name.clone(), peer_fd));
+        Ok((name, client_fd))
+    }
+
+    fn configure_utun_addresses(
+        &self,
+        utun_name: &ValidatedIfName,
+        mtu: u16,
+        ipv6_vif: bool,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .configure_utun_addresses(utun_name, mtu, ipv6_vif)
+    }
+
+    fn set_routes(&self, plan: &RoutePlan) -> anyhow::Result<()> {
+        self.inner.set_routes(plan)
+    }
+
+    fn clear_routes(&self) -> anyhow::Result<()> {
+        self.inner.clear_routes()
+    }
+
+    fn installed_routes(&self) -> Vec<PlannedRoute> {
+        self.inner.installed_routes()
+    }
+
+    fn restore_installed_routes(&self, routes: Vec<PlannedRoute>) {
+        self.inner.restore_installed_routes(routes);
+    }
+
+    fn publish_dns(&self, spec: &DnsPublishSpec) -> anyhow::Result<()> {
+        self.inner.publish_dns(spec)
+    }
+
+    fn unpublish_dns(&self) -> anyhow::Result<()> {
+        self.inner.unpublish_dns()
+    }
+
+    fn apply_pf_anchor(
+        &self,
+        ruleset: &str,
+        existing_token: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        self.inner.apply_pf_anchor(ruleset, existing_token)
+    }
+
+    fn disable_pf_anchor(&self, token: Option<&str>) -> anyhow::Result<()> {
+        self.inner.disable_pf_anchor(token)
+    }
+
+    fn flush_non_velum_states(&self, velum_user: &str) -> anyhow::Result<()> {
+        self.inner.flush_non_velum_states(velum_user)
+    }
+
+    fn set_system_proxy(&self, spec: &SystemProxySpec) -> anyhow::Result<()> {
+        self.inner.set_system_proxy(spec)
+    }
+
+    fn clear_system_proxy(&self) -> anyhow::Result<()> {
+        self.inner.clear_system_proxy()
+    }
+}
+
+/// Spawns a paired loopback TCP + UDP echo server sharing the same IPv4 port so domain-override
+/// targets in the in-process SS-2022 server serve both TCP and UDP tests.
+async fn spawn_tcp_udp_echo_pair() -> (SocketAddr, JoinHandle<()>, JoinHandle<()>) {
+    let (tcp_listener, udp_sock, bound_addr) = loop {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind echo udp");
+        let addr = udp.local_addr().expect("echo udp addr");
+        if let Ok(tcp) = TcpListener::bind(addr).await {
+            break (tcp, udp, addr);
+        }
+    };
+
+    let tcp_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = tcp_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        let _ = sock.shutdown().await;
+                        break;
+                    }
+                    if sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let udp_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_535];
+        while let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
+            let _ = udp_sock.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    (bound_addr, tcp_task, udp_task)
+}
+
+async fn recv_next_tun_packet(
+    peer_tun: &AsyncTunDevice,
+    queue: &mut VecDeque<PacketBuf>,
+) -> PacketBuf {
+    if let Some(pkt) = queue.pop_front() {
+        return pkt;
+    }
+    let mut batch = Vec::new();
+    let count = tokio::time::timeout(TEST_TIMEOUT, peer_tun.recv_packets(&mut batch, 16))
+        .await
+        .expect("timed out waiting for utun packet")
+        .expect("utun recv_packets failed");
+    assert!(count > 0, "expected at least one utun packet");
+    queue.extend(batch);
+    queue.pop_front().expect("non-empty batch")
+}
+
+#[tokio::test]
+async fn enhanced_mode_utun_dns_virtual_tcp_udp_and_lockdown_lifecycle() {
+    let dir = ShortTmpDir::new("enh");
+
+    // 1. Start local TCP+UDP echo pair and in-process SS-2022 server.
+    let (echo_addr, tcp_echo_task, udp_echo_task) = spawn_tcp_udp_echo_pair().await;
+    let (ss_addr, ss_tcp_task, ss_udp_task) =
+        spawn_ss2022_server(SS2022_PSK_BYTES, echo_addr).await;
+
+    // 2. Start unprivileged `velum_helper::HelperDaemon` backed by `TestDatagramHelperBackend`.
+    let helper_engine_sock = dir.path().join("helper-engine.sock");
+    let helper_admin_sock = dir.path().join("helper-admin.sock");
+    let helper_state_file = dir.path().join("lockdown-state.json");
+    let backend = Arc::new(TestDatagramHelperBackend::new());
+    let helper_cfg = HelperServerConfig {
+        engine_socket: helper_engine_sock.clone(),
+        admin_socket: helper_admin_sock.clone(),
+        state_file: helper_state_file,
+        velum_user: "_velum".to_owned(),
+        engine_auth_policy: PeerAuthPolicy::SameUid,
+        admin_auth_policy: PeerAuthPolicy::SameUid,
+        captive_poll_interval: DEFAULT_CAPTIVE_POLL_INTERVAL,
+    };
+    let backend_clone = Arc::clone(&backend);
+    let backend_trait: Arc<dyn PrivilegedSystemBackend> = backend_clone;
+    let helper = HelperDaemon::start(helper_cfg, backend_trait)
+        .await
+        .expect("start HelperDaemon");
+
+    // 3. Write profile with `vif-lockdown = true`, SS-2022 outbound, and domain rules.
+    let conf_path = dir.path().join("default.conf");
+    let control_sock = dir.path().join("velumd.sock");
+    let state_dir = dir.path().join("state");
+    let conf_text = format!(
+        "[General]\n\
+         http-listen = 127.0.0.1:0\n\
+         ipv6 = false\n\
+         ipv6-vif = false\n\
+         vif-lockdown = true\n\
+         udp-policy-not-supported-behaviour = REJECT\n\
+         \n\
+         [Proxy]\n\
+         SSNode = ss, 127.0.0.1, {}, encrypt-method=2022-blake3-aes-128-gcm, password={SS2022_PSK_B64}, udp-relay=true\n\
+         \n\
+         [Rule]\n\
+         DOMAIN,rst-only.example,REJECT\n\
+         DOMAIN-SUFFIX,app.example,SSNode\n\
+         FINAL,DIRECT\n",
+        ss_addr.port()
+    );
+    std::fs::write(&conf_path, &conf_text).expect("write enhanced profile");
+
+    let cli = Cli {
+        config: Some(conf_path),
+        profile_dir: Some(dir.path().to_path_buf()),
+        control_socket: control_sock.clone(),
+        helper_engine_socket: helper_engine_sock,
+        state_dir: Some(state_dir),
+        dns_listen: None,
+        check: false,
+    };
+    let log_buffer = Arc::new(RedactedLogBuffer::new());
+    let runtime = VelumRuntime::start(cli, EngineOptions::default(), log_buffer)
+        .await
+        .expect("start velumd runtime");
+
+    let mut rpc = ControlClient::connect_unix(&control_sock)
+        .await
+        .expect("connect control rpc");
+
+    // 4. Enable Enhanced Mode and verify Overview telemetry + helper backend state.
+    let enable_resp = rpc
+        .request(ControlRequest::SetEnhancedMode { enabled: true })
+        .await
+        .expect("SetEnhancedMode enable");
+    assert_eq!(enable_resp, ControlResponse::Ok);
+
+    let overview = match rpc
+        .request(ControlRequest::GetOverview)
+        .await
+        .expect("GetOverview")
+    {
+        ControlResponse::Overview(ov) => ov,
+        other => panic!("unexpected GetOverview response: {other:?}"),
+    };
+    assert!(overview.enhanced_mode_enabled);
+    assert_eq!(overview.utun_interface.as_deref(), Some("utun7"));
+    assert_eq!(overview.utun_mtu, Some(validated_default_utun_mtu()));
+    assert_eq!(overview.lockdown_state, LockdownState::ArmedLockdown);
+    assert!(overview.pf_anchor_active);
+
+    backend.inner.inspect(|log| {
+        assert_eq!(log.configured_utuns.len(), 1);
+        assert_eq!(log.route_plans.len(), 1);
+        assert_eq!(log.published_dns.len(), 1);
+        assert!(!log.applied_pf_rules.is_empty());
+    });
+
+    let (peer_name, peer_fd) = backend
+        .take_last_utun_peer()
+        .expect("expected mock utun peer fd");
+    assert_eq!(peer_name.as_str(), "utun7");
+    let peer_tun = AsyncTunDevice::from_owned_fd(
+        peer_fd,
+        "utun7-peer".to_owned(),
+        validated_default_utun_mtu(),
+    )
+    .expect("wrap peer utun fd");
+    let mut rx_queue = VecDeque::new();
+
+    // 5. Raw IPv4 + UDP port-53 DNS query for `app.example` -> Fake-IP `198.18.x.y`.
+    let client_ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10));
+    let dns_dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)), 53);
+    let fake_ip = {
+        let query_wire = DnsMessage::build_query(0x5151, "app.example", RecordType::A)
+            .expect("build dns query")
+            .encode()
+            .expect("encode dns query");
+        let dns_cli = SocketAddr::new(client_ip, 40_001);
+        let req_pkt = build_udp_packet(dns_cli, dns_dst, &query_wire).expect("build udp dns pkt");
+        peer_tun
+            .send_packets(&[req_pkt])
+            .await
+            .expect("send udp dns pkt");
+
+        let reply_pkt = recv_next_tun_packet(&peer_tun, &mut rx_queue).await;
+        let (ip_hdr, l4) = parse_ip(reply_pkt.payload()).expect("parse dns reply ip");
+        assert_eq!(ip_hdr.protocol(), IPPROTO_UDP);
+        assert_eq!(ip_hdr.src_ip(), dns_dst.ip());
+        assert_eq!(ip_hdr.dst_ip(), client_ip);
+        let (udp_hdr, udp_payload) =
+            parse_udp(ip_hdr.src_ip(), ip_hdr.dst_ip(), l4).expect("parse dns reply udp");
+        assert_eq!(udp_hdr.src_port, 53);
+        assert_eq!(udp_hdr.dst_port, 40_001);
+
+        let dns_resp = DnsMessage::parse(udp_payload).expect("parse dns reply");
+        let ips = dns_resp.extract_ips();
+        assert_eq!(ips.len(), 1);
+        assert!(velum_dns_fakeip::is_fake_ip(ips[0]));
+        ips[0]
+    };
+
+    // 5B. Raw IPv4 + TCP port-53 RFC 1035 DNS query over `utun` -> 2-byte length-prefixed reply.
+    {
+        let query_wire = DnsMessage::build_query(0x5152, "tcpdns.app.example", RecordType::A)
+            .expect("build tcp dns query")
+            .encode()
+            .expect("encode tcp dns query");
+        let mut framed_query = Vec::with_capacity(2 + query_wire.len());
+        framed_query.extend_from_slice(
+            &u16::try_from(query_wire.len())
+                .expect("dns query len u16")
+                .to_be_bytes(),
+        );
+        framed_query.extend_from_slice(&query_wire);
+
+        let tcp_dns_cli = SocketAddr::new(client_ip, 40_053);
+        let cli_isn: u32 = 5_000;
+        let syn = build_tcp_packet(
+            tcp_dns_cli,
+            dns_dst,
+            &TcpSegmentSpec {
+                seq: cli_isn,
+                ack: 0,
+                flags: TCP_SYN,
+                window: 65_535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .expect("build tcp dns SYN");
+        peer_tun
+            .send_packets(&[syn])
+            .await
+            .expect("send tcp dns SYN");
+
+        let syn_ack = loop {
+            let pkt = recv_next_tun_packet(&peer_tun, &mut rx_queue).await;
+            let (ip_hdr, l4) = parse_ip(pkt.payload()).expect("parse tcp dns SYN|ACK ip");
+            if ip_hdr.protocol() != IPPROTO_TCP {
+                continue;
+            }
+            let (hdr, _) =
+                parse_tcp(ip_hdr.src_ip(), ip_hdr.dst_ip(), l4).expect("parse tcp dns SYN|ACK");
+            if hdr.dst_port == 40_053 {
+                assert!(hdr.is_syn() && hdr.is_ack());
+                break hdr;
+            }
+        };
+        let srv_seq = syn_ack.seq.wrapping_add(1);
+        let ack = build_tcp_packet(
+            tcp_dns_cli,
+            dns_dst,
+            &TcpSegmentSpec {
+                seq: cli_isn.wrapping_add(1),
+                ack: srv_seq,
+                flags: TCP_ACK,
+                window: 65_535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .expect("build tcp dns ACK");
+        let psh = build_tcp_packet(
+            tcp_dns_cli,
+            dns_dst,
+            &TcpSegmentSpec {
+                seq: cli_isn.wrapping_add(1),
+                ack: srv_seq,
+                flags: TCP_PSH | TCP_ACK,
+                window: 65_535,
+                options: TcpOptions::default(),
+            },
+            &framed_query,
+        )
+        .expect("build tcp dns PSH|ACK");
+        peer_tun
+            .send_packets(&[ack, psh])
+            .await
+            .expect("send tcp dns query");
+
+        let mut resp_bytes = Vec::new();
+        loop {
+            if resp_bytes.len() >= 2 {
+                let expected = usize::from(u16::from_be_bytes([resp_bytes[0], resp_bytes[1]]));
+                if resp_bytes.len() >= 2 + expected {
+                    let dns_resp =
+                        DnsMessage::parse(&resp_bytes[2..2 + expected]).expect("parse tcp dns");
+                    let ips = dns_resp.extract_ips();
+                    assert_eq!(ips.len(), 1);
+                    assert!(velum_dns_fakeip::is_fake_ip(ips[0]));
+                    break;
+                }
+            }
+            let pkt = recv_next_tun_packet(&peer_tun, &mut rx_queue).await;
+            let (ip_hdr, l4) = parse_ip(pkt.payload()).expect("parse tcp dns reply ip");
+            if ip_hdr.protocol() != IPPROTO_TCP {
+                continue;
+            }
+            let (hdr, seg) =
+                parse_tcp(ip_hdr.src_ip(), ip_hdr.dst_ip(), l4).expect("parse tcp dns reply");
+            if hdr.dst_port == 40_053 && !seg.is_empty() {
+                resp_bytes.extend_from_slice(seg);
+            }
+        }
+
+        let fin = build_tcp_packet(
+            tcp_dns_cli,
+            dns_dst,
+            &TcpSegmentSpec {
+                seq: cli_isn
+                    .wrapping_add(1)
+                    .wrapping_add(u32::try_from(framed_query.len()).expect("len u32")),
+                ack: srv_seq.wrapping_add(u32::try_from(resp_bytes.len()).expect("resp len u32")),
+                flags: TCP_FIN | TCP_ACK,
+                window: 65_535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .expect("build tcp dns FIN");
+        peer_tun
+            .send_packets(&[fin])
+            .await
+            .expect("send tcp dns FIN");
+    }
+
+    // 6. Raw IPv4 + TCP 3-way handshake + payload echo through VirtualTcp -> InboundRouter
+    //    (Fake-IP reverse recovery) -> SS-2022 -> TCP echo server.
+    {
+        let tcp_cli = SocketAddr::new(client_ip, 41_001);
+        let tcp_dst = SocketAddr::new(fake_ip, echo_addr.port());
+        let client_isn: u32 = 10_000;
+
+        let syn = build_tcp_packet(
+            tcp_cli,
+            tcp_dst,
+            &TcpSegmentSpec {
+                seq: client_isn,
+                ack: 0,
+                flags: TCP_SYN,
+                window: 65_535,
+                options: TcpOptions {
+                    mss: Some(1460),
+                    window_scale: Some(0),
+                },
+            },
+            &[],
+        )
+        .expect("build SYN");
+        peer_tun.send_packets(&[syn]).await.expect("send SYN");
+
+        let syn_ack_hdr = loop {
+            let syn_ack_pkt = recv_next_tun_packet(&peer_tun, &mut rx_queue).await;
+            let (ip_hdr, l4) = parse_ip(syn_ack_pkt.payload()).expect("parse SYN|ACK ip");
+            if ip_hdr.protocol() != IPPROTO_TCP {
+                continue;
+            }
+            let (hdr, _) =
+                parse_tcp(ip_hdr.src_ip(), ip_hdr.dst_ip(), l4).expect("parse SYN|ACK tcp");
+            if hdr.dst_port == 41_001 {
+                break hdr;
+            }
+        };
+        assert!(syn_ack_hdr.is_syn() && syn_ack_hdr.is_ack());
+        assert_eq!(syn_ack_hdr.ack, client_isn.wrapping_add(1));
+        let server_seq = syn_ack_hdr.seq.wrapping_add(1);
+
+        let ack = build_tcp_packet(
+            tcp_cli,
+            tcp_dst,
+            &TcpSegmentSpec {
+                seq: client_isn.wrapping_add(1),
+                ack: server_seq,
+                flags: TCP_ACK,
+                window: 65_535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .expect("build ACK");
+        let payload = b"hello-utun-virtual-tcp";
+        let data_pkt = build_tcp_packet(
+            tcp_cli,
+            tcp_dst,
+            &TcpSegmentSpec {
+                seq: client_isn.wrapping_add(1),
+                ack: server_seq,
+                flags: TCP_PSH | TCP_ACK,
+                window: 65_535,
+                options: TcpOptions::default(),
+            },
+            payload,
+        )
+        .expect("build PSH|ACK");
+        peer_tun
+            .send_packets(&[ack, data_pkt])
+            .await
+            .expect("send ACK + PSH|ACK");
+
+        let mut echoed = Vec::new();
+        let mut expected_srv_seq = server_seq;
+        while echoed.len() < payload.len() {
+            let pkt = recv_next_tun_packet(&peer_tun, &mut rx_queue).await;
+            let (ip_hdr, l4) = parse_ip(pkt.payload()).expect("parse tcp reply ip");
+            if ip_hdr.protocol() != IPPROTO_TCP {
+                continue;
+            }
+            let (tcp_hdr, seg_payload) =
+                parse_tcp(ip_hdr.src_ip(), ip_hdr.dst_ip(), l4).expect("parse tcp reply");
+            if tcp_hdr.dst_port != 41_001 {
+                continue;
+            }
+            assert!(!tcp_hdr.is_rst(), "unexpected TCP RST during echo flow");
+            if !seg_payload.is_empty() {
+                echoed.extend_from_slice(seg_payload);
+                expected_srv_seq = expected_srv_seq
+                    .wrapping_add(u32::try_from(seg_payload.len()).expect("len u32"));
+            }
+        }
+        assert_eq!(echoed.as_slice(), payload);
+
+        // Send FIN|ACK to close the virtual TCP flow cleanly.
+        let fin = build_tcp_packet(
+            tcp_cli,
+            tcp_dst,
+            &TcpSegmentSpec {
+                seq: client_isn
+                    .wrapping_add(1)
+                    .wrapping_add(u32::try_from(payload.len()).expect("len u32")),
+                ack: expected_srv_seq,
+                flags: TCP_FIN | TCP_ACK,
+                window: 65_535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .expect("build FIN|ACK");
+        peer_tun.send_packets(&[fin]).await.expect("send FIN|ACK");
+    }
+
+    // Verify Decision Inspector recorded `InboundSource::Tun` + `DomainSource::FakeIp`.
+    let conns = match rpc
+        .request(ControlRequest::ListConnections {
+            filter: ConnectionFilter {
+                query: Some("app.example".to_owned()),
+                active_only: false,
+                policy: None,
+            },
+        })
+        .await
+        .expect("ListConnections")
+    {
+        ControlResponse::Connections(list) => list,
+        other => panic!("unexpected ListConnections response: {other:?}"),
+    };
+    let tun_flow = conns
+        .iter()
+        .find(|c| c.inbound == InboundSource::Tun && c.target_host == "app.example")
+        .expect("TUN VirtualTcp flow must appear in ListConnections");
+    assert_eq!(tun_flow.domain_source, Some(DomainSource::FakeIp));
+    assert_eq!(tun_flow.outbound_chain, vec!["SSNode".to_owned()]);
+
+    // 7. Raw IPv4 + UDP packet through `utun` -> UdpNatTable -> InboundRouter -> SS-2022 UDP.
+    {
+        let udp_cli = SocketAddr::new(client_ip, 42_001);
+        let udp_dst = SocketAddr::new(fake_ip, echo_addr.port());
+        let udp_payload = b"hello-utun-udp-nat";
+        let udp_pkt = build_udp_packet(udp_cli, udp_dst, udp_payload).expect("build udp pkt");
+        peer_tun
+            .send_packets(&[udp_pkt])
+            .await
+            .expect("send udp pkt");
+
+        let echoed_udp = loop {
+            let pkt = recv_next_tun_packet(&peer_tun, &mut rx_queue).await;
+            let (ip_hdr, l4) = parse_ip(pkt.payload()).expect("parse udp echo ip");
+            if ip_hdr.protocol() != IPPROTO_UDP {
+                // Skip trailing TCP FIN/ACK frames from the closed virtual TCP flow above.
+                continue;
+            }
+            let (udp_hdr, payload) =
+                parse_udp(ip_hdr.src_ip(), ip_hdr.dst_ip(), l4).expect("parse udp echo");
+            if udp_hdr.src_port == echo_addr.port() && udp_hdr.dst_port == 42_001 {
+                assert_eq!(ip_hdr.src_ip(), fake_ip);
+                assert_eq!(ip_hdr.dst_ip(), client_ip);
+                break payload.to_vec();
+            }
+        };
+        assert_eq!(echoed_udp.as_slice(), udp_payload);
+    }
+
+    // 8. Pre-SYN rejection (`DOMAIN,rst-only.example,REJECT`) emits instant `TCP RST|ACK` with
+    //    zero PCB allocation.
+    {
+        let query_wire = DnsMessage::build_query(0x5252, "rst-only.example", RecordType::A)
+            .expect("build rst dns query")
+            .encode()
+            .expect("encode rst dns query");
+        let dns_cli = SocketAddr::new(client_ip, 40_002);
+        let req_pkt = build_udp_packet(dns_cli, dns_dst, &query_wire).expect("build rst dns pkt");
+        peer_tun
+            .send_packets(&[req_pkt])
+            .await
+            .expect("send rst dns pkt");
+
+        let rst_fake_ip = loop {
+            let pkt = recv_next_tun_packet(&peer_tun, &mut rx_queue).await;
+            let (ip_hdr, l4) = parse_ip(pkt.payload()).expect("parse rst dns reply ip");
+            if ip_hdr.protocol() != IPPROTO_UDP {
+                continue;
+            }
+            let (udp_hdr, payload) =
+                parse_udp(ip_hdr.src_ip(), ip_hdr.dst_ip(), l4).expect("parse rst dns reply");
+            if udp_hdr.dst_port == 40_002 {
+                let dns_resp = DnsMessage::parse(payload).expect("parse rst dns resp");
+                let ips = dns_resp.extract_ips();
+                assert_eq!(ips.len(), 1);
+                break ips[0];
+            }
+        };
+
+        let syn = build_tcp_packet(
+            SocketAddr::new(client_ip, 43_001),
+            SocketAddr::new(rst_fake_ip, 443),
+            &TcpSegmentSpec {
+                seq: 77_000,
+                ack: 0,
+                flags: TCP_SYN,
+                window: 65_535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .expect("build rejected SYN");
+        peer_tun
+            .send_packets(&[syn])
+            .await
+            .expect("send rejected SYN");
+
+        loop {
+            let pkt = recv_next_tun_packet(&peer_tun, &mut rx_queue).await;
+            let (ip_hdr, l4) = parse_ip(pkt.payload()).expect("parse rst ip");
+            if ip_hdr.protocol() != IPPROTO_TCP {
+                continue;
+            }
+            let (tcp_hdr, _) = parse_tcp(ip_hdr.src_ip(), ip_hdr.dst_ip(), l4).expect("parse rst");
+            if tcp_hdr.dst_port == 43_001 {
+                assert!(
+                    tcp_hdr.is_rst() && tcp_hdr.is_ack(),
+                    "expected immediate RST|ACK on REJECT SYN, got flags=0x{:02x}",
+                    tcp_hdr.flags
+                );
+                assert_eq!(tcp_hdr.ack, 77_001);
+                break;
+            }
+        }
+    }
+
+    // 9. Trigger temporary captive-portal bypass via `ControlRequest::TriggerCaptiveBypass`
+    //    (executed over the active `helper-engine.sock` session, never `helper-admin.sock`).
+    let bypass_resp = rpc
+        .request(ControlRequest::TriggerCaptiveBypass { duration_secs: 30 })
+        .await
+        .expect("TriggerCaptiveBypass");
+    assert_eq!(bypass_resp, ControlResponse::Ok);
+
+    let bypass_overview = match rpc
+        .request(ControlRequest::GetOverview)
+        .await
+        .expect("GetOverview after bypass")
+    {
+        ControlResponse::Overview(ov) => ov,
+        other => panic!("unexpected GetOverview response: {other:?}"),
+    };
+    assert!(
+        matches!(
+            bypass_overview.lockdown_state,
+            LockdownState::CaptivePortalBypass { remaining_secs } if remaining_secs > 0 && remaining_secs <= 30
+        ),
+        "expected CaptivePortalBypass, got {:?}",
+        bypass_overview.lockdown_state
+    );
+
+    // 10. Explicitly disable Enhanced Mode -> clean `Disarmed` teardown (`unpublish_dns`,
+    //     `clear_routes`, `disarm_pf`).
+    let disable_resp = rpc
+        .request(ControlRequest::SetEnhancedMode { enabled: false })
+        .await
+        .expect("SetEnhancedMode disable");
+    assert_eq!(disable_resp, ControlResponse::Ok);
+
+    let disarmed_overview = match rpc
+        .request(ControlRequest::GetOverview)
+        .await
+        .expect("GetOverview after disable")
+    {
+        ControlResponse::Overview(ov) => ov,
+        other => panic!("unexpected GetOverview response: {other:?}"),
+    };
+    assert!(!disarmed_overview.enhanced_mode_enabled);
+    assert_eq!(disarmed_overview.utun_interface, None);
+    assert_eq!(disarmed_overview.utun_mtu, None);
+    assert!(!disarmed_overview.pf_anchor_active);
+    assert_eq!(disarmed_overview.lockdown_state, LockdownState::Disarmed);
+    assert!(disarmed_overview.traffic_totals.dns_queries >= 2);
+
+    backend.inner.inspect(|log| {
+        assert!(log.unpublish_dns_count >= 1);
+        assert!(log.clear_routes_count >= 1);
+        assert!(!log.disabled_pf_tokens.is_empty());
+    });
+    assert_eq!(
+        helper.current_ipc_state().await,
+        LockdownModeState::Disarmed
+    );
+
+    // 11. Re-enable Enhanced Mode with `vif-lockdown = true` and shut down `velumd` without
+    //     disabling Enhanced Mode -> `velum-helper` must hold fail-closed `LockdownHold` (V001).
+    let reenable_resp = rpc
+        .request(ControlRequest::SetEnhancedMode { enabled: true })
+        .await
+        .expect("re-enable Enhanced Mode");
+    assert_eq!(reenable_resp, ControlResponse::Ok);
+    drop(rpc);
+    drop(peer_tun);
+
+    runtime.shutdown().await;
+
+    let mut held = false;
+    for _ in 0..40 {
+        if helper.current_ipc_state().await == LockdownModeState::LockdownHold {
+            held = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        held,
+        "velum-helper must enter LockdownHold when velumd shuts down under vif-lockdown, got {:?}",
+        helper.current_ipc_state().await
+    );
+
+    helper.shutdown().await;
+    tcp_echo_task.abort();
+    udp_echo_task.abort();
+    ss_tcp_task.abort();
+    ss_udp_task.abort();
+}
+
+#[tokio::test]
+async fn hot_reload_reconciles_enhanced_mode_pf_routes_and_startup_lockdown_sync() {
+    let dir = ShortTmpDir::new("reload");
+    let helper_engine_sock = dir.path().join("helper-engine.sock");
+    let helper_admin_sock = dir.path().join("helper-admin.sock");
+    let helper_state_file = dir.path().join("lockdown-state.json");
+    let backend = Arc::new(TestDatagramHelperBackend::new());
+    let helper_cfg = HelperServerConfig {
+        engine_socket: helper_engine_sock.clone(),
+        admin_socket: helper_admin_sock,
+        state_file: helper_state_file,
+        velum_user: "_velum".to_owned(),
+        engine_auth_policy: PeerAuthPolicy::SameUid,
+        admin_auth_policy: PeerAuthPolicy::SameUid,
+        captive_poll_interval: DEFAULT_CAPTIVE_POLL_INTERVAL,
+    };
+    let backend_clone = Arc::clone(&backend);
+    let backend_trait: Arc<dyn PrivilegedSystemBackend> = backend_clone;
+    let helper = HelperDaemon::start(helper_cfg, backend_trait)
+        .await
+        .expect("start HelperDaemon");
+
+    let conf_path = dir.path().join("default.conf");
+    let control_sock = dir.path().join("velumd.sock");
+    let state_dir = dir.path().join("state");
+    let initial_conf = "\
+        [General]\n\
+        http-listen = 127.0.0.1:0\n\
+        ipv6 = false\n\
+        ipv6-vif = false\n\
+        vif-lockdown = false\n\
+        udp-policy-not-supported-behaviour = REJECT\n\
+        \n\
+        [Rule]\n\
+        FINAL,DIRECT\n";
+    std::fs::write(&conf_path, initial_conf).expect("write initial profile");
+
+    let cli = Cli {
+        config: Some(conf_path.clone()),
+        profile_dir: Some(dir.path().to_path_buf()),
+        control_socket: control_sock.clone(),
+        helper_engine_socket: helper_engine_sock.clone(),
+        state_dir: Some(state_dir.clone()),
+        dns_listen: None,
+        check: false,
+    };
+    let runtime = VelumRuntime::start(
+        cli,
+        EngineOptions::default(),
+        Arc::new(RedactedLogBuffer::new()),
+    )
+    .await
+    .expect("start velumd");
+    let mut rpc = ControlClient::connect_unix(&control_sock)
+        .await
+        .expect("connect rpc");
+
+    // 1. Enable Enhanced Mode with `vif-lockdown = false`, `ipv6-vif = false`.
+    assert_eq!(
+        rpc.request(ControlRequest::SetEnhancedMode { enabled: true })
+            .await
+            .expect("enable enhanced"),
+        ControlResponse::Ok
+    );
+    let ov1 = match rpc.request(ControlRequest::GetOverview).await.expect("ov1") {
+        ControlResponse::Overview(ov) => ov,
+        other => panic!("unexpected overview: {other:?}"),
+    };
+    assert_eq!(ov1.lockdown_state, LockdownState::ArmedFailOpen);
+    assert_eq!(ov1.utun_interface.as_deref(), Some("utun7"));
+
+    // 2. Mutate `vif-lockdown = false -> true` via `ApplyConfigMutations`: must update `pf` and
+    //    routes in place WITHOUT rebuilding `utun7`.
+    let resp_lock = rpc
+        .request(ControlRequest::ApplyConfigMutations {
+            mutations: vec![ConfigMutation::SetGeneralKey {
+                key: "vif-lockdown".to_owned(),
+                value: "true".to_owned(),
+            }],
+        })
+        .await
+        .expect("mutate vif-lockdown");
+    assert!(matches!(resp_lock, ControlResponse::CompiledProfile(_)));
+
+    let ov2 = match rpc.request(ControlRequest::GetOverview).await.expect("ov2") {
+        ControlResponse::Overview(ov) => ov,
+        other => panic!("unexpected overview: {other:?}"),
+    };
+    assert_eq!(ov2.lockdown_state, LockdownState::ArmedLockdown);
+    assert_eq!(ov2.utun_interface.as_deref(), Some("utun7"));
+    backend.inner.inspect(|log| {
+        let latest_pf = log.applied_pf_rules.last().expect("pf applied");
+        assert!(latest_pf.contains("block return out quick all"));
+        assert!(latest_pf.contains("pass quick on utun7 all"));
+        assert!(log.route_plans.last().expect("route plan").vif_lockdown);
+    });
+
+    // 3. Mutate `ipv6-vif = false -> true` while `vif-lockdown = true`: must transition through
+    //    `LockdownHold`, rebuild `utun` (`utun8`), and re-arm dual-stack `pf` and IPv6 routes.
+    let pf_count_before_v6 = backend.inner.inspect(|log| log.applied_pf_rules.len());
+    let resp_v6 = rpc
+        .request(ControlRequest::ApplyConfigMutations {
+            mutations: vec![ConfigMutation::SetGeneralKey {
+                key: "ipv6-vif".to_owned(),
+                value: "true".to_owned(),
+            }],
+        })
+        .await
+        .expect("mutate ipv6-vif");
+    assert!(matches!(resp_v6, ControlResponse::CompiledProfile(_)));
+
+    let ov3 = match rpc.request(ControlRequest::GetOverview).await.expect("ov3") {
+        ControlResponse::Overview(ov) => ov,
+        other => panic!("unexpected overview: {other:?}"),
+    };
+    assert_eq!(ov3.lockdown_state, LockdownState::ArmedLockdown);
+    assert_eq!(ov3.utun_interface.as_deref(), Some("utun8"));
+    backend.inner.inspect(|log| {
+        // Must have entered LockdownHold (no `pass quick on utun`) before arming `utun8`.
+        let added_rules = &log.applied_pf_rules[pf_count_before_v6..];
+        assert!(
+            added_rules
+                .iter()
+                .any(|r| r.contains("block return out quick all")
+                    && !r.contains("pass quick on utun")),
+            "expected LockdownHold transition across utun rebuild, saw: {added_rules:?}"
+        );
+        let latest_pf = log.applied_pf_rules.last().expect("latest pf");
+        assert!(latest_pf.contains("pass quick on utun8 all"));
+        assert!(!latest_pf.contains("block return out quick inet6 all"));
+        let latest_route = log.route_plans.last().expect("latest route");
+        assert!(latest_route.ipv6_vif);
+        assert_eq!(latest_route.utun_name.as_str(), "utun8");
+    });
+
+    // 4. Shut down `velumd` while locked -> helper enters `LockdownHold`. Starting a fresh
+    //    `VelumRuntime` must immediately report `LockdownHold` + `pf_anchor_active: true` via
+    //    startup `HelperEngineClient::get_status()` sync!
+    drop(rpc);
+    runtime.shutdown().await;
+
+    let mut held = false;
+    for _ in 0..40 {
+        if helper.current_ipc_state().await == LockdownModeState::LockdownHold {
+            held = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(held, "expected helper to enter LockdownHold");
+
+    let cli2 = Cli {
+        config: Some(conf_path),
+        profile_dir: Some(dir.path().to_path_buf()),
+        control_socket: control_sock.clone(),
+        helper_engine_socket: helper_engine_sock,
+        state_dir: Some(state_dir),
+        dns_listen: None,
+        check: false,
+    };
+    let runtime2 = VelumRuntime::start(
+        cli2,
+        EngineOptions::default(),
+        Arc::new(RedactedLogBuffer::new()),
+    )
+    .await
+    .expect("restart velumd during LockdownHold");
+    let mut rpc2 = ControlClient::connect_unix(&control_sock)
+        .await
+        .expect("connect rpc2");
+    let ov_boot = match rpc2
+        .request(ControlRequest::GetOverview)
+        .await
+        .expect("ov_boot")
+    {
+        ControlResponse::Overview(ov) => ov,
+        other => panic!("unexpected overview: {other:?}"),
+    };
+    assert_eq!(ov_boot.lockdown_state, LockdownState::LockdownHold);
+    assert!(ov_boot.pf_anchor_active);
+
+    drop(rpc2);
+    runtime2.shutdown().await;
+    helper.shutdown().await;
 }

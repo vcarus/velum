@@ -236,9 +236,9 @@ pub(crate) fn evaluate_peer_policy(
                     expected_cdhash,
                     require_hardened_flags,
                 );
-                return Err(PeerAuthError::UnsupportedPlatform(
+                Err(PeerAuthError::UnsupportedPlatform(
                     "HardenedMachO peer verification requires macOS LOCAL_PEERTOKEN and csops_audittoken",
-                ));
+                ))
             }
             #[cfg(target_os = "macos")]
             {

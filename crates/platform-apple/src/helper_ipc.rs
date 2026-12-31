@@ -164,6 +164,13 @@ pub enum LockdownModeState {
 pub enum EngineHelperRequest {
     /// Liveness check.
     Ping,
+    /// Queries current lockdown mode and `pf` anchor status from `velum-helper`.
+    GetStatus,
+    /// Temporarily relaxes `vif-lockdown` for `duration_secs` (`1..=300`) for captive-portal login.
+    CaptivePortalBypass {
+        /// Bypass duration in seconds, strictly bounded to `1..=300`.
+        duration_secs: u16,
+    },
     /// Creates and configures one `utun` interface and hands its descriptor back over `SCM_RIGHTS`.
     OpenUtun {
         /// Interface MTU in `1280..=16384`.
@@ -228,10 +235,19 @@ impl EngineHelperRequest {
     pub fn validate(&self) -> Result<(), HelperIpcError> {
         match self {
             Self::Ping
+            | Self::GetStatus
             | Self::ClearRoutes
             | Self::UnpublishDns
             | Self::DisarmPf
             | Self::ClearSystemProxy => Ok(()),
+            Self::CaptivePortalBypass { duration_secs } => {
+                if *duration_secs == 0 || *duration_secs > MAX_CAPTIVE_BYPASS_SECS {
+                    return Err(HelperIpcError::Validation(format!(
+                        "captive bypass duration {duration_secs}s outside permitted range 1..={MAX_CAPTIVE_BYPASS_SECS}s"
+                    )));
+                }
+                Ok(())
+            }
             Self::OpenUtun { mtu, .. } => {
                 if !(MIN_HELPER_MTU..=MAX_HELPER_MTU).contains(mtu) {
                     return Err(HelperIpcError::Validation(format!(
@@ -319,6 +335,14 @@ impl EngineHelperRequest {
 pub enum EngineHelperResponse {
     /// Reply to [`EngineHelperRequest::Ping`].
     Pong,
+    /// Reply to [`EngineHelperRequest::GetStatus`] and
+    /// [`EngineHelperRequest::CaptivePortalBypass`].
+    Status {
+        /// Current lockdown state machine status.
+        mode: LockdownModeState,
+        /// `true` when `pf` anchor `com.velum` is loaded.
+        pf_anchor_loaded: bool,
+    },
     /// Reply to [`EngineHelperRequest::OpenUtun`], delivered alongside the `utun` `OwnedFd` via
     /// `SCM_RIGHTS`.
     UtunOpened {
@@ -693,6 +717,46 @@ impl HelperEngineClient {
             (EngineHelperResponse::Error { message }, _) => Err(HelperIpcError::Remote(message)),
             (other, _) => Err(HelperIpcError::Remote(format!(
                 "unexpected Ping reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Queries `velum-helper` for its active lockdown state machine mode and `pf` anchor state.
+    pub async fn get_status(&mut self) -> Result<(LockdownModeState, bool), HelperIpcError> {
+        match self.request(&EngineHelperRequest::GetStatus).await? {
+            (
+                EngineHelperResponse::Status {
+                    mode,
+                    pf_anchor_loaded,
+                },
+                _,
+            ) => Ok((mode, pf_anchor_loaded)),
+            (EngineHelperResponse::Error { message }, _) => Err(HelperIpcError::Remote(message)),
+            (other, _) => Err(HelperIpcError::Remote(format!(
+                "unexpected GetStatus reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Activates a time-bounded captive-portal bypass (`1..=300` seconds) over the engine socket.
+    pub async fn captive_portal_bypass(
+        &mut self,
+        duration_secs: u16,
+    ) -> Result<(LockdownModeState, bool), HelperIpcError> {
+        match self
+            .request(&EngineHelperRequest::CaptivePortalBypass { duration_secs })
+            .await?
+        {
+            (
+                EngineHelperResponse::Status {
+                    mode,
+                    pf_anchor_loaded,
+                },
+                _,
+            ) => Ok((mode, pf_anchor_loaded)),
+            (EngineHelperResponse::Error { message }, _) => Err(HelperIpcError::Remote(message)),
+            (other, _) => Err(HelperIpcError::Remote(format!(
+                "unexpected CaptivePortalBypass reply: {other:?}"
             ))),
         }
     }

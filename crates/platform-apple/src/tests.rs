@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsFd;
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
 
 use tokio::net::UnixStream;
@@ -11,10 +12,14 @@ use crate::{
     AdminHelperRequest, AdminHelperResponse, EngineHelperRequest, EngineHelperResponse,
     HELPER_ADMIN_SOCKET, HELPER_ENGINE_SOCKET, HelperAdminClient, HelperEngineClient,
     HelperIpcError, LockdownModeState, MAX_CAPTIVE_BYPASS_SECS, MAX_HELPER_MTU, MIN_HELPER_MTU,
-    PeerAuthError, PeerAuthPolicy, PhysicalInterfaceMonitor, PrimaryInterface, ValidatedIfName,
-    VerifiedPeer, detect_primary_physical_interface, is_virtual_or_tunnel_interface,
-    lookup_local_socket_process, recv_frame_with_optional_fd, send_frame_with_optional_fd,
-    udp_socket_binder, verify_cdhash_constant_time, verify_unix_peer,
+    PeerAuthError, PeerAuthPolicy, ValidatedIfName, VerifiedPeer, is_virtual_or_tunnel_interface,
+    recv_frame_with_optional_fd, send_frame_with_optional_fd, verify_cdhash_constant_time,
+    verify_unix_peer,
+};
+#[cfg(target_os = "macos")]
+use crate::{
+    PhysicalInterfaceMonitor, PrimaryInterface, detect_primary_physical_interface,
+    lookup_local_socket_process, udp_socket_binder,
 };
 
 #[test]
@@ -186,7 +191,32 @@ fn helper_request_validators_enforce_all_bounds() {
         .is_err()
     );
 
-    // CaptivePortalBypass duration bounds.
+    // CaptivePortalBypass duration bounds on both Admin and Engine IPC schemas.
+    assert!(EngineHelperRequest::GetStatus.validate().is_ok());
+    assert!(
+        EngineHelperRequest::CaptivePortalBypass { duration_secs: 1 }
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        EngineHelperRequest::CaptivePortalBypass {
+            duration_secs: MAX_CAPTIVE_BYPASS_SECS
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        EngineHelperRequest::CaptivePortalBypass { duration_secs: 0 }
+            .validate()
+            .is_err()
+    );
+    assert!(
+        EngineHelperRequest::CaptivePortalBypass {
+            duration_secs: MAX_CAPTIVE_BYPASS_SECS + 1
+        }
+        .validate()
+        .is_err()
+    );
     assert!(
         AdminHelperRequest::CaptivePortalBypass { duration_secs: 1 }
             .validate()

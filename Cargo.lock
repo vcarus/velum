@@ -2671,6 +2671,7 @@ dependencies = [
  "velum-core-types",
  "velum-dns-fakeip",
  "velum-fetch",
+ "velum-helper",
  "velum-inbound",
  "velum-netstack-utun",
  "velum-outbound",

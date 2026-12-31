@@ -29,7 +29,7 @@ The Rust workspace contains thirteen library crates under `crates/` and three bi
 
 ```mermaid
 flowchart LR
-    APP["Velum.app / velumctl"] -->|"control RPC (/var/run/velum/velumd.sock)"| ENG["velumd (_velum:_velum)"]
+    APP["Velum.app / velumctl"] -->|"control RPC (/var/run/velum/daemon/velumd.sock)"| ENG["velumd (_velum:_velum)"]
     APP -->|"emergency disarm / captive bypass (/var/run/velum/helper-admin.sock)"| HLP["velum-helper (root)"]
     ENG -->|"validated verbs (/var/run/velum/helper-engine.sock)"| HLP
     HLP -->|"utun fd via SCM_RIGHTS"| ENG

@@ -14,7 +14,7 @@ use arc_swap::ArcSwap;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use velum_config_surge::{
     BlockQuicMode as CfgBlockQuicMode, BuiltInPolicy, IpVersionPref as CfgIpVersionPref,
     MlDsaAlgorithm as CfgMlDsaAlgorithm, NamedProxy, ProfileDocument, ProfileWarning, ProxyConfig,
@@ -40,7 +40,9 @@ use velum_outbound::{
     ShadowsocksCipher as OutSsCipher, ShadowsocksConfig, ShadowsocksOutbound,
     parse_obfuscation_key, validate_and_plan_chains,
 };
-use velum_platform_apple::{PhysicalInterfaceMonitor, lookup_local_socket_process};
+use velum_platform_apple::{
+    HelperEngineClient, HelperIpcError, PhysicalInterfaceMonitor, lookup_local_socket_process,
+};
 use velum_policy_group::{
     GroupKind, GroupSpec, PolicyNode, PolicyRegistry, SelectionPersistence, SmartConfig,
 };
@@ -54,6 +56,21 @@ use crate::dns_builder::{SwappableDnsResolver, build_dns_stack};
 use crate::resources::{
     LoadedExternalResources, load_external_resources_cache_first, refresh_remote_resources,
 };
+use crate::tun_bridge::{
+    EnhancedGeneralSnapshot, EnhancedModeError, RunningEnhancedSession, map_helper_lockdown_state,
+    start_enhanced_session, stop_enhanced_session,
+};
+
+/// Typed error returned by [`DaemonState::trigger_captive_bypass`].
+#[derive(Debug)]
+pub(crate) enum CaptiveBypassError {
+    /// `velum-helper` engine Unix socket could not be reached.
+    Unavailable(String),
+    /// Duration or lockdown precondition was rejected by validation or `velum-helper`.
+    InvalidRequest(String),
+    /// Transport or internal helper failure.
+    Internal(String),
+}
 
 /// Default HTTP latency probe URL when `proxy-test-url` is not specified in `[General]`.
 pub const DEFAULT_PROBE_HTTP_URL: &str = "http://cp.cloudflare.com/generate_204";
@@ -330,6 +347,7 @@ pub(crate) struct RuntimeTelemetry {
     pub enhanced_mode_enabled: bool,
     pub lockdown_state: LockdownState,
     pub utun_interface: Option<String>,
+    pub utun_mtu: Option<u16>,
     pub pf_anchor_active: bool,
     pub tier1_dns_rtt_ms: Option<u64>,
     pub tier2_dns_rtt_ms: Option<u64>,
@@ -344,6 +362,7 @@ impl Default for RuntimeTelemetry {
             enhanced_mode_enabled: false,
             lockdown_state: LockdownState::Disarmed,
             utun_interface: None,
+            utun_mtu: None,
             pf_anchor_active: false,
             tier1_dns_rtt_ms: None,
             tier2_dns_rtt_ms: None,
@@ -490,7 +509,7 @@ pub(crate) struct DaemonState {
     pub tier2_upstream: RwLock<Option<Arc<dyn DnsUpstream>>>,
     pub policy_lookup: Arc<SwappablePolicyLookup>,
     pub flow_tracker: Arc<FlowTracker>,
-    pub inbound_router: ArcSwap<InboundRouter>,
+    pub inbound_router: Arc<ArcSwap<InboundRouter>>,
     pub active_profile: RwLock<ActiveProfileState>,
     pub telemetry: RwLock<RuntimeTelemetry>,
     pub sparkline: Mutex<SparklineState>,
@@ -500,6 +519,7 @@ pub(crate) struct DaemonState {
     masques: AsyncMutex<HashMap<String, Arc<MasqueOutbound>>>,
     dns_fingerprint: AsyncMutex<Option<DnsFingerprint>>,
     listeners: AsyncMutex<ListenerSupervisor>,
+    enhanced_session: AsyncMutex<Option<RunningEnhancedSession>>,
     reload_lock: AsyncMutex<()>,
 }
 
@@ -657,7 +677,8 @@ impl DaemonState {
         self.reconcile_listeners(&profile, active_router, dns_changed)
             .await?;
 
-        // Persist updated active profile metadata.
+        // Persist updated active profile metadata before reconciling Enhanced Mode and system proxy
+        // so `set_system_proxy` observes the updated `skip-proxy` list.
         {
             let mut active = self
                 .active_profile
@@ -674,7 +695,154 @@ impl DaemonState {
         // Persist merged selections.
         let _ = self.selection_persistence.save(&selections);
 
+        // Reconcile any active Enhanced Mode session and macOS system proxy settings against the
+        // newly applied `[General]` config and listener bindings (V001).
+        self.reconcile_enhanced_and_system_proxy(&profile.general)
+            .await?;
+
         Ok(profile)
+    }
+
+    async fn reconcile_enhanced_and_system_proxy(
+        &self,
+        new_general: &velum_config_surge::GeneralConfig,
+    ) -> Result<()> {
+        let next_snapshot = EnhancedGeneralSnapshot::from_general(new_general);
+        let mut enhanced_guard = self.enhanced_session.lock().await;
+        if let Some(existing) = enhanced_guard.as_mut() {
+            if existing.snapshot.requires_utun_rebuild(&next_snapshot) {
+                let mut old_session = enhanced_guard
+                    .take()
+                    .expect("enhanced_session checked Some");
+                if new_general.vif_lockdown {
+                    // Transition `pf` to fail-closed `LockdownHold` BEFORE tearing down the old
+                    // `utun` session so zero packets leak across the `utun` swap (V001).
+                    old_session
+                        .helper_client
+                        .arm_pf(
+                            true,
+                            new_general.include_local_networks,
+                            new_general.ipv6_vif,
+                            None,
+                        )
+                        .await
+                        .map_err(|err| {
+                            anyhow!("failed to enter LockdownHold before utun rebuild: {err}")
+                        })?;
+                    let _ = old_session.shutdown_tx.send(true);
+                    let _ = old_session.pump_task.await;
+                    if let Err(err) = old_session.helper_client.clear_routes().await {
+                        warn!(error = %err, "ClearRoutes failed during LockdownHold utun swap");
+                    }
+                    // Drop without `disarm_pf` so `velum-helper` holds `LockdownHold` until the
+                    // replacement session opens a new `utun` and arms `ArmedLockdown`.
+                    drop(old_session.helper_client);
+                } else {
+                    if let Err(err) =
+                        stop_enhanced_session(old_session, &self.helper_engine_socket, true).await
+                    {
+                        warn!(error = %err, "error stopping previous Enhanced Mode session before rebuild");
+                    }
+                }
+
+                match start_enhanced_session(
+                    &self.helper_engine_socket,
+                    new_general,
+                    Arc::clone(&self.router_engine),
+                    Arc::clone(&self.dns_resolver),
+                    Arc::clone(&self.inbound_router),
+                    Arc::clone(&self.flow_tracker),
+                )
+                .await
+                {
+                    Ok(new_session) => {
+                        let utun_name = new_session.utun_name.as_str().to_owned();
+                        let mtu = new_session.mtu;
+                        let vif_lockdown = new_session.vif_lockdown;
+                        *enhanced_guard = Some(new_session);
+                        let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+                        tel.enhanced_mode_enabled = true;
+                        tel.utun_interface = Some(utun_name);
+                        tel.utun_mtu = Some(mtu);
+                        tel.pf_anchor_active = true;
+                        tel.lockdown_state = if vif_lockdown {
+                            LockdownState::ArmedLockdown
+                        } else {
+                            LockdownState::ArmedFailOpen
+                        };
+                    }
+                    Err(err) => {
+                        let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+                        tel.enhanced_mode_enabled = false;
+                        tel.utun_interface = None;
+                        tel.utun_mtu = None;
+                        tel.pf_anchor_active = new_general.vif_lockdown;
+                        tel.lockdown_state = if new_general.vif_lockdown {
+                            LockdownState::LockdownHold
+                        } else {
+                            LockdownState::Disarmed
+                        };
+                        return Err(anyhow!(
+                            "failed to rebuild Enhanced Mode session on reload: {err}"
+                        ));
+                    }
+                }
+            } else if existing.snapshot.requires_in_place_update(&next_snapshot) {
+                let utun = existing.utun_name.clone();
+                existing
+                    .helper_client
+                    .clear_routes()
+                    .await
+                    .map_err(|err| anyhow!("ClearRoutes failed during reload: {err}"))?;
+                existing
+                    .helper_client
+                    .set_routes(
+                        utun.clone(),
+                        new_general.ipv6_vif,
+                        new_general.vif_lockdown,
+                        new_general.include_local_networks,
+                        new_general.tun_excluded_routes.clone(),
+                    )
+                    .await
+                    .map_err(|err| anyhow!("SetRoutes failed during reload: {err}"))?;
+                existing
+                    .helper_client
+                    .arm_pf(
+                        new_general.vif_lockdown,
+                        new_general.include_local_networks,
+                        new_general.ipv6_vif,
+                        Some(utun),
+                    )
+                    .await
+                    .map_err(|err| anyhow!("ArmPf failed during reload: {err}"))?;
+                existing.vif_lockdown = new_general.vif_lockdown;
+                existing.snapshot = next_snapshot;
+
+                let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+                tel.pf_anchor_active = true;
+                tel.lockdown_state = if new_general.vif_lockdown {
+                    LockdownState::ArmedLockdown
+                } else {
+                    LockdownState::ArmedFailOpen
+                };
+            }
+        }
+        drop(enhanced_guard);
+
+        let sys_proxy_enabled = self
+            .telemetry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .system_proxy_enabled;
+        if sys_proxy_enabled {
+            let bound = self.bound_addrs().await;
+            let want_enabled = bound.http.is_some() || bound.socks5.is_some();
+            self.set_system_proxy(want_enabled)
+                .await
+                .map_err(|err| anyhow!("failed to reconcile system proxy on reload: {err}"))?;
+        }
+
+        Ok(())
     }
 
     async fn reconcile_listeners(
@@ -986,10 +1154,302 @@ impl DaemonState {
         Ok(statuses)
     }
 
-    /// Stops all listeners, closes active flows and `bauta`/`masque` endpoints cleanly.
+    /// Enables Enhanced Mode (`utun` + `netstack-utun` + `velum-helper`), keeping the
+    /// `HelperEngineClient` connection alive for the session's entire lifetime (V001).
+    pub(crate) async fn enable_enhanced_mode(&self) -> std::result::Result<(), EnhancedModeError> {
+        let mut guard = self.enhanced_session.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if !existing.pump_task.is_finished() {
+                return Ok(());
+            }
+            if let Some(dead) = guard.take() {
+                let _ = stop_enhanced_session(dead, &self.helper_engine_socket, true).await;
+            }
+        }
+
+        let general = self
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .general
+            .clone();
+
+        let session = start_enhanced_session(
+            &self.helper_engine_socket,
+            &general,
+            Arc::clone(&self.router_engine),
+            Arc::clone(&self.dns_resolver),
+            Arc::clone(&self.inbound_router),
+            Arc::clone(&self.flow_tracker),
+        )
+        .await?;
+
+        let utun_name = session.utun_name.as_str().to_owned();
+        let mtu = session.mtu;
+        let vif_lockdown = session.vif_lockdown;
+        *guard = Some(session);
+        drop(guard);
+
+        let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+        tel.enhanced_mode_enabled = true;
+        tel.utun_interface = Some(utun_name);
+        tel.utun_mtu = Some(mtu);
+        tel.pf_anchor_active = true;
+        tel.lockdown_state = if vif_lockdown {
+            LockdownState::ArmedLockdown
+        } else {
+            LockdownState::ArmedFailOpen
+        };
+        Ok(())
+    }
+
+    /// Disables Enhanced Mode cleanly (`unpublish_dns`, `clear_routes`, `disarm_pf`) before
+    /// closing the persistent `HelperEngineClient` so `velum-helper` transitions to `Disarmed`
+    /// (V001).
+    pub(crate) async fn disable_enhanced_mode(&self) -> Result<()> {
+        let session = {
+            let mut guard = self.enhanced_session.lock().await;
+            guard.take()
+        };
+
+        let result = if let Some(active) = session {
+            stop_enhanced_session(active, &self.helper_engine_socket, true).await
+        } else {
+            Ok(())
+        };
+
+        let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+        tel.enhanced_mode_enabled = false;
+        tel.utun_interface = None;
+        tel.utun_mtu = None;
+        tel.pf_anchor_active = false;
+        tel.lockdown_state = LockdownState::Disarmed;
+        result
+    }
+
+    /// Configures or clears macOS system proxy settings, reusing the active Enhanced Mode
+    /// `HelperEngineClient` when running so `velum-helper`'s active engine session is never
+    /// superseded (V001).
+    pub(crate) async fn set_system_proxy(
+        &self,
+        enabled: bool,
+    ) -> std::result::Result<(), EnhancedModeError> {
+        let bound = self.bound_addrs().await;
+        let skip_hosts = self
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .general
+            .skip_proxy
+            .clone();
+
+        let mut enhanced_guard = self.enhanced_session.lock().await;
+        let res = if let Some(session) = enhanced_guard.as_mut() {
+            if enabled {
+                session
+                    .helper_client
+                    .set_system_proxy(
+                        bound.http.map(|a| a.port()),
+                        bound.socks5.map(|a| a.port()),
+                        skip_hosts,
+                    )
+                    .await
+            } else {
+                session.helper_client.clear_system_proxy().await
+            }
+        } else {
+            drop(enhanced_guard);
+            let mut client = HelperEngineClient::connect(&self.helper_engine_socket)
+                .await
+                .map_err(|err| {
+                    EnhancedModeError::Unavailable(format!(
+                        "velum-helper engine socket unavailable: {err}"
+                    ))
+                })?;
+            if enabled {
+                client
+                    .set_system_proxy(
+                        bound.http.map(|a| a.port()),
+                        bound.socks5.map(|a| a.port()),
+                        skip_hosts,
+                    )
+                    .await
+            } else {
+                client.clear_system_proxy().await
+            }
+        };
+
+        res.map_err(|err| EnhancedModeError::Internal(err.to_string()))?;
+        self.telemetry
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .system_proxy_enabled = enabled;
+        Ok(())
+    }
+
+    /// Arms or disarms fail-closed `pf` `com.velum` lockdown, reusing the active Enhanced Mode
+    /// session when running so the DNS leak guard (`ArmedFailOpen`) remains enforced under
+    /// Enhanced Mode (V001).
+    pub(crate) async fn set_lockdown(
+        &self,
+        enabled: bool,
+    ) -> std::result::Result<(), EnhancedModeError> {
+        let (include_local, ipv6_vif) = {
+            let guard = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                guard.profile.general.include_local_networks,
+                guard.profile.general.ipv6_vif,
+            )
+        };
+
+        let mut enhanced_guard = self.enhanced_session.lock().await;
+        if let Some(session) = enhanced_guard.as_mut() {
+            let utun = session.utun_name.clone();
+            session
+                .helper_client
+                .arm_pf(enabled, include_local, ipv6_vif, Some(utun))
+                .await
+                .map_err(|err| EnhancedModeError::Internal(err.to_string()))?;
+            session.vif_lockdown = enabled;
+            session.snapshot.vif_lockdown = enabled;
+            drop(enhanced_guard);
+
+            let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+            tel.pf_anchor_active = true;
+            tel.lockdown_state = if enabled {
+                LockdownState::ArmedLockdown
+            } else {
+                LockdownState::ArmedFailOpen
+            };
+            return Ok(());
+        }
+        drop(enhanced_guard);
+
+        let mut client = HelperEngineClient::connect(&self.helper_engine_socket)
+            .await
+            .map_err(|err| {
+                EnhancedModeError::Unavailable(format!(
+                    "velum-helper engine socket unavailable: {err}"
+                ))
+            })?;
+        if enabled {
+            client
+                .arm_pf(true, include_local, ipv6_vif, None)
+                .await
+                .map_err(|err| EnhancedModeError::Internal(err.to_string()))?;
+            let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+            tel.pf_anchor_active = true;
+            tel.lockdown_state = LockdownState::LockdownHold;
+        } else {
+            if let Err(err) = client.unpublish_dns().await {
+                warn!(error = %err, "UnpublishDns failed during standalone SetLockdown(false)");
+            }
+            if let Err(err) = client.clear_routes().await {
+                warn!(error = %err, "ClearRoutes failed during standalone SetLockdown(false)");
+            }
+            if let Err(err) = client.clear_system_proxy().await {
+                warn!(error = %err, "ClearSystemProxy failed during standalone SetLockdown(false)");
+            }
+            client
+                .disarm_pf()
+                .await
+                .map_err(|err| EnhancedModeError::Internal(err.to_string()))?;
+            let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+            tel.pf_anchor_active = false;
+            tel.lockdown_state = LockdownState::Disarmed;
+            tel.system_proxy_enabled = false;
+        }
+        Ok(())
+    }
+
+    /// Triggers a time-bounded captive-portal bypass exclusively over `helper-engine.sock`,
+    /// reusing the active Enhanced Mode `HelperEngineClient` when running so `velum-helper`'s
+    /// active engine session is never superseded (V001).
+    pub(crate) async fn trigger_captive_bypass(
+        &self,
+        duration_secs: u16,
+    ) -> std::result::Result<(), CaptiveBypassError> {
+        let mut enhanced_guard = self.enhanced_session.lock().await;
+        let res = if let Some(session) = enhanced_guard.as_mut() {
+            session
+                .helper_client
+                .captive_portal_bypass(duration_secs)
+                .await
+        } else {
+            drop(enhanced_guard);
+            let mut client = HelperEngineClient::connect(&self.helper_engine_socket)
+                .await
+                .map_err(|err| {
+                    CaptiveBypassError::Unavailable(format!(
+                        "velum-helper engine socket '{}' unavailable: {err}",
+                        self.helper_engine_socket.display()
+                    ))
+                })?;
+            client.captive_portal_bypass(duration_secs).await
+        };
+
+        match res {
+            Ok((mode, pf_anchor_loaded)) => {
+                let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+                tel.lockdown_state = map_helper_lockdown_state(mode);
+                tel.pf_anchor_active = pf_anchor_loaded;
+                Ok(())
+            }
+            Err(HelperIpcError::Validation(msg) | HelperIpcError::Remote(msg)) => {
+                Err(CaptiveBypassError::InvalidRequest(msg))
+            }
+            Err(err) => Err(CaptiveBypassError::Internal(err.to_string())),
+        }
+    }
+
+    /// Queries `velum-helper` once on startup (when `helper-engine.sock` exists and before any
+    /// Enhanced Mode session starts) so boot/crash `LockdownHold` is immediately visible in
+    /// `GetOverview` (V001).
+    pub(crate) async fn sync_initial_helper_status(&self) {
+        if !self.helper_engine_socket.exists() {
+            return;
+        }
+        let Ok(mut client) = HelperEngineClient::connect(&self.helper_engine_socket).await else {
+            debug!(
+                socket = %self.helper_engine_socket.display(),
+                "velum-helper engine socket not reachable during startup status sync"
+            );
+            return;
+        };
+        match client.get_status().await {
+            Ok((mode, pf_anchor_loaded)) => {
+                let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+                tel.lockdown_state = map_helper_lockdown_state(mode);
+                tel.pf_anchor_active = pf_anchor_loaded;
+            }
+            Err(err) => {
+                debug!(error = %err, "initial velum-helper GetStatus query failed");
+            }
+        }
+    }
+
+    /// Stops Enhanced Mode, all listeners, active flows, and `bauta`/`masque` endpoints cleanly.
     pub(crate) async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         self.inbound_router.load().shutdown();
+
+        let enhanced = {
+            let mut guard = self.enhanced_session.lock().await;
+            guard.take()
+        };
+        if let Some(session) = enhanced {
+            // On graceful shutdown with `vif_lockdown == false`, tear down routes/DNS/pf cleanly;
+            // when `vif_lockdown == true`, stop the pump and drop `helper_client` so
+            // `velum-helper` holds fail-closed `LockdownHold` across daemon restarts (V001).
+            let disarm_helper = !session.vif_lockdown;
+            let _ = stop_enhanced_session(session, &self.helper_engine_socket, disarm_helper).await;
+        }
+
         let mut sup = self.listeners.lock().await;
         sup.stop_all().await;
         drop(sup);
@@ -1030,6 +1490,7 @@ impl VelumRuntime {
             .with_context(|| format!("failed to read profile '{}'", paths.config_path.display()))?;
 
         let state = Self::init_state(&cli, &paths, options, log_buffer).await?;
+        state.sync_initial_helper_status().await;
         let profile = state
             .apply_profile(
                 paths.profile_name.clone(),
@@ -1196,7 +1657,7 @@ impl VelumRuntime {
             tier2_upstream: RwLock::new(None),
             policy_lookup,
             flow_tracker,
-            inbound_router: ArcSwap::from(initial_router),
+            inbound_router: Arc::new(ArcSwap::from(initial_router)),
             active_profile: RwLock::new(ActiveProfileState {
                 name: paths.profile_name.clone(),
                 path: paths.config_path.clone(),
@@ -1213,6 +1674,7 @@ impl VelumRuntime {
             masques: AsyncMutex::new(HashMap::new()),
             dns_fingerprint: AsyncMutex::new(None),
             listeners: AsyncMutex::new(ListenerSupervisor::new()),
+            enhanced_session: AsyncMutex::new(None),
             reload_lock: AsyncMutex::new(()),
         }))
     }
@@ -1387,32 +1849,77 @@ async fn bind_dns_udp_and_tcp(
 
 #[cfg(unix)]
 fn bind_control_unix_socket(path: &Path) -> Result<(tokio::net::UnixListener, u32)> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create control socket directory '{}'",
-                parent.display()
-            )
-        })?;
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    bail!(
+                        "refusing to bind control socket inside non-directory or symlink '{}'",
+                        parent.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed to create control socket directory '{}'",
+                        parent.display()
+                    )
+                })?;
+                let created_meta = std::fs::symlink_metadata(parent).with_context(|| {
+                    format!(
+                        "failed to lstat control socket directory '{}'",
+                        parent.display()
+                    )
+                })?;
+                if created_meta.file_type().is_symlink() || !created_meta.file_type().is_dir() {
+                    bail!(
+                        "refusing to bind control socket inside non-directory or symlink '{}'",
+                        parent.display()
+                    );
+                }
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to lstat control socket directory '{}'",
+                        parent.display()
+                    )
+                });
+            }
+        }
     }
-    if path.exists() {
-        let meta = std::fs::symlink_metadata(path)?;
-        use std::os::unix::fs::FileTypeExt as _;
-        if meta.file_type().is_socket() {
-            std::fs::remove_file(path).with_context(|| {
-                format!("failed to remove stale control socket '{}'", path.display())
-            })?;
-        } else {
-            bail!(
-                "refusing to overwrite non-socket path '{}' for --control-socket",
-                path.display()
-            );
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_socket() {
+                std::fs::remove_file(path).with_context(|| {
+                    format!("failed to remove stale control socket '{}'", path.display())
+                })?;
+            } else {
+                bail!(
+                    "refusing to overwrite non-socket path '{}' for --control-socket",
+                    path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to lstat control socket '{}'", path.display()));
         }
     }
     let listener = tokio::net::UnixListener::bind(path)
         .with_context(|| format!("failed to bind control Unix socket '{}'", path.display()))?;
+    let pre_meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to lstat bound control socket '{}'", path.display()))?;
+    if !pre_meta.file_type().is_socket() {
+        bail!(
+            "refusing to chmod non-socket path '{}' for --control-socket",
+            path.display()
+        );
+    }
     // Allow local console `admin` operators to connect(2) when `velumd` runs as `_velum:_velum`;
     // `verify_unix_peer` rejects unauthorized UIDs before reading a single byte (V001).
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)).with_context(|| {
@@ -1421,10 +1928,15 @@ fn bind_control_unix_socket(path: &Path) -> Result<(tokio::net::UnixListener, u3
             path.display()
         )
     })?;
-    let owner_uid = std::fs::symlink_metadata(path)
-        .with_context(|| format!("failed to stat control socket '{}'", path.display()))?
-        .uid();
-    Ok((listener, owner_uid))
+    let post_meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to stat control socket '{}'", path.display()))?;
+    if !post_meta.file_type().is_socket() {
+        bail!(
+            "bound control socket path '{}' is no longer a socket",
+            path.display()
+        );
+    }
+    Ok((listener, post_meta.uid()))
 }
 
 #[cfg(unix)]

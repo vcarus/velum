@@ -307,6 +307,14 @@ impl InboundRouter {
             resolved_source = Some(source);
         }
 
+        // Never allow an unmapped Fake-IP (or NAT64-embedded Fake-IP) to reach DIRECT or a remote
+        // proxy after reverse-lookup and sniffing both failed (V001).
+        if is_unresolved_fake_ip(&resolved_target) {
+            return Err(RouteError::Rejected(
+                "stale unmapped Fake-IP target; client must re-query DNS".to_owned(),
+            ));
+        }
+
         let (process_pid, process_name, process_path) =
             self.lookup_process(TransportProtocol::Tcp, src_addr, local_addr);
 
@@ -397,6 +405,14 @@ impl InboundRouter {
                 resolved_target = TargetAddr::from_domain(domain, resolved_target.port);
                 resolved_source = Some(source);
             }
+        }
+
+        // Never allow an unmapped Fake-IP (or NAT64-embedded Fake-IP) to reach DIRECT or a remote
+        // proxy after reverse-lookup and QUIC Initial sniffing both failed (V001).
+        if is_unresolved_fake_ip(&resolved_target) {
+            return Err(RouteError::Rejected(
+                "stale unmapped Fake-IP target; client must re-query DNS".to_owned(),
+            ));
         }
 
         let (process_pid, process_name, process_path) =
@@ -535,6 +551,12 @@ impl InboundRouter {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
+        // Capture the original L3/L4 destination before Fake-IP reverse-mapping replaces it with a
+        // domain so macOS `pcblist_n` can resolve the local owning process on `utun` TCP flows.
+        let orig_dst = target
+            .host
+            .as_ip()
+            .map(|ip| SocketAddr::new(ip, target.port));
         let (mut resolved_target, mut resolved_source) = self.canonicalize_target(target, None);
         let mut early = Bytes::new();
 
@@ -553,7 +575,7 @@ impl InboundRouter {
                 InboundSource::Tun,
                 None,
                 Some(src_addr),
-                None,
+                orig_dst,
                 resolved_target,
                 resolved_source,
                 early,
@@ -575,11 +597,17 @@ impl InboundRouter {
         target: TargetAddr,
         first_datagram: &[u8],
     ) -> Result<EstablishedUdpFlow, RouteError> {
+        // Capture the original L3/L4 destination before Fake-IP reverse-mapping replaces it with a
+        // domain so macOS `pcblist_n` can resolve the local owning process on `utun` UDP flows.
+        let orig_dst = target
+            .host
+            .as_ip()
+            .map(|ip| SocketAddr::new(ip, target.port));
         self.open_udp_flow(
             InboundSource::Tun,
             None,
             Some(src_addr),
-            None,
+            orig_dst,
             target,
             None,
             Some(first_datagram),
@@ -695,6 +723,22 @@ pub(crate) async fn wait_flag(rx: &mut watch::Receiver<bool>) {
             return;
         }
     }
+}
+
+/// Returns `true` when `target` is still a raw Fake-IP (`198.18.0.0/15`, `fd00:198:18::/48`) or
+/// an RFC 6052 NAT64-synthesized Fake-IPv4 (`64:ff9b::/96`) that failed reverse lookup and sniff.
+fn is_unresolved_fake_ip(target: &TargetAddr) -> bool {
+    if let Some(ip) = target.host.as_ip()
+        && is_fake_ip(ip)
+    {
+        return true;
+    }
+    if let Some(embedded_v4) = target.extract_nat64_ipv4()
+        && is_fake_ip(IpAddr::V4(embedded_v4))
+    {
+        return true;
+    }
+    false
 }
 
 const fn should_block_quic(mode: BlockQuicMode, is_direct: bool) -> bool {

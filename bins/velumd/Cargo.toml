@@ -32,3 +32,6 @@ velum-policy-group.workspace = true
 velum-rule-engine.workspace = true
 velum-sniff.workspace = true
 velum-utun-ffi.workspace = true
+
+[dev-dependencies]
+velum-helper = { path = "../velum-helper" }

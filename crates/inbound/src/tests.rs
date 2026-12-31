@@ -1782,6 +1782,136 @@ async fn socks5_normalizes_udp_domain_ip_and_rejects_port_zero() {
 }
 
 #[tokio::test]
+async fn tun_process_lookup_uses_original_dst_and_rejects_unmapped_fake_ip() {
+    let direct = Arc::new(EchoDialer::new("DIRECT"));
+    let proxy = Arc::new(EchoDialer::new("PROXY"));
+    let policies = MockPolicyMap::new(direct.clone()).with_policy(
+        "PROXY",
+        proxy.clone(),
+        vec!["PROXY".to_owned()],
+        true,
+    );
+
+    let fake_mapped_ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 42));
+    let fake_unmapped_v4 = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 99));
+    let fake_unmapped_v6 = IpAddr::V6("fd00:198:18::99".parse().expect("v6"));
+    let fake_unmapped_nat64 = IpAddr::V6("64:ff9b::198.18.0.99".parse().expect("nat64"));
+
+    let dns = MockDns::new().with_fake_ip(fake_mapped_ip, "app.example");
+    let rules = Arc::new(RouterEngine::new(Arc::new(
+        RouterSnapshot::from_rules_text(
+            "PROCESS-NAME,curl,PROXY\nFINAL,DIRECT\n",
+            &RuleResources::new(),
+            Arc::new(EmptyGeoAsn),
+        )
+        .expect("rules"),
+    )));
+    let tracker = Arc::new(FlowTracker::new());
+
+    let seen_lookups: Arc<Mutex<Vec<(TransportProtocol, SocketAddr, SocketAddr)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_lookups);
+    let process_lookup = Arc::new(
+        move |proto: TransportProtocol, src: SocketAddr, dst: SocketAddr| {
+            seen_clone.lock().expect("lock").push((proto, src, dst));
+            Some((4242u32, Arc::from("curl"), Arc::from("/usr/bin/curl")))
+        },
+    );
+
+    let router = InboundRouter::new(
+        rules,
+        Arc::new(dns),
+        Arc::new(policies),
+        Arc::clone(&tracker),
+        Some(process_lookup),
+        RouterConfig {
+            sniff_timeout: Duration::from_millis(50),
+            ..RouterConfig::default()
+        },
+    );
+
+    // 1. Mapped Fake-IP over TUN TCP must pass the original socket destination `(198.18.0.42:443)`
+    //    to `process_lookup` so `PROCESS-NAME,curl,PROXY` matches even after Fake-IP reverse-map.
+    let src_tcp = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10)), 51_000);
+    let dst_tcp = SocketAddr::new(fake_mapped_ip, 443);
+    let (mut cli_end, srv_end) = tokio::io::duplex(4096);
+    let router_arc = Arc::new(router);
+    let r_tcp = Arc::clone(&router_arc);
+    let tcp_task = tokio::spawn(async move {
+        r_tcp
+            .dispatch_tun_tcp(srv_end, src_tcp, TargetAddr::from_socket_addr(dst_tcp))
+            .await
+    });
+    cli_end.write_all(b"ping-tun-proc").await.expect("write");
+    let mut echoed = [0u8; 13];
+    cli_end.read_exact(&mut echoed).await.expect("read");
+    assert_eq!(&echoed, b"ping-tun-proc");
+    drop(cli_end);
+    tcp_task.await.expect("join").expect("dispatch_tun_tcp ok");
+
+    assert_eq!(proxy.recorded().len(), 1);
+    assert_eq!(
+        proxy.recorded()[0].0,
+        TargetAddr::from_domain("app.example", 443)
+    );
+    assert!(
+        seen_lookups
+            .lock()
+            .expect("lock")
+            .contains(&(TransportProtocol::Tcp, src_tcp, dst_tcp)),
+        "expected TCP process lookup with original Fake-IP destination"
+    );
+
+    // 2. Mapped Fake-IP over TUN UDP must also pass original destination to `process_lookup`.
+    let src_udp = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10)), 52_000);
+    let dst_udp = SocketAddr::new(fake_mapped_ip, 443);
+    let udp_flow = router_arc
+        .dispatch_tun_udp(src_udp, TargetAddr::from_socket_addr(dst_udp), b"udp-hello")
+        .await
+        .expect("dispatch_tun_udp ok");
+    assert_eq!(udp_flow.chain, vec!["PROXY".to_owned()]);
+    assert!(
+        seen_lookups
+            .lock()
+            .expect("lock")
+            .contains(&(TransportProtocol::Udp, src_udp, dst_udp)),
+        "expected UDP process lookup with original Fake-IP destination"
+    );
+    drop(udp_flow);
+
+    // 3. Unmapped stale Fake-IP (IPv4, IPv6, NAT64) with non-TLS bytes MUST be rejected rather
+    //    than dialed over DIRECT or any proxy.
+    let before_direct = direct.recorded().len();
+    let before_proxy = proxy.recorded().len();
+    for stale_ip in [fake_unmapped_v4, fake_unmapped_v6, fake_unmapped_nat64] {
+        let stale_target = TargetAddr::from_socket_addr(SocketAddr::new(stale_ip, 443));
+        let (mut c, s) = tokio::io::duplex(1024);
+        c.write_all(b"NOT-TLS-RAW-BYTES\r\n").await.expect("write");
+        let _ = c.shutdown().await;
+        let err = router_arc
+            .dispatch_tun_tcp(s, src_tcp, stale_target.clone())
+            .await
+            .expect_err("stale unmapped Fake-IP TCP must be rejected");
+        assert!(
+            matches!(err, RouteError::Rejected(ref msg) if msg.contains("Fake-IP")),
+            "unexpected TCP error for {stale_ip}: {err:?}"
+        );
+
+        let udp_err = router_arc
+            .dispatch_tun_udp(src_udp, stale_target, b"not-quic-bytes")
+            .await
+            .err()
+            .expect("stale unmapped Fake-IP UDP must be rejected");
+        assert!(
+            matches!(udp_err, RouteError::Rejected(ref msg) if msg.contains("Fake-IP")),
+            "unexpected UDP error for {stale_ip}: {udp_err:?}"
+        );
+    }
+    assert_eq!(direct.recorded().len(), before_direct);
+    assert_eq!(proxy.recorded().len(), before_proxy);
+}
+
+#[tokio::test]
 async fn mtproto_fake_tls_ee_enforces_padded_tag_cipher_echo_replay_order_and_record_limits() {
     let secret = MtProtoInboundSecret::fake_tls_ee([0x77; 16], "example.com").expect("ee");
 

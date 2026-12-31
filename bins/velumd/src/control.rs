@@ -24,14 +24,15 @@ use velum_core_types::{
     BoxFuture, DomainSource, InboundSource, SessionMeta, TargetAddr, TargetHost,
 };
 use velum_inbound::FlowSnapshot;
-use velum_platform_apple::HelperEngineClient;
 use velum_policy_group::{GroupKind, ProbeTarget, probe_tcp_http, probe_udp_dns};
 
 use crate::dns_builder::run_dns_probe;
 use crate::engine::{
-    DEFAULT_PROBE_HTTP_URL, DEFAULT_PROBE_UDP_TARGET, DaemonState, atomic_write_private_file,
-    parse_udp_probe_target, validate_profile_text, validated_default_utun_mtu,
+    CaptiveBypassError, DEFAULT_PROBE_HTTP_URL, DEFAULT_PROBE_UDP_TARGET, DaemonState,
+    atomic_write_private_file, parse_udp_probe_target, validate_profile_text,
+    validated_default_utun_mtu,
 };
+use crate::tun_bridge::EnhancedModeError;
 
 /// Default Fake-TLS cover domain used when regenerating an `ee` secret without an explicit
 /// `--cover-domain` override.
@@ -247,9 +248,11 @@ impl DaemonControlHandler {
             lockdown_state: telemetry.lockdown_state,
             primary_interface,
             utun_interface: telemetry.utun_interface,
-            utun_mtu: telemetry
-                .enhanced_mode_enabled
-                .then_some(validated_default_utun_mtu()),
+            utun_mtu: telemetry.utun_mtu.or_else(|| {
+                telemetry
+                    .enhanced_mode_enabled
+                    .then_some(validated_default_utun_mtu())
+            }),
             upload_bps,
             download_bps,
             sparkline_up_bps,
@@ -276,111 +279,55 @@ impl DaemonControlHandler {
     }
 
     async fn handle_set_system_proxy(&self, enabled: bool) -> ControlResponse {
-        let mut client = match HelperEngineClient::connect(&self.state.helper_engine_socket).await {
-            Ok(c) => c,
-            Err(err) => {
-                return error_resp(
-                    ControlErrorCode::Unavailable,
-                    format!("velum-helper engine socket unavailable: {err}"),
-                );
+        match self.state.set_system_proxy(enabled).await {
+            Ok(()) => ControlResponse::Ok,
+            Err(EnhancedModeError::Unavailable(msg)) => {
+                error_resp(ControlErrorCode::Unavailable, msg)
             }
-        };
-
-        let res = if enabled {
-            let bound = self.state.bound_addrs().await;
-            let skip_hosts = self
-                .state
-                .active_profile
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .profile
-                .general
-                .skip_proxy
-                .clone();
-            client
-                .set_system_proxy(
-                    bound.http.map(|a| a.port()),
-                    bound.socks5.map(|a| a.port()),
-                    skip_hosts,
-                )
-                .await
-        } else {
-            client.clear_system_proxy().await
-        };
-
-        match res {
-            Ok(()) => {
-                self.state
-                    .telemetry
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .system_proxy_enabled = enabled;
-                ControlResponse::Ok
-            }
-            Err(err) => error_resp(ControlErrorCode::Internal, err.to_string()),
+            Err(EnhancedModeError::Internal(msg)) => error_resp(ControlErrorCode::Internal, msg),
         }
     }
 
     async fn handle_set_enhanced_mode(&self, enabled: bool) -> ControlResponse {
-        let _ = enabled;
-        error_resp(
-            ControlErrorCode::Unavailable,
-            "Enhanced Mode (utun + netstack-utun) activates in Milestone 2 with root velum-helper"
-                .to_owned(),
-        )
+        if enabled {
+            match self.state.enable_enhanced_mode().await {
+                Ok(()) => ControlResponse::Ok,
+                Err(EnhancedModeError::Unavailable(msg)) => {
+                    error_resp(ControlErrorCode::Unavailable, msg)
+                }
+                Err(EnhancedModeError::Internal(msg)) => {
+                    error_resp(ControlErrorCode::Internal, msg)
+                }
+            }
+        } else {
+            match self.state.disable_enhanced_mode().await {
+                Ok(()) => ControlResponse::Ok,
+                Err(err) => error_resp(ControlErrorCode::Internal, err.to_string()),
+            }
+        }
     }
 
     async fn handle_set_lockdown(&self, enabled: bool) -> ControlResponse {
-        let mut client = match HelperEngineClient::connect(&self.state.helper_engine_socket).await {
-            Ok(c) => c,
-            Err(err) => {
-                return error_resp(
-                    ControlErrorCode::Unavailable,
-                    format!("velum-helper engine socket unavailable: {err}"),
-                );
+        match self.state.set_lockdown(enabled).await {
+            Ok(()) => ControlResponse::Ok,
+            Err(EnhancedModeError::Unavailable(msg)) => {
+                error_resp(ControlErrorCode::Unavailable, msg)
             }
-        };
-        let (include_local, ipv6_vif) = {
-            let guard = self
-                .state
-                .active_profile
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            (
-                guard.profile.general.include_local_networks,
-                guard.profile.general.ipv6_vif,
-            )
-        };
-        let res = if enabled {
-            client.arm_pf(true, include_local, ipv6_vif, None).await
-        } else {
-            client.disarm_pf().await
-        };
-        match res {
-            Ok(()) => {
-                let mut tel = self
-                    .state
-                    .telemetry
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner());
-                tel.pf_anchor_active = enabled;
-                tel.lockdown_state = if enabled {
-                    LockdownState::ArmedLockdown
-                } else {
-                    LockdownState::Disarmed
-                };
-                ControlResponse::Ok
-            }
-            Err(err) => error_resp(ControlErrorCode::Internal, err.to_string()),
+            Err(EnhancedModeError::Internal(msg)) => error_resp(ControlErrorCode::Internal, msg),
         }
     }
 
     async fn handle_captive_bypass(&self, duration_secs: u16) -> ControlResponse {
-        let _ = duration_secs;
-        error_resp(
-            ControlErrorCode::Unavailable,
-            "captive-portal bypass is serviced via velum-helper admin socket".to_owned(),
-        )
+        match self.state.trigger_captive_bypass(duration_secs).await {
+            Ok(()) => ControlResponse::Ok,
+            Err(CaptiveBypassError::Unavailable(msg)) => {
+                error_resp(ControlErrorCode::Unavailable, msg)
+            }
+            Err(CaptiveBypassError::InvalidRequest(msg)) => {
+                error_resp(ControlErrorCode::InvalidRequest, msg)
+            }
+            Err(CaptiveBypassError::Internal(msg)) => error_resp(ControlErrorCode::Internal, msg),
+        }
     }
 
     fn build_policies(&self) -> PoliciesSnapshot {
@@ -1032,6 +979,7 @@ struct OverviewTelemetryCopy {
     enhanced_mode_enabled: bool,
     lockdown_state: LockdownState,
     utun_interface: Option<String>,
+    utun_mtu: Option<u16>,
     pf_anchor_active: bool,
     tier1_dns_rtt_ms: Option<u64>,
     tier2_dns_rtt_ms: Option<u64>,
@@ -1044,6 +992,7 @@ impl crate::engine::RuntimeTelemetry {
             enhanced_mode_enabled: self.enhanced_mode_enabled,
             lockdown_state: self.lockdown_state,
             utun_interface: self.utun_interface.clone(),
+            utun_mtu: self.utun_mtu,
             pf_anchor_active: self.pf_anchor_active,
             tier1_dns_rtt_ms: self.tier1_dns_rtt_ms,
             tier2_dns_rtt_ms: self.tier2_dns_rtt_ms,
