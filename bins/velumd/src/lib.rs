@@ -15,6 +15,7 @@ pub mod tun_bridge;
 pub use cli::{Cli, ResolvedPaths};
 pub use control::RedactedLogLayer;
 pub use engine::{
-    BoundAddrs, CheckReport, EngineOptions, VelumRuntime, check_profile, validated_default_utun_mtu,
+    BoundAddrs, CheckReport, EngineOptions, VelumRuntime, check_profile, check_profile_with_dirs,
+    validated_default_utun_mtu,
 };
 pub use tun_bridge::DaemonTunDispatcher;

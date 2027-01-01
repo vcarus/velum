@@ -10,7 +10,7 @@ use clap::Parser as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use velum_control::RedactedLogBuffer;
-use velumd::{Cli, EngineOptions, RedactedLogLayer, VelumRuntime, check_profile};
+use velumd::{Cli, EngineOptions, RedactedLogLayer, VelumRuntime, check_profile_with_dirs};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -19,7 +19,8 @@ async fn main() -> Result<()> {
 
     if cli.check {
         let paths = cli.resolve_paths()?;
-        let report = check_profile(&paths.config_path)?;
+        let report =
+            check_profile_with_dirs(&paths.config_path, &paths.profile_dir, &paths.state_dir)?;
         for warning in &report.profile_warnings {
             eprintln!("warning: {warning}");
         }

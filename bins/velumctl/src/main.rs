@@ -16,10 +16,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use velum_config_surge::{
-    BuiltInPolicy, MtProtoSecret, ProfileDocument, ProxyConfig, ProxyGroupConfig,
-    SurgeImportOptions, VelumProfile, expand_inline_group_members, expand_surge_includes,
-    import_surge_profile_with_raw_toml_and_options, parse_sgmodule_meta, proxy_underlying_name,
-    tg_proxy_links,
+    BuiltInPolicy, MtProtoSecret, ProfileDocument, ProfileWarning, ProxyConfig, ProxyGroupConfig,
+    SgModuleInput, SurgeImportOptions, VelumProfile, WarningCode, expand_inline_group_members,
+    expand_surge_includes, import_surge_profile_with_raw_toml_and_options, parse_sgmodule_meta,
+    proxy_underlying_name, tg_proxy_links,
 };
 use velum_control::{
     ConfigMutation, ConnectionFilter, ControlClient, ControlRequest, ControlResponse,
@@ -762,10 +762,24 @@ fn cmd_check(path: &Path, json: bool) -> Result<()> {
         .with_context(|| format!("failed to read profile '{}'", path.display()))?;
     let doc = ProfileDocument::parse(&raw)
         .map_err(|err| anyhow!("CST parse error in '{}': {err}", path.display()))?;
-    let profile = doc
-        .compile()
+    let profile_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let state_dir = profile_dir.join(".velum-state");
+    let loaded_modules = load_offline_enabled_modules(profile_dir, &state_dir);
+    let module_inputs: Vec<SgModuleInput<'_>> = loaded_modules
+        .iter()
+        .map(|(id, content, args)| SgModuleInput {
+            id: id.as_str(),
+            content: content.as_str(),
+            arguments: args,
+        })
+        .collect();
+    let (mut profile, _module_reports) = doc
+        .compile_with_modules(&module_inputs)
         .map_err(|err| anyhow!("compile error in '{}': {err}", path.display()))?;
-    validate_offline_chains_and_groups(&profile)?;
+    validate_offline_chains_and_groups(&mut profile)?;
 
     if json {
         let view = velum_control::ProfileView::from_profile(&profile);
@@ -784,7 +798,7 @@ fn cmd_check(path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn validate_offline_chains_and_groups(profile: &VelumProfile) -> Result<()> {
+fn validate_offline_chains_and_groups(profile: &mut VelumProfile) -> Result<()> {
     let mut proxy_map: HashMap<&str, &ProxyConfig> = HashMap::new();
     for p in &profile.proxies {
         if proxy_map.insert(p.name.as_str(), &p.config).is_some() {
@@ -804,10 +818,20 @@ fn validate_offline_chains_and_groups(profile: &VelumProfile) -> Result<()> {
     }
 
     let builtins = ["DIRECT", "REJECT", "REJECT-TINYGIF", "REJECT-DROP"];
-    for (g_name, (g, members)) in &group_map {
+    let mut extra_warnings = Vec::new();
+    for g in &profile.proxy_groups {
+        let g_name = g.name.as_str();
+        let (_, members) = group_map.get(g_name).expect("group inserted");
         for inc in &g.include_other_groups {
             if !group_map.contains_key(inc.as_str()) {
-                bail!("group '{g_name}' includes unknown group '{inc}'");
+                extra_warnings.push(ProfileWarning::new(
+                    Some(g.line),
+                    Some("Proxy Group".to_owned()),
+                    WarningCode::UnknownProxyGroupOption,
+                    format!(
+                        "omitting undefined include-other-group '{inc}' from proxy group '{g_name}'"
+                    ),
+                ));
             }
         }
         for m in members {
@@ -815,7 +839,12 @@ fn validate_offline_chains_and_groups(profile: &VelumProfile) -> Result<()> {
                 || proxy_map.contains_key(m.as_str())
                 || group_map.contains_key(m.as_str());
             if !known {
-                bail!("group '{g_name}' references unknown member '{m}'");
+                extra_warnings.push(ProfileWarning::new(
+                    Some(g.line),
+                    Some("Proxy Group".to_owned()),
+                    WarningCode::UnknownProxyGroupOption,
+                    format!("omitting undefined member '{m}' from proxy group '{g_name}'"),
+                ));
             }
         }
     }
@@ -897,16 +926,21 @@ fn validate_offline_chains_and_groups(profile: &VelumProfile) -> Result<()> {
             }
             own_udp && outer_udp
         } else if let Some((&g_key, (grp, members))) = group_map.get_key_value(name) {
+            let builtins = ["DIRECT", "REJECT", "REJECT-TINYGIF", "REJECT-DROP"];
             let mut any_child = false;
             let mut any_udp = false;
             for dep in members.iter().chain(grp.include_other_groups.iter()) {
-                any_child = true;
                 let dep_udp = if let Some((&pk, _)) = proxy_map.get_key_value(dep.as_str()) {
+                    any_child = true;
                     visit_node(pk, proxy_map, group_map, color, udp_cap)?
                 } else if let Some((&gk, _)) = group_map.get_key_value(dep.as_str()) {
+                    any_child = true;
                     visit_node(gk, proxy_map, group_map, color, udp_cap)?
-                } else {
+                } else if builtins.iter().any(|b| dep.eq_ignore_ascii_case(b)) {
+                    any_child = true;
                     dep.eq_ignore_ascii_case("DIRECT")
+                } else {
+                    continue;
                 };
                 if dep_udp {
                     any_udp = true;
@@ -934,6 +968,7 @@ fn validate_offline_chains_and_groups(profile: &VelumProfile) -> Result<()> {
         let _ = visit_node(g_name, &proxy_map, &group_map, &mut color, &mut udp_cap)?;
     }
 
+    profile.warnings.extend(extra_warnings);
     Ok(())
 }
 
@@ -1067,11 +1102,8 @@ async fn cmd_import_surge(
     }
 
     if json {
-        let payload = serde_json::json!({
-            "converted_conf": converted_conf,
-            "report": report,
-            "installed_modules": installed_modules,
-        });
+        let payload =
+            build_import_surge_json_payload(out_path, &converted_conf, &report, &installed_modules);
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         for warning in &report.warnings {
@@ -1580,6 +1612,82 @@ fn derive_module_id(meta_name: Option<&str>, fallback_label: &str) -> String {
         return slug;
     }
     slugify_module_id(meta_name.unwrap_or(fallback_label))
+}
+
+fn build_import_surge_json_payload(
+    out_path: Option<&Path>,
+    converted_conf: &str,
+    report: &velum_config_surge::ImportReport,
+    installed_modules: &[String],
+) -> serde_json::Value {
+    // Omit raw `converted_conf` whenever `--out` writes to disk so credentials in the imported
+    // profile never print to JSON stdout (`V001`).
+    if let Some(dest) = out_path {
+        serde_json::json!({
+            "out_path": dest,
+            "report": report,
+            "installed_modules": installed_modules,
+        })
+    } else {
+        serde_json::json!({
+            "converted_conf": converted_conf,
+            "report": report,
+            "installed_modules": installed_modules,
+        })
+    }
+}
+
+fn load_offline_enabled_modules(
+    profile_dir: &Path,
+    state_dir: &Path,
+) -> Vec<(String, String, BTreeMap<String, String>)> {
+    let reg_path = state_dir.join("modules.json");
+    let Some(records) = std::fs::read(&reg_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|v| {
+            v.get("modules")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+        })
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in records {
+        let enabled = item
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !enabled {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let safe_id = !id.is_empty()
+            && !id.starts_with('.')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !safe_id {
+            continue;
+        }
+        let mod_path = profile_dir.join("modules").join(format!("{id}.sgmodule"));
+        let Ok(content) = std::fs::read_to_string(&mod_path) else {
+            continue;
+        };
+        let mut args = BTreeMap::new();
+        if let Some(obj) = item.get("arguments").and_then(serde_json::Value::as_object) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    args.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
+        out.push((id.to_owned(), content, args));
+    }
+    out
 }
 
 fn install_runtime_modules_offline(
@@ -2280,6 +2388,55 @@ app.local = 127.0.0.1
             std::fs::read_to_string(state_dir.join("modules.json")).expect("read modules.json");
         assert!(reg_text.contains("\"id\": \"my-overlay\""));
         assert!(reg_text.contains("\"enabled\": true"));
+
+        let loaded = load_offline_enabled_modules(&profile_dir, &state_dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0, "my-overlay");
+
+        let dummy_report = velum_config_surge::ImportReport::default();
+        let disk_json = build_import_surge_json_payload(
+            Some(Path::new("/tmp/default.conf")),
+            "SECRET_CONF_BODY",
+            &dummy_report,
+            &installed,
+        );
+        assert!(disk_json.get("converted_conf").is_none());
+        assert_eq!(
+            disk_json
+                .get("out_path")
+                .and_then(serde_json::Value::as_str),
+            Some("/tmp/default.conf")
+        );
+        let stdout_json =
+            build_import_surge_json_payload(None, "PUBLIC_SAMPLE", &dummy_report, &installed);
+        assert_eq!(
+            stdout_json
+                .get("converted_conf")
+                .and_then(serde_json::Value::as_str),
+            Some("PUBLIC_SAMPLE")
+        );
+
+        let retired_conf = "[Proxy]\n\
+            LiveA = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret\n\
+            [Proxy Group]\n\
+            Media = select, LiveA, RetiredGroup\n";
+        let mut compiled = ProfileDocument::parse(retired_conf)
+            .expect("parse")
+            .compile()
+            .expect("compile");
+        validate_offline_chains_and_groups(&mut compiled).expect("undefined group member warns");
+        assert!(compiled.warnings.iter().any(|w| {
+            w.code == WarningCode::UnknownProxyGroupOption && w.message.contains("RetiredGroup")
+        }));
+
+        let bad_underlying = "[Proxy]\n\
+            Edge = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret, underlying-proxy=MissingRelay\n";
+        let mut bad_compiled = ProfileDocument::parse(bad_underlying)
+            .expect("parse")
+            .compile()
+            .expect("compile");
+        assert!(validate_offline_chains_and_groups(&mut bad_compiled).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

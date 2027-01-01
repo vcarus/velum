@@ -34,7 +34,7 @@ use velum_rule_engine::{Phase1Result, RuleAction};
 use crate::dns_builder::run_dns_probe;
 use crate::engine::{
     CaptiveBypassError, DEFAULT_PROBE_HTTP_URL, DEFAULT_PROBE_UDP_TARGET, DaemonState,
-    atomic_write_private_file, parse_udp_probe_spec, validate_profile_text,
+    atomic_write_private_file, parse_udp_probe_spec, validate_profile_text_with_modules,
     validated_default_utun_mtu,
 };
 use crate::modules::{
@@ -809,7 +809,11 @@ impl DaemonControlHandler {
         // Run full CST + semantic + proxy chain + group DAG + rule validation BEFORE acquiring
         // `reload_lock` or overwriting the on-disk `.conf` so invalid edits never stall or corrupt
         // the saved profile (V001).
-        if let Err(err) = validate_profile_text(&content) {
+        if let Err(err) = validate_profile_text_with_modules(
+            &content,
+            &self.state.profile_dir,
+            &self.state.state_dir,
+        ) {
             return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
         }
         let _reload_guard = self.state.reload_lock.lock().await;
@@ -885,7 +889,11 @@ impl DaemonControlHandler {
             return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
         }
         let serialized = working_doc.to_string();
-        if let Err(err) = validate_profile_text(&serialized) {
+        if let Err(err) = validate_profile_text_with_modules(
+            &serialized,
+            &self.state.profile_dir,
+            &self.state.state_dir,
+        ) {
             return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
         }
         if let Err(err) = backup_profile_prev(&path) {
@@ -1718,7 +1726,11 @@ impl DaemonControlHandler {
             Ok(text) => text,
             Err(err) => return error_resp(ControlErrorCode::Internal, err.to_string()),
         };
-        if let Err(err) = validate_profile_text(&prev_content) {
+        if let Err(err) = validate_profile_text_with_modules(
+            &prev_content,
+            &self.state.profile_dir,
+            &self.state.state_dir,
+        ) {
             return error_resp(
                 ControlErrorCode::InvalidRequest,
                 format!("rollback backup failed validation: {err}"),

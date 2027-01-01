@@ -20,7 +20,7 @@ use velum_config_surge::{
     IpVersionPref as CfgIpVersionPref, MlDsaAlgorithm as CfgMlDsaAlgorithm, NamedProxy,
     ProfileDocument, ProfileWarning, ProxyConfig, ProxyGroupKind, SgModuleInput,
     SgModuleOverlayReport, ShadowsocksCipher as CfgSsCipher, UdpUnsupportedBehaviour, VelumProfile,
-    compute_policy_priority_multiplier, expand_inline_group_members,
+    WarningCode, compute_policy_priority_multiplier, expand_inline_group_members,
 };
 use velum_control::{
     ExternalResourceKind, ExternalResourceStatus, LockdownState, RedactedLogBuffer, redact_secrets,
@@ -162,34 +162,89 @@ pub struct CheckReport {
     pub chain_warnings: Vec<ChainWarning>,
 }
 
-/// Validates a profile file offline (CST parse, semantic compile, proxy chain DAG, policy group
-/// DAG, and rule snapshot parse) without binding any sockets (V001).
+/// Validates a profile file offline (CST parse, semantic compile with any enabled sibling runtime
+/// `.sgmodule` overlays, proxy chain DAG, policy group DAG, and rule snapshot parse) without
+/// binding any sockets (V001, V003).
 pub fn check_profile(path: &Path) -> Result<CheckReport> {
+    let profile_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let state_dir = profile_dir.join(".velum-state");
+    check_profile_with_dirs(path, profile_dir, &state_dir)
+}
+
+/// Validates a profile file offline against explicit `profile_dir` and `state_dir` runtime
+/// `.sgmodule` overlay directories without binding any sockets (V001, V003).
+pub fn check_profile_with_dirs(
+    path: &Path,
+    profile_dir: &Path,
+    state_dir: &Path,
+) -> Result<CheckReport> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read profile '{}'", path.display()))?;
-    validate_profile_text(&raw)
+    validate_profile_text_with_modules(&raw, profile_dir, state_dir)
         .with_context(|| format!("profile validation failed for '{}'", path.display()))
 }
 
-/// Validates raw profile text end-to-end (CST parse, semantic compile, proxy chain DAG, policy
-/// group DAG, and rule snapshot parse) before writing to disk or reloading live state (V001).
+/// Validates raw profile text end-to-end with any enabled runtime `.sgmodule` overlays under
+/// `profile_dir` and `state_dir` before writing to disk or reloading live state (V001, V003).
+pub(crate) fn validate_profile_text_with_modules(
+    raw: &str,
+    profile_dir: &Path,
+    state_dir: &Path,
+) -> Result<CheckReport> {
+    let loaded_modules = load_enabled_modules(profile_dir, state_dir);
+    let module_inputs: Vec<SgModuleInput<'_>> = loaded_modules
+        .iter()
+        .map(|m| SgModuleInput {
+            id: m.record.id.as_str(),
+            content: m.content.as_str(),
+            arguments: &m.record.arguments,
+        })
+        .collect();
+    validate_profile_text_and_inputs(raw, &module_inputs)
+}
+
+/// Validates raw profile text end-to-end without runtime `.sgmodule` overlays (V001).
+#[allow(dead_code)]
 pub(crate) fn validate_profile_text(raw: &str) -> Result<CheckReport> {
+    validate_profile_text_and_inputs(raw, &[])
+}
+
+fn validate_profile_text_and_inputs(
+    raw: &str,
+    module_inputs: &[SgModuleInput<'_>],
+) -> Result<CheckReport> {
     let doc = ProfileDocument::parse(raw).map_err(|err| anyhow!("failed to parse CST: {err}"))?;
-    let profile = doc
-        .compile()
+    let (mut profile, module_reports) = doc
+        .compile_with_modules(module_inputs)
         .map_err(|err| anyhow!("failed to compile profile: {err}"))?;
 
     let specs = build_chain_specs(&profile, &HashMap::new())?;
     let plan = validate_and_plan_chains(&specs)
         .map_err(|err| anyhow!("proxy chain validation failed: {err}"))?;
 
-    // Validate policy group references and acyclicity using dummy leaf names.
-    validate_group_dag(&profile, &plan.nodes)?;
+    // Validate policy group references and acyclicity using dummy leaf names, collecting non-fatal
+    // warnings for retired/undefined static group members matching Surge 6.13 semantics.
+    let group_warnings = validate_group_dag(&profile, &plan.nodes)?;
+    profile.warnings.extend(group_warnings);
 
-    // Validate rules syntax against rule-engine.
+    // Validate rules syntax (including enabled `.sgmodule` rule overlays) against rule-engine.
     let rules_text = extract_active_rules_text(&doc);
-    let _snapshot = RouterSnapshot::from_rules_text(
+    let module_rule_entries: Vec<(String, String)> = module_reports
+        .iter()
+        .filter(|r| r.applied)
+        .flat_map(|r| {
+            r.rule_lines
+                .iter()
+                .map(move |line| (r.id.clone(), line.clone()))
+        })
+        .collect();
+    let _snapshot = build_router_snapshot_with_overlays(
+        &[],
         &rules_text,
+        &module_rule_entries,
         &velum_rule_engine::RuleResources::new(),
         Arc::new(velum_rule_engine::EmptyGeoAsn),
     )
@@ -3338,11 +3393,6 @@ fn build_chain_specs(
                 outer_overhead.saturating_add(proto.own_mtu_overhead()),
             )
         } else if let Some((grp, members)) = group_map.get(name) {
-            for inc in &grp.include_other_groups {
-                if !group_map.contains_key(inc.as_str()) {
-                    bail!("proxy group '{name}' includes unknown group '{inc}'");
-                }
-            }
             let mut any_child = false;
             let mut any_udp = false;
             let mut max_overhead = 0u16;
@@ -3354,7 +3404,7 @@ fn build_chain_specs(
                     || proxy_map.contains_key(dep.as_str())
                     || group_map.contains_key(dep.as_str());
                 if !known {
-                    bail!("proxy group '{name}' references unknown member '{dep}'");
+                    continue;
                 }
                 any_child = true;
                 let (c_udp, c_overhead) =
@@ -3428,10 +3478,16 @@ fn build_chain_specs(
     Ok(specs)
 }
 
+fn canonical_builtin_policy_name(name: &str) -> Option<&'static str> {
+    ["DIRECT", "REJECT", "REJECT-TINYGIF", "REJECT-DROP"]
+        .into_iter()
+        .find(|&builtin| name.eq_ignore_ascii_case(builtin))
+}
+
 fn validate_group_dag(
     profile: &VelumProfile,
     planned_proxies: &HashMap<String, PlannedProxy>,
-) -> Result<()> {
+) -> Result<Vec<ProfileWarning>> {
     let group_names: HashSet<&str> = profile
         .proxy_groups
         .iter()
@@ -3450,21 +3506,54 @@ fn validate_group_dag(
         }
     }
 
+    let mut warnings = Vec::new();
     let mut specs = Vec::new();
     for grp in &profile.proxy_groups {
-        let mut members = expand_inline_group_members(grp, &profile.proxies);
-        // Subscription-only groups without static members are allowed during offline `--check`
-        // because remote `policy-path` nodes are loaded at runtime; inject a fail-closed
-        // placeholder so other groups referencing this group still validate cleanly.
-        if members.is_empty() && grp.include_other_groups.is_empty() && !grp.policy_paths.is_empty()
-        {
+        let raw_members = expand_inline_group_members(grp, &profile.proxies);
+        let mut members = Vec::with_capacity(raw_members.len());
+        for m in raw_members {
+            if leaf_names.contains(m.as_str()) || group_names.contains(m.as_str()) {
+                members.push(m);
+            } else if let Some(canon) = canonical_builtin_policy_name(&m) {
+                members.push(canon.to_owned());
+            } else {
+                warnings.push(ProfileWarning::new(
+                    Some(grp.line),
+                    Some("Proxy Group".to_owned()),
+                    WarningCode::UnknownProxyGroupOption,
+                    format!(
+                        "omitting undefined member '{m}' from proxy group '{}'",
+                        grp.name
+                    ),
+                ));
+            }
+        }
+        let mut include_other_groups = Vec::with_capacity(grp.include_other_groups.len());
+        for inc in &grp.include_other_groups {
+            if group_names.contains(inc.as_str()) {
+                include_other_groups.push(inc.clone());
+            } else {
+                warnings.push(ProfileWarning::new(
+                    Some(grp.line),
+                    Some("Proxy Group".to_owned()),
+                    WarningCode::UnknownProxyGroupOption,
+                    format!(
+                        "omitting undefined include-other-group '{inc}' from proxy group '{}'",
+                        grp.name
+                    ),
+                ));
+            }
+        }
+        // Subscription-only groups without static members or groups whose members were all retired
+        // fall back fail-closed to REJECT so other referencing groups still validate cleanly.
+        if members.is_empty() && include_other_groups.is_empty() {
             members.push("REJECT".to_owned());
         }
         specs.push(GroupSpec {
             name: grp.name.clone(),
             kind: map_group_kind(grp.kind),
             members,
-            include_other_groups: grp.include_other_groups.clone(),
+            include_other_groups,
             smart_config: None,
             member_priorities: HashMap::new(),
             priority_resolver: None,
@@ -3478,7 +3567,7 @@ fn validate_group_dag(
 
     let _ = PolicyRegistry::build(leaves, specs, &BTreeMap::new())
         .map_err(|err| anyhow!("proxy group validation failed: {err}"))?;
-    Ok(())
+    Ok(warnings)
 }
 
 type BuiltOutbounds = (
@@ -3723,11 +3812,13 @@ fn build_policy_registry(
     persisted_selections: &BTreeMap<String, String>,
 ) -> Result<Arc<PolicyRegistry>> {
     let mut leaves = Vec::new();
+    let mut known_leaf_names = HashSet::new();
     for name in outbound_registry.names() {
         if group_names.contains(&name) {
             continue;
         }
         if let Some(dialer) = outbound_registry.get(&name) {
+            known_leaf_names.insert(name);
             leaves.push(dialer);
         }
     }
@@ -3743,17 +3834,46 @@ fn build_policy_registry(
 
     let mut specs = Vec::with_capacity(profile.proxy_groups.len());
     for grp in &profile.proxy_groups {
-        let mut members = expand_inline_group_members(grp, &profile.proxies);
+        let mut raw_members = expand_inline_group_members(grp, &profile.proxies);
         if let Some(sub_nodes) = loaded_ext.group_subscription_proxies.get(&grp.name) {
             for node in sub_nodes {
-                if !members.contains(&node.name) {
-                    members.push(node.name.clone());
+                if !raw_members.contains(&node.name) {
+                    raw_members.push(node.name.clone());
                 }
             }
         }
-        // If a subscription group has zero cached members on an offline first boot, fall back to
-        // REJECT (fail-closed, never DIRECT) so startup still succeeds until the user refreshes.
-        if members.is_empty() && grp.include_other_groups.is_empty() {
+        let mut members = Vec::with_capacity(raw_members.len());
+        for m in raw_members {
+            if known_leaf_names.contains(m.as_str()) || group_names.contains(m.as_str()) {
+                members.push(m);
+            } else if let Some(canon) = canonical_builtin_policy_name(&m)
+                && (known_leaf_names.contains(canon) || group_names.contains(canon))
+            {
+                members.push(canon.to_owned());
+            } else {
+                warn!(
+                    group = %grp.name,
+                    member = %m,
+                    "omitting undefined member from proxy group"
+                );
+            }
+        }
+        let mut include_other_groups = Vec::with_capacity(grp.include_other_groups.len());
+        for inc in &grp.include_other_groups {
+            if group_names.contains(inc.as_str()) {
+                include_other_groups.push(inc.clone());
+            } else {
+                warn!(
+                    group = %grp.name,
+                    include_other_group = %inc,
+                    "omitting undefined include-other-group from proxy group"
+                );
+            }
+        }
+        // If a subscription group has zero cached members on an offline first boot (or all static
+        // members were retired), fall back to REJECT (fail-closed, never DIRECT) so startup still
+        // succeeds cleanly.
+        if members.is_empty() && include_other_groups.is_empty() {
             warn!(
                 group = %grp.name,
                 "proxy group has no resolved members yet; using fail-closed REJECT placeholder"
@@ -3783,7 +3903,7 @@ fn build_policy_registry(
                 && !m.eq_ignore_ascii_case("REJECT")
                 && !m.eq_ignore_ascii_case("REJECT-TINYGIF")
                 && !m.eq_ignore_ascii_case("REJECT-DROP")
-        }) || !grp.include_other_groups.is_empty();
+        }) || !include_other_groups.is_empty();
         let recovery_probe = if grp.kind == ProxyGroupKind::Smart && has_real_member {
             let url = grp
                 .test_url
@@ -3800,7 +3920,7 @@ fn build_policy_registry(
             name: grp.name.clone(),
             kind: map_group_kind(grp.kind),
             members,
-            include_other_groups: grp.include_other_groups.clone(),
+            include_other_groups,
             smart_config,
             member_priorities: HashMap::new(),
             priority_resolver,
@@ -4023,5 +4143,33 @@ mod tests {
                 eih_count: 2,
             }
         );
+    }
+
+    #[test]
+    fn validate_profile_omits_undefined_group_members_with_warning_but_rejects_bad_underlying() {
+        let conf = "[Proxy]\n\
+            LiveA = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret\n\n\
+            [Proxy Group]\n\
+            # RetiredGroup = select, LiveA\n\
+            Media = select, LiveA, RetiredGroup, DIRECT\n\
+            OnlyRetired = select, GhostNode, include-other-group=GhostGroup\n\n\
+            [Rule]\n\
+            FINAL,Media\n";
+        let report = validate_profile_text(conf).expect("retired group member warns and succeeds");
+        assert_eq!(report.proxy_count, 1);
+        assert_eq!(report.group_count, 2);
+        assert!(report.profile_warnings.iter().any(|w| {
+            w.code == WarningCode::UnknownProxyGroupOption && w.message.contains("RetiredGroup")
+        }));
+        assert!(report.profile_warnings.iter().any(|w| {
+            w.code == WarningCode::UnknownProxyGroupOption && w.message.contains("GhostNode")
+        }));
+        assert!(report.profile_warnings.iter().any(|w| {
+            w.code == WarningCode::UnknownProxyGroupOption && w.message.contains("GhostGroup")
+        }));
+
+        let bad_underlying = "[Proxy]\n\
+            Edge = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret, underlying-proxy=MissingRelay\n";
+        assert!(validate_profile_text(bad_underlying).is_err());
     }
 }
