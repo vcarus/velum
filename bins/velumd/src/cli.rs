@@ -12,7 +12,8 @@ use velum_platform_apple::HELPER_ENGINE_SOCKET;
 #[derive(Debug, Clone, Parser)]
 #[command(name = "velumd", version, about = "Velum proxy engine daemon")]
 pub struct Cli {
-    /// Path to the active `.conf` profile (required unless `--profile-dir` provides `default.conf`).
+    /// Path to the active `.conf` profile (required unless `--profile-dir` supplies
+    /// `default.conf`).
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
@@ -38,6 +39,10 @@ pub struct Cli {
     /// integration testing (for example `127.0.0.1:5353` or `127.0.0.1:0`).
     #[arg(long, value_name = "SOCKET_ADDR")]
     pub dns_listen: Option<SocketAddr>,
+
+    /// Optional Enhanced Mode `utun` MTU override (`1280..=16384`, defaults to `4064`).
+    #[arg(long, value_name = "MTU")]
+    pub utun_mtu: Option<u16>,
 
     /// Validate `--config` (CST parse, semantic compile, proxy chain and group DAGs), print any
     /// warnings, and exit without binding sockets.

@@ -382,6 +382,7 @@ async fn engine_enforces_canaries_pre_matching_hosts_https_svcb_and_ipv6_off() {
         ipv6: false,
         ipv6_vif: false,
         suppress_canaries: true,
+        exclude_simple_hostnames: false,
         fake_ip_capacity: 1024,
         always_real_ip: vec!["*.example.org".into(), "captive.example.net".into()],
         hosts: vec![
@@ -397,6 +398,7 @@ async fn engine_enforces_canaries_pre_matching_hosts_https_svcb_and_ipv6_off() {
                 vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))],
             ),
         ],
+        host_rules: Vec::new(),
         pre_match_reject: Some(Arc::new(|d| d == "ads.example.com")),
         tier1_upstream: Some(tier1.clone()),
         tier2_upstream: Some(tier2.clone()),
@@ -521,9 +523,11 @@ async fn engine_ipv6_vif_parity_and_zero_tier1_leak_when_tier2_unconfigured() {
         ipv6: true,
         ipv6_vif: true,
         suppress_canaries: true,
+        exclude_simple_hostnames: false,
         fake_ip_capacity: 1024,
         always_real_ip: vec!["direct.example.org".into()],
         hosts: Vec::new(),
+        host_rules: Vec::new(),
         pre_match_reject: None,
         tier1_upstream: Some(tier1.clone()),
         tier2_upstream: None,
@@ -1750,4 +1754,165 @@ fn model_check_fakeip_pool_lru_and_bijection_conservation() {
     // Complete reachable closure for capacity=3 over 4 domains is 1 + 4 + 24 + 144 = 173 states.
     assert_eq!(visited.len(), 173);
     assert!(transitions > 2000);
+}
+
+#[tokio::test]
+async fn host_aliases_custom_upstreams_and_exclude_simple_hostnames_bypass_fake_ip() {
+    let tier1 = Arc::new(CountingMockUpstream::new(
+        Ipv4Addr::new(192, 0, 2, 10),
+        "2001:db8::10".parse().expect("v6"),
+        b"t1",
+    ));
+    let corp_upstream = Arc::new(CountingMockUpstream::new(
+        Ipv4Addr::new(198, 51, 100, 77),
+        "2001:db8::77".parse().expect("v6"),
+        b"corp",
+    ));
+
+    let engine = DnsEngine::new(DnsEngineConfig {
+        ipv6: false,
+        ipv6_vif: false,
+        suppress_canaries: true,
+        exclude_simple_hostnames: true,
+        fake_ip_capacity: 128,
+        always_real_ip: vec!["real-target.example.org".into()],
+        hosts: vec![(
+            "etc.example.com".into(),
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8))],
+        )],
+        host_rules: vec![
+            (
+                "etc.example.com".into(),
+                crate::HostRuleTarget::Ips(vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))]),
+            ),
+            (
+                "alias.example.com".into(),
+                crate::HostRuleTarget::Alias("target.example.com".into()),
+            ),
+            (
+                "target.example.com".into(),
+                crate::HostRuleTarget::Ips(vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44))]),
+            ),
+            (
+                "alias-t1.example.com".into(),
+                crate::HostRuleTarget::Alias("real-target.example.org".into()),
+            ),
+            (
+                "alias-foreign.example.com".into(),
+                crate::HostRuleTarget::Alias("foreign.example.org".into()),
+            ),
+            (
+                "alias-canary.example.com".into(),
+                crate::HostRuleTarget::Alias("use-application-dns.net".into()),
+            ),
+            (
+                "alias-blocked.example.com".into(),
+                crate::HostRuleTarget::Alias("ads.blocked.org".into()),
+            ),
+            (
+                "loop-a.example.com".into(),
+                crate::HostRuleTarget::Alias("loop-b.example.com".into()),
+            ),
+            (
+                "loop-b.example.com".into(),
+                crate::HostRuleTarget::Alias("loop-a.example.com".into()),
+            ),
+            (
+                "*.corp.example.com".into(),
+                crate::HostRuleTarget::Upstream(corp_upstream.clone()),
+            ),
+        ],
+        pre_match_reject: Some(Arc::new(|d: &str| d == "ads.blocked.org")),
+        tier1_upstream: Some(tier1.clone()),
+        tier2_upstream: None,
+    });
+
+    // 1. `[Host]` rule takes precedence over `/etc/hosts` entry for same hostname.
+    let resp_prec = run_query(&engine, 101, "etc.example.com", RecordType::A).await;
+    assert_eq!(
+        resp_prec.extract_ips(),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))]
+    );
+
+    // 2. Alias -> static IP returns CNAME + A without Fake-IP.
+    let resp_alias = run_query(&engine, 102, "alias.example.com", RecordType::A).await;
+    assert_eq!(resp_alias.header.rcode, ResponseCode::NoError);
+    assert!(
+        resp_alias
+            .answers
+            .iter()
+            .any(|r| r.rtype == RecordType::Cname)
+    );
+    assert_eq!(
+        resp_alias.extract_ips(),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44))]
+    );
+    assert_eq!(
+        engine
+            .resolve_ips("alias.example.com", DnsTier::DirectTier1)
+            .await
+            .expect("resolve alias"),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44))]
+    );
+
+    // 3. Alias -> always-real-ip target resolves via Tier-1, while alias -> foreign target
+    //    synthesizes CNAME + Fake-IP without leaking to Tier-1, canary returns NXDOMAIN, and
+    //    pre-matching reject target returns REFUSED ([H4]).
+    let t1_before_foreign = tier1.calls.load(Ordering::SeqCst);
+    let resp_foreign = run_query(&engine, 1030, "alias-foreign.example.com", RecordType::A).await;
+    assert_eq!(resp_foreign.header.rcode, ResponseCode::NoError);
+    assert!(
+        resp_foreign
+            .answers
+            .iter()
+            .any(|r| r.rtype == RecordType::Cname)
+    );
+    let foreign_ips = resp_foreign.extract_ips();
+    assert_eq!(foreign_ips.len(), 1);
+    assert!(is_fake_ip(foreign_ips[0]));
+    assert_eq!(
+        engine.lookup_fake_ip(foreign_ips[0]).as_deref(),
+        Some("foreign.example.org")
+    );
+    assert_eq!(tier1.calls.load(Ordering::SeqCst), t1_before_foreign);
+
+    let resp_canary = run_query(&engine, 1031, "alias-canary.example.com", RecordType::A).await;
+    assert_eq!(resp_canary.header.rcode, ResponseCode::NxDomain);
+    let resp_blocked = run_query(&engine, 1032, "alias-blocked.example.com", RecordType::A).await;
+    assert_eq!(resp_blocked.header.rcode, ResponseCode::Refused);
+    assert_eq!(tier1.calls.load(Ordering::SeqCst), t1_before_foreign);
+
+    let resp_t1 = run_query(&engine, 103, "alias-t1.example.com", RecordType::A).await;
+    assert_eq!(
+        resp_t1.extract_ips(),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))]
+    );
+
+    // 4. Cyclic alias terminates safely with SERVFAIL.
+    let resp_loop = run_query(&engine, 104, "loop-a.example.com", RecordType::A).await;
+    assert_eq!(resp_loop.header.rcode, ResponseCode::ServFail);
+
+    // 5. Wildcard `server:<dns>` routes to dedicated upstream bypassing Fake-IP.
+    let resp_corp = run_query(&engine, 105, "git.corp.example.com", RecordType::A).await;
+    assert_eq!(
+        resp_corp.extract_ips(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]
+    );
+    assert_eq!(
+        engine
+            .resolve_ips("git.corp.example.com", DnsTier::DirectTier1)
+            .await
+            .expect("resolve corp"),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]
+    );
+
+    // 6. `exclude-simple-hostnames = true` bypasses Fake-IP for single-label hostnames while
+    //    multi-label domains still receive Fake-IPs.
+    let resp_simple = run_query(&engine, 106, "intranet", RecordType::A).await;
+    assert_eq!(
+        resp_simple.extract_ips(),
+        vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))]
+    );
+    let resp_fqdn = run_query(&engine, 107, "regular.example.com", RecordType::A).await;
+    assert!(is_fake_ip(resp_fqdn.extract_ips()[0]));
 }

@@ -23,9 +23,9 @@ pub use schema::{
     ConfigMutation, ConnectionFilter, ConnectionSnapshot, ControlErrorCode, ControlRequest,
     ControlResponse, DiagnosticsBundle, DnsProbeResult, DryRunRuleResult, ExternalResourceKind,
     ExternalResourceStatus, GeneralView, GroupMemberStatus, LatencyProbeResult, LockdownState,
-    OverviewSnapshot, PoliciesSnapshot, PolicyCard, ProfileInfo, ProfileView, ProxyGroupCard,
-    ProxyGroupView, ProxyView, SurgeImportPreview, TelegramLinksResponse, TrafficTotals,
-    apply_config_mutations,
+    ModuleView, OverviewSnapshot, PoliciesSnapshot, PolicyCard, ProfileInfo, ProfileView,
+    ProxyGroupCard, ProxyGroupView, ProxyView, SurgeImportPreview, TelegramLinksResponse,
+    TrafficTotals, apply_config_mutations,
 };
 pub use server::serve_control_stream;
 #[cfg(unix)]

@@ -66,7 +66,8 @@ impl ParsedUrl {
             (Scheme::Http, after)
         } else {
             return Err(FetchError::InvalidUrl(format!(
-                "unsupported or missing scheme in {raw}"
+                "unsupported or missing scheme in {}",
+                redact_fetch_url(trimmed)
             )));
         };
 
@@ -130,8 +131,8 @@ impl ParsedUrl {
 
         if self.scheme == Scheme::Https && next.scheme == Scheme::Http {
             return Err(FetchError::SchemeDowngrade {
-                from: self.as_url_string(),
-                to: next.as_url_string(),
+                from: self.redacted_url_string(),
+                to: next.redacted_url_string(),
             });
         }
         Ok(next)
@@ -183,6 +184,37 @@ impl ParsedUrl {
             self.path_and_query
         )
     }
+
+    /// Formats a secret-scrubbed URL (`scheme://host[:port]/[REDACTED]`) safe for logs and errors
+    /// (V001).
+    #[must_use]
+    pub fn redacted_url_string(&self) -> String {
+        format!(
+            "{}://{}/[REDACTED]",
+            self.scheme.as_str(),
+            self.host_header()
+        )
+    }
+}
+
+/// Redacts sensitive path, query, fragment, and userinfo tokens from a raw URL string for error
+/// messages and logs (V001).
+#[must_use]
+pub(crate) fn redact_fetch_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(scheme_pos) = trimmed.find("://") else {
+        return "[REDACTED_URL]".to_owned();
+    };
+    let scheme = &trimmed[..scheme_pos + 3];
+    let after_scheme = &trimmed[scheme_pos + 3..];
+    let authority = after_scheme
+        .find(['/', '?', '#'])
+        .map_or(after_scheme, |idx| &after_scheme[..idx]);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if host.is_empty() {
+        return "[REDACTED_URL]".to_owned();
+    }
+    format!("{scheme}{host}/[REDACTED]")
 }
 
 fn strip_ascii_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {

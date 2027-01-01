@@ -16,10 +16,11 @@ The `[General]` section configures local inbound listeners, Enhanced Mode routin
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `http-listen` | `SocketAddr` (CSV; first used) | none | Local HTTP proxy listener (for example `127.0.0.1:6152`). |
-| `socks5-listen` | `SocketAddr` (CSV; first used) | none | Local SOCKS5 proxy listener (for example `127.0.0.1:6153`). |
+| `http-listen` | `SocketAddr` (CSV; all unique addresses bound) | none | Local HTTP proxy listener(s) (for example `127.0.0.1:6152, 127.0.0.1:6162`). |
+| `socks5-listen` | `SocketAddr` (CSV; all unique addresses bound) | none | Local SOCKS5 proxy listener(s) (for example `127.0.0.1:1080, 127.0.0.1:1089`). |
 | `mtproto-listen` | `SocketAddr` | none | Local Telegram MTProto inbound listener (for example `127.0.0.1:6154`). |
 | `mtproto-secret` | hex or base64url secret | none | Telegram MTProto secret (`Standard`, `dd`, or `ee` Fake-TLS); required together with `mtproto-listen`. |
+| `mtproto-ipv6` | boolean | inherits `ipv6` | Optional IPv6 toggle dedicated to the local Telegram MTProto inbound. |
 | `allow-wifi-access` | boolean | `false` | Permits LAN peers to connect to local inbound listeners when set to `true`. |
 | `ipv6` | boolean | `false` | Enables underlay IPv6 outbound resolution and connectivity. |
 | `ipv6-vif` | boolean | `false` | Assigns IPv6 Fake-IP (`fd00:198:18::/48`) and IPv6 routes (`::/1`, `8000::/1`) to the virtual `utun` interface. |
@@ -78,6 +79,7 @@ The `bauta` proxy type runs `volto::client::InProcessClient` inside `velumd` ove
 | `fec-burst-mb` | Optional with `fec=true` | `1..=16` | FEC token-bucket burst limit in megabytes; rejected when `fec = false`. |
 | `fec-rate-mbps` | Optional with `fec=true` | `1..=32` | FEC token-bucket refill cap in megabits per second; rejected when `fec = false`. |
 | `initial-rtt-ms` | Optional | `10..=10000` | Initial QUIC RTT estimate in milliseconds. |
+| `datapath` | Optional | `auto`, `network-framework`, `socket` | Direct OS UDP datapath selector (`auto` uses `network-framework` on Apple and `socket` elsewhere). |
 | `ip-version` | Optional | `dual`, `v4-only`, `v6-only`, `prefer-v4`, `prefer-v6` | Address family preference when dialing the server (default `dual`). |
 | `underlying-proxy` | Optional | policy name | Routes this outbound's QUIC UDP packets through another UDP-capable proxy. |
 
@@ -125,8 +127,10 @@ backup-masque = masque, edge.example.com, 443, username=alice, password=REPLACE_
 | Option | Type | Description |
 |---|---|---|
 | `policy-path` | URL | External subscription URL providing additional proxy definitions (repeatable; redacted in logs and `Debug` output). |
-| `policy-regex-filter` | regex | Regular expression filtering imported members from `policy-path`. |
+| `policy-regex-filter` | regex | Regular expression filtering imported members from `policy-path` and `include-all-proxies`. |
+| `include-all-proxies` | boolean (default `false`) | Includes all non-built-in `[Proxy]` entries (filtered by `policy-regex-filter` when set). |
 | `include-other-group` | CSV of group names | Includes members from one or more other defined proxy groups. |
+| `update-interval` | integer seconds (default `43200`) | Periodic conditional refresh interval for `policy-path` subscriptions. |
 | `hidden` | boolean (default `false`) | Hides the group from the primary Menu Bar quick switcher. |
 | `url` | URL | Group-specific latency probe URL overriding `[General]` `proxy-test-url`. |
 | `interval` | integer seconds | Periodic background probe interval for group members. |
@@ -158,6 +162,7 @@ When `use-local-host-item-for-proxy = false` (the default), `[Host]` overrides a
 | `DOMAIN` | `DOMAIN,example.com,PROXY` | Exact domain match indexed in the arena byte-trie. |
 | `DOMAIN-SUFFIX` | `DOMAIN-SUFFIX,example.com,PROXY` | Suffix domain match indexed in the arena byte-trie. |
 | `DOMAIN-KEYWORD` | `DOMAIN-KEYWORD,cdn,PROXY` | Case-insensitive domain substring match. |
+| `DOMAIN-WILDCARD` | `DOMAIN-WILDCARD,*.cdn?.example.com,PROXY` | Case-insensitive linear-time glob domain match (`*` matches 0+ characters, `?` matches 1 character). |
 | `DOMAIN-SET` | `DOMAIN-SET,https://example.com/domains.txt,PROXY` | External line-delimited domain list fetched via policy-routed HTTPS and cached by ETag. |
 | `IP-CIDR` | `IP-CIDR,192.0.2.0/24,DIRECT,no-resolve` | IPv4 (or IPv6) CIDR match. |
 | `IP-CIDR6` | `IP-CIDR6,2001:db8::/32,DIRECT,no-resolve` | IPv6 CIDR match. |
@@ -167,7 +172,7 @@ When `use-local-host-item-for-proxy = false` (the default), `[Host]` overrides a
 | `DEST-PORT` | `DEST-PORT,443,PROXY` | Single port or inclusive range (`8000-8080`). |
 | `SRC-IP` | `SRC-IP,127.0.0.1/32,DIRECT` | Source client IP or CIDR. |
 | `IN-PORT` | `IN-PORT,6154,PROXY` | Inbound listener port (for example routing local MTProto traffic). |
-| `PROTOCOL` | `PROTOCOL,UDP,PROXY` | Transport or application protocol (`TCP`, `UDP`, `HTTP`, `HTTPS`, `QUIC`). |
+| `PROTOCOL` | `PROTOCOL,UDP,PROXY` | Transport or application protocol (`TCP`, `UDP`, `HTTP`, `HTTPS`, `QUIC`, `SOCKS5`, `MTPROTO`). |
 | `RULE-SET` | `RULE-SET,https://example.com/rules.list,PROXY` | External Surge rule list fetched via policy-routed HTTPS and cached by ETag. |
 | `AND` | `AND,((DOMAIN-SUFFIX,example.com),(DEST-PORT,443)),PROXY` | Matches when all nested child predicates match (max nesting depth 32). |
 | `OR` | `OR,((DEST-PORT,80),(DEST-PORT,443)),PROXY` | Matches when at least one nested child predicate matches. |

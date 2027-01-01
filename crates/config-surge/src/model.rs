@@ -14,6 +14,11 @@ use crate::mtproto::MtProtoSecret;
 /// Default latency probe timeout in seconds when `test-timeout` is omitted.
 pub const DEFAULT_TEST_TIMEOUT_SECS: u64 = 5;
 
+/// Sentinel `cst_index` (`u32::MAX`) assigned to runtime `.sgmodule` overlay rules so they never
+/// collide with editable `default.conf` CST rule slots and decode safely into 64-bit Swift `Int`
+/// (`V003`).
+pub const MODULE_OVERLAY_CST_INDEX: usize = 0xFFFF_FFFF;
+
 /// Compiled semantic representation of a Velum Surge-grammar profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VelumProfile {
@@ -48,6 +53,225 @@ impl VelumProfile {
     }
 }
 
+/// Returns the `underlying-proxy` name configured on `cfg`, if any.
+#[must_use]
+pub fn proxy_underlying_name(cfg: &ProxyConfig) -> Option<&str> {
+    match cfg {
+        ProxyConfig::BuiltIn(_) => None,
+        ProxyConfig::Bauta(b) => b.underlying_proxy.as_deref(),
+        ProxyConfig::Masque(m) => m.underlying_proxy.as_deref(),
+        ProxyConfig::Shadowsocks(s) => s.underlying_proxy.as_deref(),
+    }
+}
+
+/// Expands a `[Proxy Group]`'s inline static members, folding in `include-all-proxies` entries
+/// filtered by `policy_regex_filter` while omitting built-in aliases and any proxy that chains
+/// directly over `group.name`.
+#[must_use]
+pub fn expand_inline_group_members(
+    group: &ProxyGroupConfig,
+    proxies: &[NamedProxy],
+) -> Vec<String> {
+    let mut members = group.members.clone();
+    if group.include_all_proxies {
+        let regex_filter = group
+            .policy_regex_filter
+            .as_deref()
+            .filter(|pat| !pat.trim().is_empty());
+        for proxy in proxies {
+            if matches!(proxy.config, ProxyConfig::BuiltIn(_)) {
+                continue;
+            }
+            if proxy_underlying_name(&proxy.config) == Some(group.name.as_str()) {
+                continue;
+            }
+            if let Some(pat) = regex_filter
+                && !matches_policy_filter(&proxy.name, pat)
+            {
+                continue;
+            }
+            if !members.contains(&proxy.name) {
+                members.push(proxy.name.clone());
+            }
+        }
+    }
+    members
+}
+
+/// Evaluates a Surge `policy-regex-filter` pattern against `candidate` without an external regex
+/// crate, supporting `|` alternation, `^`/`$` anchors, `(?i)` case-insensitive flag, `.`/`.*`/`.+`
+/// wildcards, `?` optional atoms, and bounded backtracking.
+#[must_use]
+pub fn matches_policy_filter(candidate: &str, pattern: &str) -> bool {
+    let (case_insensitive, raw_pat) = if let Some(rest) = pattern.strip_prefix("(?i)") {
+        (true, rest)
+    } else {
+        (false, pattern)
+    };
+    let hay = if case_insensitive {
+        candidate.to_ascii_lowercase()
+    } else {
+        candidate.to_owned()
+    };
+
+    for alt in raw_pat.split('|') {
+        let alt_norm = if case_insensitive {
+            alt.to_ascii_lowercase()
+        } else {
+            alt.to_owned()
+        };
+        if match_single_filter_branch(&hay, &alt_norm) {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_single_filter_branch(hay: &str, pat: &str) -> bool {
+    let anchored_start = pat.starts_with('^');
+    let anchored_end = pat.ends_with('$') && !pat.ends_with("\\$");
+    let inner = pat
+        .strip_prefix('^')
+        .unwrap_or(pat)
+        .strip_suffix('$')
+        .filter(|_| anchored_end)
+        .unwrap_or_else(|| pat.strip_prefix('^').unwrap_or(pat));
+
+    let tokens = tokenize_filter_regex(inner);
+    let hay_chars: Vec<char> = hay.chars().collect();
+    let start_positions: std::ops::RangeInclusive<usize> = if anchored_start {
+        0..=0
+    } else {
+        0..=hay_chars.len()
+    };
+
+    for start in start_positions {
+        let mut budget = 10_000usize;
+        if eval_filter_tokens(&hay_chars, start, &tokens, 0, anchored_end, &mut budget) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FilterAtom {
+    Any,
+    Literal(char),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FilterQuant {
+    One,
+    ZeroOrMore,
+    OneOrMore,
+    Optional,
+}
+
+fn tokenize_filter_regex(pat: &str) -> Vec<(FilterAtom, FilterQuant)> {
+    let chars: Vec<char> = pat.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let atom = if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 1;
+            FilterAtom::Literal(chars[i])
+        } else if chars[i] == '.' {
+            FilterAtom::Any
+        } else {
+            FilterAtom::Literal(chars[i])
+        };
+        i += 1;
+        let quant = if i < chars.len() {
+            match chars[i] {
+                '*' => {
+                    i += 1;
+                    FilterQuant::ZeroOrMore
+                }
+                '+' => {
+                    i += 1;
+                    FilterQuant::OneOrMore
+                }
+                '?' => {
+                    i += 1;
+                    FilterQuant::Optional
+                }
+                _ => FilterQuant::One,
+            }
+        } else {
+            FilterQuant::One
+        };
+        out.push((atom, quant));
+    }
+    out
+}
+
+fn filter_atom_matches(atom: FilterAtom, ch: char) -> bool {
+    match atom {
+        FilterAtom::Any => true,
+        FilterAtom::Literal(lit) => lit == ch,
+    }
+}
+
+fn eval_filter_tokens(
+    hay: &[char],
+    h_idx: usize,
+    tokens: &[(FilterAtom, FilterQuant)],
+    t_idx: usize,
+    anchored_end: bool,
+    budget: &mut usize,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+
+    if t_idx == tokens.len() {
+        return !anchored_end || h_idx == hay.len();
+    }
+    let (atom, quant) = tokens[t_idx];
+    match quant {
+        FilterQuant::One => {
+            h_idx < hay.len()
+                && filter_atom_matches(atom, hay[h_idx])
+                && eval_filter_tokens(hay, h_idx + 1, tokens, t_idx + 1, anchored_end, budget)
+        }
+        FilterQuant::Optional => {
+            (h_idx < hay.len()
+                && filter_atom_matches(atom, hay[h_idx])
+                && eval_filter_tokens(hay, h_idx + 1, tokens, t_idx + 1, anchored_end, budget))
+                || eval_filter_tokens(hay, h_idx, tokens, t_idx + 1, anchored_end, budget)
+        }
+        FilterQuant::ZeroOrMore => {
+            let mut end = h_idx;
+            while end < hay.len() && filter_atom_matches(atom, hay[end]) {
+                end += 1;
+            }
+            for pos in (h_idx..=end).rev() {
+                if eval_filter_tokens(hay, pos, tokens, t_idx + 1, anchored_end, budget) {
+                    return true;
+                }
+            }
+            false
+        }
+        FilterQuant::OneOrMore => {
+            if h_idx >= hay.len() || !filter_atom_matches(atom, hay[h_idx]) {
+                return false;
+            }
+            let mut end = h_idx + 1;
+            while end < hay.len() && filter_atom_matches(atom, hay[end]) {
+                end += 1;
+            }
+            for pos in (h_idx + 1..=end).rev() {
+                if eval_filter_tokens(hay, pos, tokens, t_idx + 1, anchored_end, budget) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
 /// QUIC blocking policy controlled by `[General]` `block-quic`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlockQuicMode {
@@ -76,14 +300,23 @@ pub enum UdpUnsupportedBehaviour {
 /// Typed `[General]` configuration keys (Section 2.4 of the Velum plan, V001).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneralConfig {
-    /// Local HTTP proxy listen socket (`http-listen`).
+    /// Primary local HTTP proxy listen socket (`http-listen`, first address in CSV).
     pub http_listen: Option<SocketAddr>,
-    /// Local SOCKS5 proxy listen socket (`socks5-listen`).
+    /// All unique configured local HTTP proxy listen sockets (`http-listen`).
+    #[serde(default)]
+    pub http_listen_addrs: Vec<SocketAddr>,
+    /// Primary local SOCKS5 proxy listen socket (`socks5-listen`, first address in CSV).
     pub socks5_listen: Option<SocketAddr>,
+    /// All unique configured local SOCKS5 proxy listen sockets (`socks5-listen`).
+    #[serde(default)]
+    pub socks5_listen_addrs: Vec<SocketAddr>,
     /// Local Telegram MTProto proxy listen socket (`mtproto-listen`).
     pub mtproto_listen: Option<SocketAddr>,
     /// Validated Telegram MTProto secret (`mtproto-secret`, redacted in `Debug`).
     pub mtproto_secret: Option<MtProtoSecret>,
+    /// Optional IPv6 override dedicated to the local Telegram MTProto inbound (`mtproto-ipv6`).
+    #[serde(default)]
+    pub mtproto_ipv6: Option<bool>,
     /// Allow LAN devices to connect to local inbound listeners (`allow-wifi-access`).
     pub allow_wifi_access: bool,
     /// Enable IPv6 outbound resolution and connectivity (`ipv6`).
@@ -137,9 +370,12 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             http_listen: None,
+            http_listen_addrs: Vec::new(),
             socks5_listen: None,
+            socks5_listen_addrs: Vec::new(),
             mtproto_listen: None,
             mtproto_secret: None,
+            mtproto_ipv6: None,
             allow_wifi_access: false,
             ipv6: false,
             ipv6_vif: false,
@@ -163,6 +399,30 @@ impl Default for GeneralConfig {
             proxy_test_url: None,
             proxy_test_udp: None,
             test_timeout_secs: DEFAULT_TEST_TIMEOUT_SECS,
+        }
+    }
+}
+
+/// Direct OS packet datapath selector for a native `bauta` outbound (`datapath`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BautaDatapath {
+    /// Use `volto`'s platform default (`network-framework` on Apple, `socket` elsewhere).
+    #[default]
+    Auto,
+    /// Force Apple `Network.framework` UDP flows (`network-framework`).
+    NetworkFramework,
+    /// Force plain OS UDP sockets (`socket`).
+    Socket,
+}
+
+impl BautaDatapath {
+    /// Returns the canonical lowercase Surge/bauta option string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::NetworkFramework => "network-framework",
+            Self::Socket => "socket",
         }
     }
 }
@@ -295,6 +555,9 @@ pub struct BautaProxyConfig {
     pub fec_rate_mbps: Option<u32>,
     /// Optional initial RTT estimate in milliseconds (`initial-rtt-ms`, `10..=10000`).
     pub initial_rtt_ms: Option<u64>,
+    /// Direct OS packet datapath selection (`datapath`, default `Auto`).
+    #[serde(default)]
+    pub datapath: BautaDatapath,
     /// IP version preference (`ip-version`).
     pub ip_version: IpVersionPref,
     /// Optional chained upstream policy name (`underlying-proxy`).
@@ -324,6 +587,7 @@ impl fmt::Debug for BautaProxyConfig {
             .field("fec_burst_mb", &self.fec_burst_mb)
             .field("fec_rate_mbps", &self.fec_rate_mbps)
             .field("initial_rtt_ms", &self.initial_rtt_ms)
+            .field("datapath", &self.datapath)
             .field("ip_version", &self.ip_version)
             .field("underlying_proxy", &self.underlying_proxy)
             .finish()
@@ -351,6 +615,9 @@ pub struct MasqueProxyConfig {
     pub ml_dsa_cert_fingerprint_sha256: Option<String>,
     /// Optional ML-DSA algorithm restriction (`ml-dsa-algorithm`).
     pub ml_dsa_algorithm: Option<MlDsaAlgorithm>,
+    /// Optional Base64 ECHConfigList (`ech-config`).
+    #[serde(default)]
+    pub ech_config: Option<String>,
     /// IP version preference (`ip-version`).
     pub ip_version: IpVersionPref,
     /// Optional chained upstream policy name (`underlying-proxy`).
@@ -374,6 +641,7 @@ impl fmt::Debug for MasqueProxyConfig {
                 &self.ml_dsa_cert_fingerprint_sha256,
             )
             .field("ml_dsa_algorithm", &self.ml_dsa_algorithm)
+            .field("ech_config", &self.ech_config)
             .field("ip_version", &self.ip_version)
             .field("underlying_proxy", &self.underlying_proxy)
             .finish()
@@ -446,12 +714,19 @@ pub struct ProxyGroupConfig {
     pub policy_regex_filter: Option<String>,
     /// Other proxy group names whose members are included (`include-other-group`).
     pub include_other_groups: Vec<String>,
+    /// Include all defined `[Proxy]` entries matching `policy_regex_filter`
+    /// (`include-all-proxies`).
+    #[serde(default)]
+    pub include_all_proxies: bool,
     /// Whether the group is hidden from the primary quick menu (`hidden`).
     pub hidden: bool,
     /// Optional latency probe URL (`url`).
     pub test_url: Option<String>,
     /// Optional probe interval in seconds (`interval`).
     pub interval_secs: Option<u64>,
+    /// Optional subscription refresh interval in seconds (`update-interval`).
+    #[serde(default)]
+    pub update_interval_secs: Option<u64>,
     /// Optional latency switching tolerance in milliseconds (`tolerance`).
     pub tolerance_ms: Option<u64>,
 }
@@ -471,9 +746,11 @@ impl fmt::Debug for ProxyGroupConfig {
             .field("policy_paths", &redacted_paths)
             .field("policy_regex_filter", &self.policy_regex_filter)
             .field("include_other_groups", &self.include_other_groups)
+            .field("include_all_proxies", &self.include_all_proxies)
             .field("hidden", &self.hidden)
             .field("test_url", &self.test_url)
             .field("interval_secs", &self.interval_secs)
+            .field("update_interval_secs", &self.update_interval_secs)
             .field("tolerance_ms", &self.tolerance_ms)
             .finish()
     }
@@ -512,6 +789,8 @@ pub enum RuleKind {
     DomainSuffix,
     /// Domain substring match (`DOMAIN-KEYWORD`).
     DomainKeyword,
+    /// Domain glob wildcard match (`DOMAIN-WILDCARD`).
+    DomainWildcard,
     /// External domain list (`DOMAIN-SET`).
     DomainSet,
     /// External Surge rule set (`RULE-SET`).
@@ -572,11 +851,16 @@ pub enum RuleExpr {
 /// Compiled rule entry from `[Rule]`, preserving line number and `#!velum-disabled ` state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedRuleLine {
-    /// 1-based line number in the profile.
+    /// 1-based line number in the profile (or owning `.sgmodule`).
     pub line: usize,
-    /// 0-based index of this rule inside `ProfileDocument` `[Rule]` CST slots.
+    /// 0-based index of this rule inside `ProfileDocument` `[Rule]` CST slots, or
+    /// [`MODULE_OVERLAY_CST_INDEX`] for runtime `.sgmodule` overlay rules (`V003`).
     #[serde(default)]
     pub cst_index: usize,
+    /// Owning runtime `.sgmodule` identifier when spliced by `compile_with_modules` (`None` for
+    /// base profile rules, `V003`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_module: Option<String>,
     /// `true` when active, `false` when prefixed with `#!velum-disabled `.
     pub enabled: bool,
     /// Parsed leaf or logical matcher expression.

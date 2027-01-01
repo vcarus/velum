@@ -510,12 +510,14 @@ async fn end_to_end_engine_inbounds_ss2022_ipv6_fakeip_cst_reload_and_velumctl()
         helper_engine_socket: dir.path().join("missing-helper.sock"),
         state_dir: Some(state_dir.clone()),
         dns_listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        utun_mtu: None,
         check: false,
     };
     let options = EngineOptions {
         mtproto_dc_overrides: vec![(5, Some(tg_dc_addr), None)],
         geo_asn_override: Some(Arc::new(geo)),
         skip_control_peer_verify: false,
+        allow_loopback_http_fetch: false,
     };
     let log_buffer = Arc::new(RedactedLogBuffer::new());
     let runtime = VelumRuntime::start(cli, options, log_buffer)
@@ -1326,6 +1328,7 @@ async fn enhanced_mode_utun_dns_virtual_tcp_udp_and_lockdown_lifecycle() {
         helper_engine_socket: helper_engine_sock,
         state_dir: Some(state_dir),
         dns_listen: None,
+        utun_mtu: None,
         check: false,
     };
     let log_buffer = Arc::new(RedactedLogBuffer::new());
@@ -1901,6 +1904,7 @@ async fn hot_reload_reconciles_enhanced_mode_pf_routes_and_startup_lockdown_sync
         helper_engine_socket: helper_engine_sock.clone(),
         state_dir: Some(state_dir.clone()),
         dns_listen: None,
+        utun_mtu: None,
         check: false,
     };
     let runtime = VelumRuntime::start(
@@ -1993,8 +1997,8 @@ async fn hot_reload_reconciles_enhanced_mode_pf_routes_and_startup_lockdown_sync
     });
 
     // 4. Shut down `velumd` while locked -> helper enters `LockdownHold`. Starting a fresh
-    //    `VelumRuntime` must immediately report `LockdownHold` + `pf_anchor_active: true` via
-    //    startup `HelperEngineClient::get_status()` sync!
+    //    `VelumRuntime` syncs `LockdownHold` from `velum-helper` and automatically resumes
+    //    Enhanced Mode back into `ArmedLockdown` with `pf_anchor_active: true`.
     drop(rpc);
     runtime.shutdown().await;
 
@@ -2015,6 +2019,7 @@ async fn hot_reload_reconciles_enhanced_mode_pf_routes_and_startup_lockdown_sync
         helper_engine_socket: helper_engine_sock,
         state_dir: Some(state_dir),
         dns_listen: None,
+        utun_mtu: None,
         check: false,
     };
     let runtime2 = VelumRuntime::start(
@@ -2035,10 +2040,337 @@ async fn hot_reload_reconciles_enhanced_mode_pf_routes_and_startup_lockdown_sync
         ControlResponse::Overview(ov) => ov,
         other => panic!("unexpected overview: {other:?}"),
     };
-    assert_eq!(ov_boot.lockdown_state, LockdownState::LockdownHold);
+    assert_eq!(ov_boot.lockdown_state, LockdownState::ArmedLockdown);
+    assert!(ov_boot.enhanced_mode_enabled);
     assert!(ov_boot.pf_anchor_active);
 
     drop(rpc2);
     runtime2.shutdown().await;
     helper.shutdown().await;
+}
+
+#[tokio::test]
+async fn dual_socks5_listen_routes_by_in_port_and_cold_cache_subscription_bootstraps_without_deadlock()
+ {
+    let dir = ShortTmpDir::new("sub");
+    let state_dir = dir.path().join("state");
+    let control_sock = dir.path().join("velumd.sock");
+    let conf_path = dir.path().join("default.conf");
+
+    // 1. Spawn a local TCP echo server for verifying dual SOCKS5 IN-PORT routing.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+    let echo_addr = echo_listener.local_addr().expect("echo addr");
+    let echo_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = echo_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = s.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    // 2. Spawn a local HTTP subscription server counting requests to verify URL deduplication
+    //    across two groups sharing one `policy-path` URL and cold-cache bootstrap via failover.
+    let sub_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sub_hits_srv = Arc::clone(&sub_hits);
+    let sub_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind sub");
+    let sub_addr = sub_listener.local_addr().expect("sub addr");
+    let sub_body = format!(
+        "HK-Relay-1 = ss, 127.0.0.1, {}, encrypt-method=aes-256-gcm, password=sub-pass, udp-relay=true\n\
+         JP-Relay-1 = ss, 127.0.0.1, {}, encrypt-method=aes-256-gcm, password=sub-pass, udp-relay=true\n",
+        echo_addr.port(),
+        echo_addr.port()
+    );
+    let sub_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = sub_listener.accept().await else {
+                break;
+            };
+            let body = sub_body.clone();
+            let hits = Arc::clone(&sub_hits_srv);
+            tokio::spawn(async move {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req).await;
+                hits.fetch_add(1, Ordering::Relaxed);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Reserve two distinct loopback ports for dual `socks5-listen` so we can write an explicit
+    // `IN-PORT,<port2>,DIRECT` rule against the second listener while `FINAL,Proxy` rejects!
+    let probe1 = TcpListener::bind("127.0.0.1:0").await.expect("port1");
+    let port1 = probe1.local_addr().expect("p1").port();
+    let probe2 = TcpListener::bind("127.0.0.1:0").await.expect("port2");
+    let port2 = probe2.local_addr().expect("p2").port();
+    drop(probe1);
+    drop(probe2);
+
+    let sub_url = format!("http://127.0.0.1:{}/sub", sub_addr.port());
+    let profile_text = format!(
+        "\
+[General]
+socks5-listen = 127.0.0.1:{port1}, 127.0.0.1:{port2}
+test-timeout = 1
+
+[Proxy]
+DIRECT = direct
+REJECT = reject
+ChainedLeaf = ss, 198.51.100.50, 443, encrypt-method=aes-256-gcm, password=pw, udp-relay=true, underlying-proxy=RelayHK
+
+[Proxy Group]
+RelayHK = smart, policy-path={sub_url}, policy-regex-filter=HK, update-interval=3600
+RelayAll = select, policy-path={sub_url}
+SMART = smart, ChainedLeaf
+Proxy = select, SMART
+
+[Rule]
+IN-PORT,{port2},DIRECT
+FINAL,Proxy
+"
+    );
+    std::fs::write(&conf_path, &profile_text).expect("write conf");
+
+    let cli = Cli {
+        config: Some(conf_path.clone()),
+        profile_dir: Some(dir.path().to_path_buf()),
+        control_socket: control_sock.clone(),
+        helper_engine_socket: dir.path().join("missing-helper.sock"),
+        state_dir: Some(state_dir.clone()),
+        dns_listen: None,
+        utun_mtu: None,
+        check: false,
+    };
+    let options = EngineOptions {
+        allow_loopback_http_fetch: true,
+        ..EngineOptions::default()
+    };
+    let runtime = VelumRuntime::start(cli, options, Arc::new(RedactedLogBuffer::new()))
+        .await
+        .expect("start velumd");
+
+    let bound = runtime.bound_addrs().await;
+    assert_eq!(bound.socks5.map(|a| a.port()), Some(port1));
+    assert_eq!(
+        bound
+            .socks5_extra
+            .iter()
+            .map(|a| a.port())
+            .collect::<Vec<_>>(),
+        vec![port2]
+    );
+
+    // Connect through secondary SOCKS5 listener (`port2`) and verify `IN-PORT,<port2>,DIRECT`
+    // routes straight to `echo_addr`.
+    let mut s5 = TcpStream::connect(bound.socks5_extra[0])
+        .await
+        .expect("connect secondary socks5");
+    s5.write_all(&[0x05, 0x01, 0x00]).await.expect("greet");
+    let mut greet_rep = [0u8; 2];
+    s5.read_exact(&mut greet_rep).await.expect("greet rep");
+    assert_eq!(greet_rep, [0x05, 0x00]);
+    let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+    req.extend_from_slice(&echo_addr.port().to_be_bytes());
+    s5.write_all(&req).await.expect("connect req");
+    let mut conn_rep = [0u8; 10];
+    s5.read_exact(&mut conn_rep).await.expect("conn rep");
+    assert_eq!(conn_rep[1], 0x00);
+    s5.write_all(b"dual-socks5").await.expect("write echo");
+    let mut echoed = [0u8; 11];
+    s5.read_exact(&mut echoed).await.expect("read echo");
+    assert_eq!(&echoed, b"dual-socks5");
+    drop(s5);
+
+    // Poll until background cold-cache bootstrap populates `RelayHK` and `RelayAll` without
+    // deadlocking on `FINAL -> Proxy -> SMART -> ChainedLeaf -> RelayHK`!
+    let mut rpc = ControlClient::connect_unix(&control_sock)
+        .await
+        .expect("connect rpc");
+    let mut populated = false;
+    for _ in 0..80 {
+        if let Ok(ControlResponse::Policies(pol)) = rpc.request(ControlRequest::ListPolicies).await
+            && let Some(hk) = pol.groups.iter().find(|g| g.name == "RelayHK")
+            && hk.members.iter().any(|m| m.name == "HK-Relay-1")
+            && let Some(all) = pol.groups.iter().find(|g| g.name == "RelayAll")
+            && all.members.len() == 2
+        {
+            populated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        populated,
+        "cold-cache subscription bootstrap must populate RelayHK (HK-Relay-1) and RelayAll"
+    );
+    // Deduplication invariant: both groups share one URL, so cold-cache bootstrap hit the server
+    // exactly ONCE!
+    assert_eq!(sub_hits.load(Ordering::Relaxed), 1);
+
+    // Verify first-class runtime `.sgmodule` RPC lifecycle keeps `default.conf` byte-for-byte
+    // clean while splicing module rules before FINAL with `cst_index == usize::MAX` (V003).
+    let module_text = "\
+#!name=Runtime Adblock
+#!desc=Blocks telemetry domains
+[General]
+skip-proxy = %APPEND% *.mod-skip.local
+[Rule]
+DOMAIN-WILDCARD,ad-*.modtest.example,REJECT
+[MITM]
+enable = true
+";
+    let installed = rpc
+        .request(ControlRequest::InstallModule {
+            id: Some("runtime-adblock".to_owned()),
+            content: Some(module_text.to_owned()),
+            url: None,
+            enabled: true,
+        })
+        .await
+        .expect("install module");
+    match installed {
+        ControlResponse::ModuleInstalled { module } => {
+            assert_eq!(module.id, "runtime-adblock");
+            assert!(module.applied);
+            assert_eq!(module.rules_added, 1);
+            assert_eq!(module.ignored_sections, vec!["MITM"]);
+        }
+        other => panic!("unexpected install response: {other:?}"),
+    }
+
+    // `default.conf` on disk MUST remain completely unpolluted byte-for-byte!
+    assert_eq!(
+        std::fs::read_to_string(&conf_path).expect("read conf"),
+        profile_text
+    );
+
+    // Dry-run matches the runtime overlay DOMAIN-WILDCARD rule BEFORE FINAL.
+    let dry = rpc
+        .request(ControlRequest::DryRunRule {
+            host: "ad-99.modtest.example".to_owned(),
+            port: 443,
+            protocol: velum_core_types::TransportProtocol::Tcp,
+            process_name: None,
+            inbound_port: None,
+        })
+        .await
+        .expect("dry run");
+    match dry {
+        ControlResponse::DryRunRule(res) => assert_eq!(res.action, "REJECT"),
+        other => panic!("unexpected dry run: {other:?}"),
+    }
+
+    // Guard against CST mutation targeting an overlay rule's `MODULE_OVERLAY_CST_INDEX` or an
+    // out-of-bounds `InsertRule` index (V003).
+    let compiled_resp = rpc
+        .request(ControlRequest::GetCompiledProfile)
+        .await
+        .expect("get compiled profile");
+    if let ControlResponse::CompiledProfile(view) = compiled_resp {
+        let mod_rule = view
+            .rules
+            .iter()
+            .find(|r| r.source_module.as_deref() == Some("runtime-adblock"))
+            .expect("module rule present in compiled profile");
+        assert_eq!(
+            mod_rule.cst_index,
+            velum_config_surge::MODULE_OVERLAY_CST_INDEX
+        );
+    } else {
+        panic!("expected CompiledProfile");
+    }
+
+    let bad_mut = rpc
+        .request(ControlRequest::ApplyConfigMutations {
+            mutations: vec![velum_control::ConfigMutation::SetRuleEnabled {
+                index: velum_config_surge::MODULE_OVERLAY_CST_INDEX,
+                enabled: false,
+            }],
+        })
+        .await
+        .expect("bad mut rpc");
+    assert!(matches!(
+        bad_mut,
+        ControlResponse::Error {
+            code: velum_control::ControlErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+
+    let bad_insert = rpc
+        .request(ControlRequest::ApplyConfigMutations {
+            mutations: vec![velum_control::ConfigMutation::InsertRule {
+                index: 99,
+                rule_line: "DOMAIN,oob.example.com,DIRECT".to_owned(),
+            }],
+        })
+        .await
+        .expect("bad insert rpc");
+    assert!(matches!(
+        bad_insert,
+        ControlResponse::Error {
+            code: velum_control::ControlErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+
+    // Disable module -> rule stops matching.
+    let dis = rpc
+        .request(ControlRequest::SetModuleEnabled {
+            id: "runtime-adblock".to_owned(),
+            enabled: false,
+        })
+        .await
+        .expect("disable module");
+    assert_eq!(dis, ControlResponse::Ok);
+    let dry_after = rpc
+        .request(ControlRequest::DryRunRule {
+            host: "ad-99.modtest.example".to_owned(),
+            port: 443,
+            protocol: velum_core_types::TransportProtocol::Tcp,
+            process_name: None,
+            inbound_port: None,
+        })
+        .await
+        .expect("dry run after disable");
+    match dry_after {
+        ControlResponse::DryRunRule(res) => assert_eq!(res.action, "Proxy"),
+        other => panic!("unexpected dry run: {other:?}"),
+    }
+
+    // Remove module cleanly.
+    let rem = rpc
+        .request(ControlRequest::RemoveModule {
+            id: "runtime-adblock".to_owned(),
+        })
+        .await
+        .expect("remove module");
+    assert_eq!(rem, ControlResponse::Ok);
+    let list_after = rpc
+        .request(ControlRequest::ListModules)
+        .await
+        .expect("list modules");
+    assert_eq!(
+        list_after,
+        ControlResponse::Modules {
+            modules: Vec::new()
+        }
+    );
+
+    drop(rpc);
+    runtime.shutdown().await;
+    sub_task.abort();
+    echo_task.abort();
 }

@@ -14,10 +14,10 @@ use crate::cst::{
 };
 use crate::error::{ConfigError, ProfileWarning, WarningCode};
 use crate::model::{
-    BautaProxyConfig, BlockQuicMode, BuiltInPolicy, GeneralConfig, HostEntry, HostValue,
-    IpVersionPref, MasqueProxyConfig, MlDsaAlgorithm, NamedProxy, ParsedRuleLine, ProxyConfig,
-    ProxyGroupConfig, ProxyGroupKind, RuleExpr, RuleKind, RuleOptions, ShadowsocksCipher,
-    ShadowsocksProxyConfig, UdpUnsupportedBehaviour, VelumProfile,
+    BautaDatapath, BautaProxyConfig, BlockQuicMode, BuiltInPolicy, GeneralConfig, HostEntry,
+    HostValue, IpVersionPref, MasqueProxyConfig, MlDsaAlgorithm, NamedProxy, ParsedRuleLine,
+    ProxyConfig, ProxyGroupConfig, ProxyGroupKind, RuleExpr, RuleKind, RuleOptions,
+    ShadowsocksCipher, ShadowsocksProxyConfig, UdpUnsupportedBehaviour, VelumProfile,
 };
 use crate::mtproto::MtProtoSecret;
 
@@ -31,6 +31,7 @@ const IGNORED_GENERAL_KEYS: &[&str] = &[
     "http-api",
     "http-api-tls",
     "http-api-web-dashboard",
+    "http-api-mcp",
     "wifi-assist",
     "all-hybrid",
     "udp-priority",
@@ -46,8 +47,10 @@ impl ProfileDocument {
         let mut general = GeneralConfig::default();
         let mut proxies = Vec::new();
         let mut proxy_names = HashSet::new();
+        let mut skipped_proxy_names = HashSet::new();
         let mut proxy_groups = Vec::new();
         let mut group_names = HashSet::new();
+        let mut skipped_group_names = HashSet::new();
         let mut hosts = Vec::new();
         let mut rules = Vec::new();
         let mut total_cst_rules = 0usize;
@@ -68,6 +71,7 @@ impl ProfileDocument {
                     header_line,
                     &mut proxies,
                     &mut proxy_names,
+                    &mut skipped_proxy_names,
                     &mut warnings,
                 )?;
             } else if section.name.eq_ignore_ascii_case("Proxy Group") {
@@ -76,6 +80,8 @@ impl ProfileDocument {
                     header_line,
                     &mut proxy_groups,
                     &mut group_names,
+                    &skipped_proxy_names,
+                    &mut skipped_group_names,
                     &mut warnings,
                 )?;
             } else if section.name.eq_ignore_ascii_case("Host") {
@@ -101,6 +107,51 @@ impl ProfileDocument {
             }
 
             line_no += section.lines.len();
+        }
+
+        // Omit references to inertly skipped proxies or proxy groups (for example unsupported
+        // `snell`, `external`, `obfs` Shadowsocks, or `url-test`/`fallback` groups), falling back
+        // fail-closed to REJECT if a group empties without `policy-path` or `include-all-proxies`.
+        for group in &mut proxy_groups {
+            let g_name = group.name.clone();
+            let g_line = group.line;
+            group.members.retain(|member| {
+                if skipped_proxy_names.contains(member.as_str())
+                    || skipped_group_names.contains(member.as_str())
+                {
+                    warnings.push(ProfileWarning::new(
+                        Some(g_line),
+                        Some("Proxy Group".to_owned()),
+                        WarningCode::UnsupportedProxyGroupType,
+                        format!(
+                            "omitting inert unsupported member '{member}' from proxy group '{g_name}'"
+                        ),
+                    ));
+                    return false;
+                }
+                true
+            });
+            group.include_other_groups.retain(|inc| {
+                if skipped_group_names.contains(inc.as_str()) {
+                    warnings.push(ProfileWarning::new(
+                        Some(g_line),
+                        Some("Proxy Group".to_owned()),
+                        WarningCode::UnsupportedProxyGroupType,
+                        format!(
+                            "omitting inert unsupported include-other-group '{inc}' from proxy group '{g_name}'"
+                        ),
+                    ));
+                    return false;
+                }
+                true
+            });
+            if group.members.is_empty()
+                && group.include_other_groups.is_empty()
+                && group.policy_paths.is_empty()
+                && !group.include_all_proxies
+            {
+                group.members.push("REJECT".to_owned());
+            }
         }
 
         if general.mtproto_listen.is_some() != general.mtproto_secret.is_some() {
@@ -142,12 +193,14 @@ fn compile_general_section(
 
         match key_lower.as_str() {
             "http-listen" => {
-                general.http_listen =
-                    Some(parse_listen_addr(val, line_no, "http-listen", warnings)?);
+                let addrs = parse_listen_addrs(val, line_no, "http-listen")?;
+                general.http_listen = addrs.first().copied();
+                general.http_listen_addrs = addrs;
             }
             "socks5-listen" => {
-                general.socks5_listen =
-                    Some(parse_listen_addr(val, line_no, "socks5-listen", warnings)?);
+                let addrs = parse_listen_addrs(val, line_no, "socks5-listen")?;
+                general.socks5_listen = addrs.first().copied();
+                general.socks5_listen_addrs = addrs;
             }
             "mtproto-listen" => {
                 general.mtproto_listen = Some(parse_socket_addr(val, line_no, "mtproto-listen")?);
@@ -157,6 +210,9 @@ fn compile_general_section(
                     .map_err(|err| ConfigError::at(line_no, "General", err.message))?;
                 general.mtproto_secret = Some(secret);
             }
+            "mtproto-ipv6" => {
+                general.mtproto_ipv6 = Some(parse_bool(val, line_no, "General", "mtproto-ipv6")?);
+            }
             "allow-wifi-access" => {
                 general.allow_wifi_access =
                     parse_bool(val, line_no, "General", "allow-wifi-access")?;
@@ -165,7 +221,7 @@ fn compile_general_section(
                 general.ipv6 = parse_bool(val, line_no, "General", "ipv6")?;
             }
             "ipv6-vif" => {
-                general.ipv6_vif = parse_bool(val, line_no, "General", "ipv6-vif")?;
+                general.ipv6_vif = parse_ipv6_vif(val, line_no)?;
             }
             "vif-lockdown" => {
                 general.vif_lockdown = parse_bool(val, line_no, "General", "vif-lockdown")?;
@@ -266,11 +322,69 @@ fn compile_general_section(
     Ok(())
 }
 
+/// Compiles a single `[Proxy]` line (`name = spec`) in isolation for fault-tolerant subscription
+/// parsing, returning `Ok(None)` for comments, blank lines, or inert unsupported proxy types.
+pub fn compile_proxy_line(line: &str) -> Result<Option<NamedProxy>, ConfigError> {
+    if is_blank_or_comment(line) {
+        return Ok(None);
+    }
+    let mut warnings = Vec::new();
+    let kv = split_key_value_line(line)
+        .ok_or_else(|| ConfigError::at(1, "Proxy", "expected 'name = spec' line"))?;
+    let name = kv.key.to_owned();
+    let tokens = split_csv_respecting_quotes_and_parens(kv.value)
+        .map_err(|err| ConfigError::at(1, "Proxy", err.message))?;
+    let parsed = parse_proxy_spec(&name, &tokens, 1, &mut warnings)?;
+    Ok(parsed.map(|config| NamedProxy {
+        name,
+        line: 1,
+        config,
+    }))
+}
+
+fn parse_proxy_spec(
+    name: &str,
+    tokens: &[String],
+    line_no: usize,
+    warnings: &mut Vec<ProfileWarning>,
+) -> Result<Option<ProxyConfig>, ConfigError> {
+    let kind = tokens
+        .first()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match kind.as_str() {
+        "direct" => Ok(Some(ProxyConfig::BuiltIn(BuiltInPolicy::Direct))),
+        "reject" => Ok(Some(ProxyConfig::BuiltIn(BuiltInPolicy::Reject))),
+        "reject-tinygif" => Ok(Some(ProxyConfig::BuiltIn(BuiltInPolicy::RejectTinygif))),
+        "reject-drop" => Ok(Some(ProxyConfig::BuiltIn(BuiltInPolicy::RejectDrop))),
+        "bauta" => Ok(Some(ProxyConfig::Bauta(parse_bauta_proxy(
+            name, tokens, line_no, warnings,
+        )?))),
+        "masque" => Ok(Some(ProxyConfig::Masque(parse_masque_proxy(
+            name, tokens, line_no, warnings,
+        )?))),
+        "ss" => Ok(parse_ss_proxy(name, tokens, line_no, warnings)?.map(ProxyConfig::Shadowsocks)),
+        other => {
+            warnings.push(ProfileWarning::new(
+                Some(line_no),
+                Some("Proxy".to_owned()),
+                WarningCode::UnsupportedProxyType,
+                format!(
+                    "unsupported proxy type '{other}' for '{name}' preserved inertly in CST and skipped"
+                ),
+            ));
+            Ok(None)
+        }
+    }
+}
+
 fn compile_proxy_section(
     section: &Section,
     header_line: usize,
     proxies: &mut Vec<NamedProxy>,
     seen_names: &mut HashSet<String>,
+    skipped_names: &mut HashSet<String>,
     warnings: &mut Vec<ProfileWarning>,
 ) -> Result<(), ConfigError> {
     for (offset, raw) in section.lines.iter().enumerate() {
@@ -283,37 +397,8 @@ fn compile_proxy_section(
         let name = kv.key.to_owned();
         let tokens = split_csv_respecting_quotes_and_parens(kv.value)
             .map_err(|err| ConfigError::at(line_no, "Proxy", err.message))?;
-        let kind = tokens
-            .first()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
 
-        let parsed = match kind.as_str() {
-            "direct" => Some(ProxyConfig::BuiltIn(BuiltInPolicy::Direct)),
-            "reject" => Some(ProxyConfig::BuiltIn(BuiltInPolicy::Reject)),
-            "reject-tinygif" => Some(ProxyConfig::BuiltIn(BuiltInPolicy::RejectTinygif)),
-            "reject-drop" => Some(ProxyConfig::BuiltIn(BuiltInPolicy::RejectDrop)),
-            "bauta" => Some(ProxyConfig::Bauta(parse_bauta_proxy(
-                &name, &tokens, line_no, warnings,
-            )?)),
-            "masque" => Some(ProxyConfig::Masque(parse_masque_proxy(
-                &name, &tokens, line_no, warnings,
-            )?)),
-            "ss" => Some(ProxyConfig::Shadowsocks(parse_ss_proxy(
-                &name, &tokens, line_no, warnings,
-            )?)),
-            other => {
-                warnings.push(ProfileWarning::new(
-                    Some(line_no),
-                    Some("Proxy".to_owned()),
-                    WarningCode::UnsupportedProxyType,
-                    format!(
-                        "unsupported proxy type '{other}' for '{name}' preserved inertly in CST and skipped"
-                    ),
-                ));
-                None
-            }
-        };
+        let parsed = parse_proxy_spec(&name, &tokens, line_no, warnings)?;
 
         if let Some(config) = parsed {
             if !seen_names.insert(name.clone()) {
@@ -328,6 +413,8 @@ fn compile_proxy_section(
                 line: line_no,
                 config,
             });
+        } else {
+            skipped_names.insert(name);
         }
     }
     Ok(())
@@ -389,6 +476,7 @@ fn parse_bauta_proxy(
         fec_burst_mb: None,
         fec_rate_mbps: None,
         initial_rtt_ms: None,
+        datapath: BautaDatapath::Auto,
         ip_version: IpVersionPref::Dual,
         underlying_proxy: None,
     };
@@ -398,7 +486,15 @@ fn parse_bauta_proxy(
         if trimmed.is_empty() {
             continue;
         }
-        let (k, v) = split_option_kv(trimmed, line_no, "Proxy")?;
+        let Some((k, v)) = try_split_option_kv(trimmed) else {
+            warnings.push(ProfileWarning::new(
+                Some(line_no),
+                Some("Proxy".to_owned()),
+                WarningCode::UnknownProxyOption,
+                format!("ignoring unrecognized bare bauta flag '{trimmed}' on proxy '{name}'"),
+            ));
+            continue;
+        };
         let key_norm = normalize_option_key(k);
         let val = unquote_value(v);
 
@@ -430,8 +526,12 @@ fn parse_bauta_proxy(
                 let ms = parse_u64_range(&val, 10, 10_000, line_no, "Proxy", "initial-rtt-ms")?;
                 cfg.initial_rtt_ms = Some(ms);
             }
+            "datapath" => {
+                cfg.datapath = parse_bauta_datapath(&val, line_no)?;
+            }
             "ip-version" => cfg.ip_version = parse_ip_version(&val, line_no)?,
             "underlying-proxy" => cfg.underlying_proxy = non_empty_opt(&val),
+            "tfo" | "fast-open" | "mptcp" | "tos" | "test-url" | "test-timeout" | "interface" => {}
             _ => {
                 warnings.push(ProfileWarning::new(
                     Some(line_no),
@@ -492,6 +592,7 @@ fn parse_masque_proxy(
         server_cert_fingerprint_sha256: None,
         ml_dsa_cert_fingerprint_sha256: None,
         ml_dsa_algorithm: None,
+        ech_config: None,
         ip_version: IpVersionPref::Dual,
         underlying_proxy: None,
     };
@@ -501,7 +602,15 @@ fn parse_masque_proxy(
         if trimmed.is_empty() {
             continue;
         }
-        let (k, v) = split_option_kv(trimmed, line_no, "Proxy")?;
+        let Some((k, v)) = try_split_option_kv(trimmed) else {
+            warnings.push(ProfileWarning::new(
+                Some(line_no),
+                Some("Proxy".to_owned()),
+                WarningCode::UnknownProxyOption,
+                format!("ignoring unrecognized bare masque flag '{trimmed}' on proxy '{name}'"),
+            ));
+            continue;
+        };
         let key_norm = normalize_option_key(k);
         let val = unquote_value(v);
 
@@ -516,8 +625,10 @@ fn parse_masque_proxy(
                 cfg.ml_dsa_cert_fingerprint_sha256 = non_empty_opt(&val);
             }
             "ml-dsa-algorithm" => cfg.ml_dsa_algorithm = Some(parse_ml_dsa_alg(&val, line_no)?),
+            "ech-config" => cfg.ech_config = non_empty_opt(&val),
             "ip-version" => cfg.ip_version = parse_ip_version(&val, line_no)?,
             "underlying-proxy" => cfg.underlying_proxy = non_empty_opt(&val),
+            "tfo" | "fast-open" | "mptcp" | "tos" | "test-url" | "test-timeout" | "interface" => {}
             _ => {
                 warnings.push(ProfileWarning::new(
                     Some(line_no),
@@ -553,7 +664,7 @@ fn parse_ss_proxy(
     tokens: &[String],
     line_no: usize,
     warnings: &mut Vec<ProfileWarning>,
-) -> Result<ShadowsocksProxyConfig, ConfigError> {
+) -> Result<Option<ShadowsocksProxyConfig>, ConfigError> {
     let (host, port) = parse_host_and_port(name, tokens, line_no)?;
     let mut cipher: Option<ShadowsocksCipher> = None;
     let mut password: Option<Zeroizing<String>> = None;
@@ -567,13 +678,36 @@ fn parse_ss_proxy(
         if trimmed.is_empty() {
             continue;
         }
-        let (k, v) = split_option_kv(trimmed, line_no, "Proxy")?;
+        let Some((k, v)) = try_split_option_kv(trimmed) else {
+            if normalize_option_key(trimmed) == "udp-relay" {
+                udp_relay = true;
+            } else {
+                warnings.push(ProfileWarning::new(
+                    Some(line_no),
+                    Some("Proxy".to_owned()),
+                    WarningCode::UnknownProxyOption,
+                    format!("ignoring unrecognized bare ss flag '{trimmed}' on proxy '{name}'"),
+                ));
+            }
+            continue;
+        };
         let key_norm = normalize_option_key(k);
         let val = unquote_value(v);
 
         match key_norm.as_str() {
             "encrypt-method" | "method" | "cipher" => {
-                cipher = Some(parse_ss_cipher(&val, line_no)?);
+                let Some(parsed_cipher) = parse_ss_cipher(&val) else {
+                    warnings.push(ProfileWarning::new(
+                        Some(line_no),
+                        Some("Proxy".to_owned()),
+                        WarningCode::UnsupportedProxyType,
+                        format!(
+                            "unsupported Shadowsocks cipher '{val}' for '{name}' preserved inertly in CST and skipped"
+                        ),
+                    ));
+                    return Ok(None);
+                };
+                cipher = Some(parsed_cipher);
             }
             "password" => {
                 if val.is_empty() {
@@ -598,6 +732,37 @@ fn parse_ss_proxy(
             }
             "ip-version" => ip_version = parse_ip_version(&val, line_no)?,
             "underlying-proxy" => underlying_proxy = non_empty_opt(&val),
+            // Out-of-scope obfs and ShadowTLS transports cannot run as plain Shadowsocks (V001).
+            "obfs" | "obfs-host" | "obfs-uri"
+                if !val.is_empty()
+                    && !matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "none" | "false" | "off" | "0"
+                    ) =>
+            {
+                warnings.push(ProfileWarning::new(
+                    Some(line_no),
+                    Some("Proxy".to_owned()),
+                    WarningCode::UnsupportedProxyType,
+                    format!(
+                        "Shadowsocks proxy '{name}' uses out-of-scope '{k}' transport; preserved inertly and skipped"
+                    ),
+                ));
+                return Ok(None);
+            }
+            "shadow-tls-password" | "shadow-tls-version" | "shadow-tls-sni" if !val.is_empty() => {
+                warnings.push(ProfileWarning::new(
+                    Some(line_no),
+                    Some("Proxy".to_owned()),
+                    WarningCode::UnsupportedProxyType,
+                    format!(
+                        "Shadowsocks proxy '{name}' uses out-of-scope ShadowTLS ('{k}'); preserved inertly and skipped"
+                    ),
+                ));
+                return Ok(None);
+            }
+            "obfs" | "obfs-host" | "obfs-uri" | "tfo" | "fast-open" | "mptcp" | "tos"
+            | "test-url" | "test-timeout" | "interface" => {}
             _ => {
                 warnings.push(ProfileWarning::new(
                     Some(line_no),
@@ -624,7 +789,7 @@ fn parse_ss_proxy(
         )
     })?;
 
-    Ok(ShadowsocksProxyConfig {
+    Ok(Some(ShadowsocksProxyConfig {
         host,
         port,
         cipher,
@@ -633,7 +798,7 @@ fn parse_ss_proxy(
         eih,
         ip_version,
         underlying_proxy,
-    })
+    }))
 }
 
 fn compile_proxy_group_section(
@@ -641,6 +806,8 @@ fn compile_proxy_group_section(
     header_line: usize,
     groups: &mut Vec<ProxyGroupConfig>,
     seen_names: &mut HashSet<String>,
+    skipped_proxy_names: &HashSet<String>,
+    skipped_group_names: &mut HashSet<String>,
     warnings: &mut Vec<ProfileWarning>,
 ) -> Result<(), ConfigError> {
     for (offset, raw) in section.lines.iter().enumerate() {
@@ -663,6 +830,7 @@ fn compile_proxy_group_section(
             "select" => ProxyGroupKind::Select,
             "smart" => ProxyGroupKind::Smart,
             other => {
+                skipped_group_names.insert(name.clone());
                 warnings.push(ProfileWarning::new(
                     Some(line_no),
                     Some("Proxy Group".to_owned()),
@@ -683,9 +851,11 @@ fn compile_proxy_group_section(
             policy_paths: Vec::new(),
             policy_regex_filter: None,
             include_other_groups: Vec::new(),
+            include_all_proxies: false,
             hidden: false,
             test_url: None,
             interval_secs: None,
+            update_interval_secs: None,
             tolerance_ms: None,
         };
 
@@ -714,8 +884,25 @@ fn compile_proxy_group_section(
                             }
                         }
                     }
+                    "include-all-proxies" => {
+                        group.include_all_proxies =
+                            parse_bool(&val, line_no, "Proxy Group", "include-all-proxies")?;
+                    }
                     "hidden" => {
                         group.hidden = parse_bool(&val, line_no, "Proxy Group", "hidden")?;
+                    }
+                    "no-alert" | "evaluate-before-use" => {
+                        let _ = parse_bool(&val, line_no, "Proxy Group", &key_norm)?;
+                    }
+                    "update-interval" => {
+                        let secs = val.parse::<u64>().map_err(|_| {
+                            ConfigError::at(
+                                line_no,
+                                "Proxy Group",
+                                format!("invalid update-interval '{val}' on group '{name}'"),
+                            )
+                        })?;
+                        group.update_interval_secs = Some(secs);
                     }
                     "url" => {
                         group.test_url = non_empty_opt(&val);
@@ -750,8 +937,28 @@ fn compile_proxy_group_section(
                     }
                 }
             } else {
-                group.members.push(unquote_value(trimmed));
+                let member = unquote_value(trimmed);
+                if skipped_proxy_names.contains(&member) {
+                    warnings.push(ProfileWarning::new(
+                        Some(line_no),
+                        Some("Proxy Group".to_owned()),
+                        WarningCode::UnsupportedProxyType,
+                        format!(
+                            "omitting inert unsupported proxy '{member}' from active members of group '{name}'"
+                        ),
+                    ));
+                } else {
+                    group.members.push(member);
+                }
             }
+        }
+
+        if group.members.is_empty()
+            && group.include_other_groups.is_empty()
+            && group.policy_paths.is_empty()
+            && !group.include_all_proxies
+        {
+            group.members.push("REJECT".to_owned());
         }
 
         if !seen_names.insert(name.clone()) {
@@ -847,7 +1054,14 @@ fn compile_rule_section(
             (true, trimmed)
         };
 
-        let (body, _comment) = split_inline_comment(rule_text);
+        let (cleaned_rule, platform_tag) = strip_rule_platform_tag(rule_text);
+        if let Some(tag) = platform_tag
+            && !tag.matches_current_platform()
+        {
+            continue;
+        }
+
+        let (body, _comment) = split_inline_comment(&cleaned_rule);
         let body = body.trim();
         if body.is_empty() {
             continue;
@@ -860,7 +1074,7 @@ fn compile_rule_section(
     Ok(())
 }
 
-fn parse_top_level_rule(
+pub(crate) fn parse_top_level_rule(
     body: &str,
     line_no: usize,
     cst_index: usize,
@@ -894,6 +1108,7 @@ fn parse_top_level_rule(
         return Ok(Some(ParsedRuleLine {
             line: line_no,
             cst_index,
+            source_module: None,
             enabled,
             expr: RuleExpr::Leaf {
                 kind: RuleKind::Final,
@@ -926,6 +1141,7 @@ fn parse_top_level_rule(
         return Ok(Some(ParsedRuleLine {
             line: line_no,
             cst_index,
+            source_module: None,
             enabled,
             expr,
             policy,
@@ -971,6 +1187,7 @@ fn parse_top_level_rule(
     Ok(Some(ParsedRuleLine {
         line: line_no,
         cst_index,
+        source_module: None,
         enabled,
         expr: RuleExpr::Leaf {
             kind,
@@ -1112,6 +1329,7 @@ fn parse_leaf_rule_kind(head: &str) -> Option<RuleKind> {
         "DOMAIN" => Some(RuleKind::Domain),
         "DOMAIN-SUFFIX" => Some(RuleKind::DomainSuffix),
         "DOMAIN-KEYWORD" => Some(RuleKind::DomainKeyword),
+        "DOMAIN-WILDCARD" => Some(RuleKind::DomainWildcard),
         "DOMAIN-SET" => Some(RuleKind::DomainSet),
         "RULE-SET" => Some(RuleKind::RuleSet),
         "IP-CIDR" => Some(RuleKind::IpCidr),
@@ -1125,6 +1343,101 @@ fn parse_leaf_rule_kind(head: &str) -> Option<RuleKind> {
         "PROCESS-NAME" => Some(RuleKind::ProcessName),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RulePlatformTag {
+    Macos,
+    Ios,
+    Tvos,
+}
+
+impl RulePlatformTag {
+    pub(crate) const fn matches_current_platform(self) -> bool {
+        match self {
+            Self::Macos => cfg!(target_os = "macos"),
+            Self::Ios => cfg!(target_os = "ios"),
+            Self::Tvos => cfg!(target_os = "tvos"),
+        }
+    }
+}
+
+/// Strips trailing Surge platform tags (`#!macos-only`, `#!ios-only`, `#!tvos-only`), whether
+/// whitespace-separated (`pre-matching #!macos-only`) or attached (`pre-matching#!macos-only`),
+/// stopping before any earlier unquoted inline comment marker (`//`, `;`, or ` # `) and leaving
+/// quoted strings intact.
+pub(crate) fn strip_rule_platform_tag(rule_text: &str) -> (String, Option<RulePlatformTag>) {
+    let bytes = rule_text.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut prev_ws = false;
+    let mut seen_non_ws = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            prev_ws = false;
+            seen_non_ws = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            prev_ws = false;
+            seen_non_ws = true;
+            i += 1;
+            continue;
+        }
+        if b == b'#' && bytes.get(i + 1) == Some(&b'!') {
+            let rest = &rule_text[i..];
+            let token_end = rest
+                .find(|c: char| c.is_ascii_whitespace() || c == ',')
+                .unwrap_or(rest.len());
+            let token = &rest[..token_end];
+            let tag = if token.eq_ignore_ascii_case("#!macos-only") {
+                Some(RulePlatformTag::Macos)
+            } else if token.eq_ignore_ascii_case("#!ios-only") {
+                Some(RulePlatformTag::Ios)
+            } else if token.eq_ignore_ascii_case("#!tvos-only") {
+                Some(RulePlatformTag::Tvos)
+            } else {
+                None
+            };
+            if let Some(matched) = tag {
+                let before = rule_text[..i].trim_end();
+                let after = &rule_text[i + token_end..];
+                let mut combined = String::with_capacity(before.len() + after.len());
+                combined.push_str(before);
+                combined.push_str(after);
+                return (combined, Some(matched));
+            }
+        }
+        // Stop scanning if an earlier unquoted inline comment (` # `, ` ; `, or ` // `) starts so
+        // platform tags written inside human comments are never activated.
+        if seen_non_ws
+            && prev_ws
+            && (b == b'#' || b == b';' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')))
+        {
+            break;
+        }
+        if b.is_ascii_whitespace() {
+            prev_ws = true;
+        } else {
+            prev_ws = false;
+            seen_non_ws = true;
+        }
+        i += 1;
+    }
+
+    (rule_text.to_owned(), None)
 }
 
 fn parse_rule_options(
@@ -1142,6 +1455,9 @@ fn parse_rule_options(
             "no-resolve" => opts.no_resolve = true,
             "pre-matching" => opts.pre_matching = true,
             "dns-failed" => opts.dns_failed = true,
+            // Velum's sniffer evaluates both TLS SNI and HTTP Host on every domain rule, so Surge's
+            // `extended-matching` modifier is already satisfied without warning noise.
+            "extended-matching" => {}
             other => {
                 warnings.push(ProfileWarning::new(
                     Some(line_no),
@@ -1198,43 +1514,51 @@ pub(crate) fn strip_outer_parens(s: &str) -> Option<&str> {
     }
 }
 
-fn parse_listen_addr(
+fn parse_listen_addrs(
     val: &str,
     line_no: usize,
     key: &str,
-    warnings: &mut Vec<ProfileWarning>,
-) -> Result<SocketAddr, ConfigError> {
+) -> Result<Vec<SocketAddr>, ConfigError> {
     let parts = parse_csv_strings(val, line_no, "General")?;
-    let first = parts
-        .first()
-        .ok_or_else(|| ConfigError::at(line_no, "General", format!("{key} must not be empty")))?;
-    let primary = parse_socket_addr(first, line_no, key)?;
-    for extra in &parts[1..] {
-        let _ = parse_socket_addr(extra, line_no, key)?;
-        warnings.push(ProfileWarning::new(
-            Some(line_no),
-            Some("General".to_owned()),
-            WarningCode::ExtraListenAddress,
-            format!("ignoring extra {key} address '{extra}'; primary listener is {primary}"),
+    if parts.is_empty() {
+        return Err(ConfigError::at(
+            line_no,
+            "General",
+            format!("{key} must not be empty"),
         ));
     }
-    Ok(primary)
+    let mut addrs = Vec::with_capacity(parts.len());
+    for raw in &parts {
+        let sa = parse_socket_addr(raw, line_no, key)?;
+        if !addrs.contains(&sa) {
+            addrs.push(sa);
+        }
+    }
+    Ok(addrs)
 }
 
 fn parse_socket_addr(val: &str, line_no: usize, key: &str) -> Result<SocketAddr, ConfigError> {
-    val.trim().parse::<SocketAddr>().map_err(|_| {
-        ConfigError::at(
-            line_no,
-            "General",
-            format!("invalid {key} socket address '{val}'"),
-        )
-    })
+    let trimmed = val.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    // Surge also accepts bare port numbers (such as `http-listen = 23333`) defaulting to loopback.
+    if let Ok(port) = trimmed.parse::<u16>()
+        && port > 0
+    {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    Err(ConfigError::at(
+        line_no,
+        "General",
+        format!("invalid {key} socket address '{val}'"),
+    ))
 }
 
 fn parse_bool(val: &str, line_no: usize, section: &str, key: &str) -> Result<bool, ConfigError> {
     match val.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "1" | "on" => Ok(true),
-        "false" | "no" | "0" | "off" => Ok(false),
+        "true" | "yes" | "1" | "on" | "enable" | "enabled" => Ok(true),
+        "false" | "no" | "0" | "off" | "disable" | "disabled" => Ok(false),
         other => Err(ConfigError::at(
             line_no,
             section,
@@ -1243,16 +1567,30 @@ fn parse_bool(val: &str, line_no: usize, section: &str, key: &str) -> Result<boo
     }
 }
 
-fn parse_block_quic(val: &str, line_no: usize) -> Result<BlockQuicMode, ConfigError> {
+fn parse_ipv6_vif(val: &str, line_no: usize) -> Result<bool, ConfigError> {
     match val.trim().to_ascii_lowercase().as_str() {
-        "false" | "off" | "0" => Ok(BlockQuicMode::Off),
-        "true" | "on" | "1" | "auto" | "all-proxy" => Ok(BlockQuicMode::On),
-        "all" => Ok(BlockQuicMode::All),
+        "true" | "yes" | "1" | "on" | "enable" | "enabled" | "always" | "auto" => Ok(true),
+        "false" | "no" | "0" | "off" | "disable" | "disabled" => Ok(false),
         other => Err(ConfigError::at(
             line_no,
             "General",
             format!(
-                "invalid block-quic value '{other}' (expected false/off, true/on/auto, or all)"
+                "invalid ipv6-vif value '{other}' (expected true/always/auto/enabled or false/disabled)"
+            ),
+        )),
+    }
+}
+
+fn parse_block_quic(val: &str, line_no: usize) -> Result<BlockQuicMode, ConfigError> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "false" | "off" | "0" | "disable" | "disabled" => Ok(BlockQuicMode::Off),
+        "true" | "on" | "1" | "auto" | "adaptive" | "all-proxy" => Ok(BlockQuicMode::On),
+        "all" | "always" => Ok(BlockQuicMode::All),
+        other => Err(ConfigError::at(
+            line_no,
+            "General",
+            format!(
+                "invalid block-quic value '{other}' (expected false/off, true/on/auto/adaptive, or all)"
             ),
         )),
     }
@@ -1300,6 +1638,12 @@ fn parse_target_host(raw: &str, line_no: usize, section: &str) -> Result<TargetH
         .unwrap_or(trimmed);
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         Ok(TargetHost::from_ip(ip))
+    } else if unbracketed.contains(['[', ']', ':']) {
+        Err(ConfigError::at(
+            line_no,
+            section,
+            format!("malformed proxy host '{trimmed}': invalid IPv6 literal or domain"),
+        ))
     } else {
         Ok(TargetHost::from_domain(unbracketed))
     }
@@ -1335,19 +1679,33 @@ fn parse_ip_version(val: &str, line_no: usize) -> Result<IpVersionPref, ConfigEr
     }
 }
 
-fn parse_ss_cipher(val: &str, line_no: usize) -> Result<ShadowsocksCipher, ConfigError> {
+pub(crate) fn parse_bauta_datapath(
+    val: &str,
+    line_no: usize,
+) -> Result<BautaDatapath, ConfigError> {
     match val.trim().to_ascii_lowercase().as_str() {
-        "aes-128-gcm" => Ok(ShadowsocksCipher::Aes128Gcm),
-        "aes-256-gcm" => Ok(ShadowsocksCipher::Aes256Gcm),
-        "chacha20-ietf-poly1305" => Ok(ShadowsocksCipher::ChaCha20IetfPoly1305),
-        "2022-blake3-aes-128-gcm" => Ok(ShadowsocksCipher::Blake3_2022Aes128Gcm),
-        "2022-blake3-aes-256-gcm" => Ok(ShadowsocksCipher::Blake3_2022Aes256Gcm),
-        "2022-blake3-chacha20-poly1305" => Ok(ShadowsocksCipher::Blake3_2022ChaCha20Poly1305),
+        "auto" => Ok(BautaDatapath::Auto),
+        "network-framework" | "network_framework" => Ok(BautaDatapath::NetworkFramework),
+        "socket" => Ok(BautaDatapath::Socket),
         other => Err(ConfigError::at(
             line_no,
             "Proxy",
-            format!("unsupported Shadowsocks cipher '{other}'"),
+            format!("invalid datapath '{other}' (expected auto, network-framework, or socket)"),
         )),
+    }
+}
+
+/// Parses a supported Shadowsocks AEAD or Shadowsocks-2022 cipher identifier case-insensitively.
+#[must_use]
+pub fn parse_ss_cipher(val: &str) -> Option<ShadowsocksCipher> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "aes-128-gcm" => Some(ShadowsocksCipher::Aes128Gcm),
+        "aes-256-gcm" => Some(ShadowsocksCipher::Aes256Gcm),
+        "chacha20-ietf-poly1305" => Some(ShadowsocksCipher::ChaCha20IetfPoly1305),
+        "2022-blake3-aes-128-gcm" => Some(ShadowsocksCipher::Blake3_2022Aes128Gcm),
+        "2022-blake3-aes-256-gcm" => Some(ShadowsocksCipher::Blake3_2022Aes256Gcm),
+        "2022-blake3-chacha20-poly1305" => Some(ShadowsocksCipher::Blake3_2022ChaCha20Poly1305),
+        _ => None,
     }
 }
 
@@ -1485,15 +1843,6 @@ fn validate_basic_auth(
             format!("proxy '{name}' must set both username and password or neither"),
         )),
     }
-}
-
-fn split_option_kv<'a>(
-    token: &'a str,
-    line_no: usize,
-    section: &str,
-) -> Result<(&'a str, &'a str), ConfigError> {
-    try_split_option_kv(token)
-        .ok_or_else(|| ConfigError::at(line_no, section, "expected 'key=value' option"))
 }
 
 pub(crate) fn try_split_option_kv(token: &str) -> Option<(&str, &str)> {

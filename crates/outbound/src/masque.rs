@@ -593,6 +593,14 @@ struct StartupSignature {
     has_obfuscation_key: bool,
     fec_enabled: bool,
     underlying_proxy: Option<String>,
+    datapath: Option<InProcessDatapath>,
+}
+
+fn carrier_datapath(carrier: &MasqueCarrierConfig) -> Option<InProcessDatapath> {
+    match carrier {
+        MasqueCarrierConfig::Direct { datapath, .. } => Some(*datapath),
+        MasqueCarrierConfig::Chained { .. } | MasqueCarrierConfig::CustomTransport { .. } => None,
+    }
 }
 
 /// Configuration for [`BautaOutbound`] (`session_auth = true`, pinned TLS, optional obfuscation,
@@ -677,6 +685,8 @@ pub struct MasqueConfig {
     pub ml_dsa_cert_fingerprint_sha256: Option<String>,
     /// Optional ML-DSA parameter set restriction.
     pub ml_dsa_algorithm: Option<MlDsaAlgorithm>,
+    /// Optional Base64 ECHConfigList (`ech-config`, used when pinned TLS is active).
+    pub ech_config: Option<String>,
     /// Optional custom `rustls::ClientConfig` override for WebPKI mode (used by `rcgen` tests).
     pub custom_tls: Option<Arc<RustlsClientConfig>>,
     /// Assumed initial RTT (`10..=10_000` ms, default `333 ms`).
@@ -703,6 +713,7 @@ impl fmt::Debug for MasqueConfig {
                 &self.ml_dsa_cert_fingerprint_sha256,
             )
             .field("ml_dsa_algorithm", &self.ml_dsa_algorithm)
+            .field("ech_config", &self.ech_config)
             .field("custom_tls", &self.custom_tls.is_some())
             .field("initial_rtt", &self.initial_rtt)
             .finish()
@@ -839,6 +850,7 @@ impl BautaOutbound {
             has_obfuscation_key: config.obfuscation_key.is_some(),
             fec_enabled: config.fec.is_some(),
             underlying_proxy: carrier_underlying_name(&config.carrier),
+            datapath: carrier_datapath(&config.carrier),
         };
         let server_label = TargetAddr::new(config.host.clone(), config.port).authority();
         let (carrier, outer_overhead) =
@@ -912,6 +924,7 @@ impl BautaOutbound {
             && sig.has_obfuscation_key == next.obfuscation_key.is_some()
             && sig.fec_enabled == next.fec.is_some()
             && sig.underlying_proxy == carrier_underlying_name(&next.carrier)
+            && sig.datapath == carrier_datapath(&next.carrier)
     }
 
     /// Hot-reloads TLS, SNI, credentials, initial RTT, and FEC ceilings in place from `next`,
@@ -1037,7 +1050,7 @@ impl MasqueOutbound {
                 config.server_cert_fingerprint_sha256.as_deref(),
                 config.ml_dsa_cert_fingerprint_sha256.as_deref(),
                 config.ml_dsa_algorithm,
-                None,
+                config.ech_config.as_deref(),
             )?
         } else {
             InProcessTls::Custom(build_webpki_quinn_config(config.custom_tls)?)
@@ -1050,6 +1063,7 @@ impl MasqueOutbound {
             has_obfuscation_key: false,
             fec_enabled: false,
             underlying_proxy: carrier_underlying_name(&config.carrier),
+            datapath: carrier_datapath(&config.carrier),
         };
         let server_label = TargetAddr::new(config.host.clone(), config.port).authority();
         let (carrier, outer_overhead) =

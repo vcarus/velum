@@ -14,6 +14,7 @@ use velumd::{Cli, EngineOptions, RedactedLogLayer, VelumRuntime, check_profile};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    raise_nofile_rlimit(65_536);
     let cli = Cli::parse();
 
     if cli.check {
@@ -43,4 +44,21 @@ async fn main() -> Result<()> {
 
     let runtime = VelumRuntime::start(cli, EngineOptions::default(), log_buffer).await?;
     runtime.run_until_signal().await
+}
+
+/// Raises the soft open-file limit (`RLIMIT_NOFILE`) above macOS `launchd`'s 256-fd default so
+/// 500+ concurrent TCP/UDP flows never hit `EMFILE` (V002).
+fn raise_nofile_rlimit(desired: u64) {
+    let current = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    let target = match current.maximum {
+        Some(max) => desired.min(max),
+        None => desired,
+    };
+    if current.current.is_none_or(|cur| cur < target) {
+        let updated = rustix::process::Rlimit {
+            current: Some(target),
+            maximum: current.maximum,
+        };
+        let _ = rustix::process::setrlimit(rustix::process::Resource::Nofile, updated);
+    }
 }

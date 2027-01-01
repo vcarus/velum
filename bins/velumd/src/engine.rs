@@ -16,20 +16,28 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use velum_config_surge::{
-    BlockQuicMode as CfgBlockQuicMode, BuiltInPolicy, IpVersionPref as CfgIpVersionPref,
-    MlDsaAlgorithm as CfgMlDsaAlgorithm, NamedProxy, ProfileDocument, ProfileWarning, ProxyConfig,
-    ProxyGroupKind, ShadowsocksCipher as CfgSsCipher, UdpUnsupportedBehaviour, VelumProfile,
+    BautaDatapath, BlockQuicMode as CfgBlockQuicMode, BuiltInPolicy, HostValue,
+    IpVersionPref as CfgIpVersionPref, MlDsaAlgorithm as CfgMlDsaAlgorithm, NamedProxy,
+    ProfileDocument, ProfileWarning, ProxyConfig, ProxyGroupKind, SgModuleInput,
+    SgModuleOverlayReport, ShadowsocksCipher as CfgSsCipher, UdpUnsupportedBehaviour, VelumProfile,
+    expand_inline_group_members,
 };
-use velum_control::{ExternalResourceStatus, LockdownState, RedactedLogBuffer};
-use velum_core_types::{OutboundDialer, TargetAddr, TargetHost};
+use velum_control::{
+    ExternalResourceKind, ExternalResourceStatus, LockdownState, RedactedLogBuffer,
+};
+use velum_core_types::{
+    BoxFuture, DialError, DomainSource, InboundSource, OutboundDialer, ProxyDatagram, ProxyStream,
+    SessionMeta, TargetAddr, TargetHost, TransportProtocol,
+};
 use velum_dns_fakeip::{
     DnsEngine, DnsUpstream, PreMatchRejectFn, serve_tcp_listener, serve_udp_socket,
 };
 use velum_fetch::{ResourceCache, ResourceFetcher};
 use velum_inbound::{
     BlockQuicMode as InboundBlockQuicMode, DcEndpointMap, FlowTracker, InboundRouter,
-    MtProtoConfig, MtProtoInboundSecret, PolicyLookup, ProcessLookupFn, RouterConfig,
-    serve_http_listener, serve_mtproto_listener, serve_socks5_listener,
+    LocalHostOverrides, MtProtoConfig, MtProtoInboundSecret, PolicyLookup, ProcessLookupFn,
+    ProxyHostTarget, RouterConfig, serve_http_listener, serve_mtproto_listener,
+    serve_socks5_listener,
 };
 use velum_netstack_utun::DEFAULT_UTUN_MTU;
 use velum_outbound::{
@@ -44,17 +52,24 @@ use velum_platform_apple::{
     HelperEngineClient, HelperIpcError, PhysicalInterfaceMonitor, lookup_local_socket_process,
 };
 use velum_policy_group::{
-    GroupKind, GroupSpec, PolicyNode, PolicyRegistry, SelectionPersistence, SmartConfig,
+    GroupKind, GroupSpec, PolicyNode, PolicyRegistry, ProbeTarget, SelectionPersistence,
+    SmartConfig,
 };
-use velum_rule_engine::{GeoAsnLookup, RouterEngine, RouterSnapshot, RuleAction};
+use velum_rule_engine::{
+    CompiledRuleKind, GeoAsnLookup, Phase1Result, RouterEngine, RouterSnapshot, RuleAction,
+};
 use velum_sniff::DEFAULT_SNIFF_TIMEOUT;
 use velum_utun_ffi::{MAX_UTUN_MTU, MIN_UTUN_MTU};
 
 use crate::cli::{Cli, ResolvedPaths};
 use crate::control::DaemonControlHandler;
 use crate::dns_builder::{SwappableDnsResolver, build_dns_stack};
+use crate::modules::{
+    load_enabled_modules, load_module_registry, now_unix_secs, refresh_remote_modules,
+};
 use crate::resources::{
-    LoadedExternalResources, load_external_resources_cache_first, refresh_remote_resources,
+    DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS, LoadedExternalResources, collect_resource_descriptors,
+    is_http_url, load_external_resources_cache_first, refresh_remote_resources_matching,
 };
 use crate::tun_bridge::{
     EnhancedGeneralSnapshot, EnhancedModeError, RunningEnhancedSession, map_helper_lockdown_state,
@@ -106,15 +121,21 @@ pub struct EngineOptions {
     /// Disable `velum-control` peer verification (default `false` in production; used on Linux
     /// and unprivileged tests).
     pub skip_control_peer_verify: bool,
+    /// Permit cleartext `http://127.0.0.1` / `http://[::1]` resource fetches strictly in tests.
+    pub allow_loopback_http_fetch: bool,
 }
 
 /// Bound listener addresses exposed by a running [`VelumRuntime`].
 #[derive(Debug, Clone, Default)]
 pub struct BoundAddrs {
-    /// Bound HTTP proxy listener address, if configured.
+    /// Primary bound HTTP proxy listener address, if configured.
     pub http: Option<SocketAddr>,
-    /// Bound SOCKS5 proxy listener address, if configured.
+    /// Additional bound HTTP proxy listener addresses beyond the primary listener.
+    pub http_extra: Vec<SocketAddr>,
+    /// Primary bound SOCKS5 proxy listener address, if configured.
     pub socks5: Option<SocketAddr>,
+    /// Additional bound SOCKS5 proxy listener addresses beyond the primary listener.
+    pub socks5_extra: Vec<SocketAddr>,
     /// Bound Telegram MTProto listener address, if configured.
     pub mtproto: Option<SocketAddr>,
     /// Bound local UDP DNS listener address, if `--dns-listen` was supplied.
@@ -157,7 +178,7 @@ pub(crate) fn validate_profile_text(raw: &str) -> Result<CheckReport> {
         .compile()
         .map_err(|err| anyhow!("failed to compile profile: {err}"))?;
 
-    let specs = build_chain_specs(&profile.proxies, &HashMap::new());
+    let specs = build_chain_specs(&profile, &HashMap::new())?;
     let plan = validate_and_plan_chains(&specs)
         .map_err(|err| anyhow!("proxy chain validation failed: {err}"))?;
 
@@ -308,6 +329,9 @@ impl PolicyLookup for SwappablePolicyLookup {
 struct DnsFingerprint {
     ipv6: bool,
     ipv6_vif: bool,
+    read_etc_hosts: bool,
+    etc_hosts_meta: Option<(u128, u64)>,
+    exclude_simple_hostnames: bool,
     dns_server: Vec<String>,
     encrypted_dns_server: Vec<String>,
     rule_dns_server: Vec<String>,
@@ -318,9 +342,24 @@ struct DnsFingerprint {
 
 impl DnsFingerprint {
     fn from_profile(profile: &VelumProfile, tier2_policy: Option<String>) -> Self {
+        let etc_hosts_meta = if profile.general.read_etc_hosts {
+            std::fs::metadata("/etc/hosts").ok().map(|meta| {
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                (mtime_ns, meta.len())
+            })
+        } else {
+            None
+        };
         Self {
             ipv6: profile.general.ipv6,
             ipv6_vif: profile.general.ipv6_vif,
+            read_etc_hosts: profile.general.read_etc_hosts,
+            etc_hosts_meta,
+            exclude_simple_hostnames: profile.general.exclude_simple_hostnames,
             dns_server: profile.general.dns_server.clone(),
             encrypted_dns_server: profile.general.encrypted_dns_server.clone(),
             rule_dns_server: profile.general.rule_dns_server.clone(),
@@ -339,6 +378,7 @@ pub(crate) struct ActiveProfileState {
     pub doc: ProfileDocument,
     pub profile: VelumProfile,
     pub external_resources: Vec<ExternalResourceStatus>,
+    pub module_reports: Vec<SgModuleOverlayReport>,
 }
 
 /// Mutable mode and cached telemetry state shared between engine tasks and control RPC.
@@ -459,8 +499,8 @@ impl RunningDnsServer {
 }
 
 struct ListenerSupervisor {
-    http: Option<RunningListener<SimpleListenerKey>>,
-    socks5: Option<RunningListener<SimpleListenerKey>>,
+    http: Vec<RunningListener<SimpleListenerKey>>,
+    socks5: Vec<RunningListener<SimpleListenerKey>>,
     mtproto: Option<RunningListener<MtProtoListenerKey>>,
     dns: Option<RunningDnsServer>,
 }
@@ -468,18 +508,18 @@ struct ListenerSupervisor {
 impl ListenerSupervisor {
     fn new() -> Self {
         Self {
-            http: None,
-            socks5: None,
+            http: Vec::new(),
+            socks5: Vec::new(),
             mtproto: None,
             dns: None,
         }
     }
 
     async fn stop_all(&mut self) {
-        if let Some(l) = self.http.take() {
+        for l in self.http.drain(..) {
             l.stop().await;
         }
-        if let Some(l) = self.socks5.take() {
+        for l in self.socks5.drain(..) {
             l.stop().await;
         }
         if let Some(l) = self.mtproto.take() {
@@ -495,9 +535,11 @@ impl ListenerSupervisor {
 pub(crate) struct DaemonState {
     pub started_at: Instant,
     pub profile_dir: PathBuf,
+    pub state_dir: PathBuf,
     pub control_socket: PathBuf,
     pub helper_engine_socket: PathBuf,
     pub dns_listen_arg: Option<SocketAddr>,
+    pub utun_mtu_override: Option<u16>,
     pub options: EngineOptions,
     pub cache: ResourceCache,
     pub fetcher: ResourceFetcher,
@@ -521,6 +563,8 @@ pub(crate) struct DaemonState {
     listeners: AsyncMutex<ListenerSupervisor>,
     enhanced_session: AsyncMutex<Option<RunningEnhancedSession>>,
     reload_lock: AsyncMutex<()>,
+    refresh_lock: AsyncMutex<()>,
+    pub module_lock: AsyncMutex<()>,
 }
 
 impl DaemonState {
@@ -537,8 +581,17 @@ impl DaemonState {
 
         let doc = ProfileDocument::parse(&raw_text)
             .map_err(|err| anyhow!("profile CST parse failed: {err}"))?;
-        let profile = doc
-            .compile()
+        let loaded_modules = load_enabled_modules(&self.profile_dir, &self.state_dir);
+        let module_inputs: Vec<SgModuleInput<'_>> = loaded_modules
+            .iter()
+            .map(|m| SgModuleInput {
+                id: m.record.id.as_str(),
+                content: m.content.as_str(),
+                arguments: &m.record.arguments,
+            })
+            .collect();
+        let (profile, module_reports) = doc
+            .compile_with_modules(&module_inputs)
             .map_err(|err| anyhow!("profile compile failed: {err}"))?;
 
         let loaded_ext =
@@ -550,25 +603,41 @@ impl DaemonState {
             .unwrap_or_else(|| Arc::clone(&loaded_ext.geo_asn));
 
         let rules_text = extract_active_rules_text(&doc);
-        let new_rule_snapshot =
-            RouterSnapshot::from_rules_text(&rules_text, &loaded_ext.rule_resources, geo_asn)
-                .map_err(|err| anyhow!("rule compilation failed: {err}"))?;
+        let module_rule_lines: Vec<String> = module_reports
+            .iter()
+            .filter(|r| r.applied)
+            .flat_map(|r| r.rule_lines.iter().cloned())
+            .collect();
+        let new_rule_snapshot = build_router_snapshot_with_module_rules(
+            &rules_text,
+            &module_rule_lines,
+            &loaded_ext.rule_resources,
+            geo_asn,
+        )?;
 
-        // Validate proxy chains BEFORE touching live state.
+        // Validate proxy chains and unified proxy/group DAG BEFORE touching live state.
         let all_proxies = collect_all_proxies(&profile, &loaded_ext.group_subscription_proxies);
-        let specs = build_chain_specs(&profile.proxies, &loaded_ext.group_subscription_proxies);
+        let specs = build_chain_specs(&profile, &loaded_ext.group_subscription_proxies)?;
         let plan = validate_and_plan_chains(&specs)
             .map_err(|err| anyhow!("proxy chain validation failed: {err}"))?;
         for w in &plan.warnings {
             warn!(warning = %w, "proxy chain PMTU warning");
         }
 
-        // Preserve existing live SelectGroup selections overlaid on persisted disk selections.
+        // Preserve existing live SelectGroup selections and SmartGroup EWMA/cooldown telemetry
+        // across hot reloads so subscription refreshes never wipe learned Smart scores (V001).
+        let prev_policy_snapshot = self.policy_lookup.load();
+        let prev_smart_states = prev_policy_snapshot.registry.export_smart_states();
         let mut selections = self.selection_persistence.load().unwrap_or_default();
-        for (group, member) in self.policy_lookup.load().registry.current_selections() {
+        for (group, member) in prev_policy_snapshot.registry.current_selections() {
             selections.insert(group, member);
         }
 
+        let group_names: HashSet<String> = profile
+            .proxy_groups
+            .iter()
+            .map(|g| g.name.clone())
+            .collect();
         let dns_trait: Arc<dyn velum_core_types::DnsResolver> = self.dns_resolver.clone();
         let iface_provider = make_interface_provider(Arc::clone(&self.iface_monitor));
         let mut existing_bautas = self.bautas.lock().await;
@@ -577,6 +646,8 @@ impl DaemonState {
         let (outbound_registry, next_bautas, next_masques) = build_outbounds(
             &profile.general,
             &all_proxies,
+            &group_names,
+            Arc::clone(&self.policy_lookup),
             &plan,
             dns_trait,
             Arc::clone(&iface_provider),
@@ -584,8 +655,14 @@ impl DaemonState {
         )
         .await?;
 
-        let policy_registry =
-            build_policy_registry(&profile, &loaded_ext, &outbound_registry, &selections)?;
+        let policy_registry = build_policy_registry(
+            &profile,
+            &loaded_ext,
+            &group_names,
+            &outbound_registry,
+            &selections,
+        )?;
+        policy_registry.import_smart_states(&prev_smart_states);
 
         let policy_snapshot = Arc::new(PolicySnapshot {
             registry: Arc::clone(&policy_registry),
@@ -651,24 +728,30 @@ impl DaemonState {
         }
         drop(fp_guard);
 
-        // Update InboundRouter if RouterConfig changed, sharing the daemon-wide shutdown channel
-        // so previously spawned sessions observe daemon shutdown too (V001).
+        // Update InboundRouter if RouterConfig or proxy `[Host]` overrides changed, sharing the
+        // daemon-wide shutdown channel so previously spawned sessions observe shutdown too (V001).
         let router_cfg = build_router_config(&profile.general);
+        let host_overrides = build_local_host_overrides(&profile);
         let current_router = self.inbound_router.load_full();
-        let active_router = if current_router.config() == router_cfg {
+        let active_router = if current_router.config() == router_cfg
+            && current_router.local_host_overrides() == host_overrides.as_deref()
+        {
             current_router
         } else {
             let next_dns: Arc<dyn velum_core_types::DnsResolver> = self.dns_resolver.clone();
             let next_policies: Arc<dyn PolicyLookup> = self.policy_lookup.clone();
-            let next_router = Arc::new(InboundRouter::with_shutdown(
-                Arc::clone(&self.router_engine),
-                next_dns,
-                next_policies,
-                Arc::clone(&self.flow_tracker),
-                Some(make_process_lookup_fn()),
-                router_cfg,
-                self.shutdown_tx.clone(),
-            ));
+            let next_router = Arc::new(
+                InboundRouter::with_shutdown(
+                    Arc::clone(&self.router_engine),
+                    next_dns,
+                    next_policies,
+                    Arc::clone(&self.flow_tracker),
+                    Some(make_process_lookup_fn()),
+                    router_cfg,
+                    self.shutdown_tx.clone(),
+                )
+                .with_local_host_overrides(host_overrides),
+            );
             self.inbound_router.store(Arc::clone(&next_router));
             next_router
         };
@@ -690,6 +773,7 @@ impl DaemonState {
             active.doc = doc;
             active.profile = profile.clone();
             active.external_resources = loaded_ext.statuses;
+            active.module_reports = module_reports;
         }
 
         // Persist merged selections.
@@ -747,6 +831,7 @@ impl DaemonState {
 
                 match start_enhanced_session(
                     &self.helper_engine_socket,
+                    self.utun_mtu_override,
                     new_general,
                     Arc::clone(&self.router_engine),
                     Arc::clone(&self.dns_resolver),
@@ -855,124 +940,49 @@ impl DaemonState {
         let router_cfg = router.config();
         let allow_wifi = profile.general.allow_wifi_access;
 
-        // 1. HTTP listener: when the requested SocketAddr changes, bind the new socket BEFORE
-        // stopping the old listener so bind errors never leave the daemon without a listener.
-        let desired_http = profile
-            .general
-            .http_listen
-            .map(|requested| SimpleListenerKey {
-                requested,
-                allow_wifi_access: allow_wifi,
-                router_cfg,
-            });
-        if sup.http.as_ref().map(|r| &r.key) != desired_http.as_ref() {
-            match desired_http {
-                Some(key) => {
-                    let same_addr = sup
-                        .http
-                        .as_ref()
-                        .is_some_and(|old| old.key.requested == key.requested);
-                    let listener = if same_addr {
-                        if let Some(old) = sup.http.take() {
-                            old.stop().await;
-                        }
-                        TcpListener::bind(key.requested).await.with_context(|| {
-                            format!("failed to bind http-listen on {}", key.requested)
-                        })?
-                    } else {
-                        let bound = TcpListener::bind(key.requested).await.with_context(|| {
-                            format!("failed to bind http-listen on {}", key.requested)
-                        })?;
-                        if let Some(old) = sup.http.take() {
-                            old.stop().await;
-                        }
-                        bound
-                    };
-                    let bound_addr = listener.local_addr()?;
-                    let (tx, rx) = watch::channel(false);
-                    let task_router = Arc::clone(&router);
-                    let task = tokio::spawn(async move {
-                        if let Err(err) =
-                            serve_http_listener(listener, task_router, key.allow_wifi_access, rx)
-                                .await
-                        {
-                            warn!(%bound_addr, error = %err, "HTTP listener exited with error");
-                        }
-                    });
-                    info!(%bound_addr, "HTTP proxy listener bound");
-                    sup.http = Some(RunningListener {
-                        key,
-                        bound_addr,
-                        shutdown_tx: tx,
-                        task,
-                    });
-                }
-                None => {
-                    if let Some(old) = sup.http.take() {
-                        old.stop().await;
-                    }
-                }
-            }
-        }
+        // 1. HTTP listeners: bind all unique configured `http-listen` addresses, preserving
+        // unchanged listeners and binding new sockets BEFORE stopping removed ones.
+        let desired_http: Vec<SimpleListenerKey> = effective_listen_addrs(
+            profile.general.http_listen,
+            &profile.general.http_listen_addrs,
+        )
+        .into_iter()
+        .map(|requested| SimpleListenerKey {
+            requested,
+            allow_wifi_access: allow_wifi,
+            router_cfg,
+        })
+        .collect();
+        reconcile_multi_simple_listeners(
+            &mut sup.http,
+            &desired_http,
+            "http-listen",
+            false,
+            Arc::clone(&router),
+        )
+        .await?;
 
-        // 2. SOCKS5 listener.
-        let desired_socks5 = profile
-            .general
-            .socks5_listen
-            .map(|requested| SimpleListenerKey {
-                requested,
-                allow_wifi_access: allow_wifi,
-                router_cfg,
-            });
-        if sup.socks5.as_ref().map(|r| &r.key) != desired_socks5.as_ref() {
-            match desired_socks5 {
-                Some(key) => {
-                    let same_addr = sup
-                        .socks5
-                        .as_ref()
-                        .is_some_and(|old| old.key.requested == key.requested);
-                    let listener = if same_addr {
-                        if let Some(old) = sup.socks5.take() {
-                            old.stop().await;
-                        }
-                        TcpListener::bind(key.requested).await.with_context(|| {
-                            format!("failed to bind socks5-listen on {}", key.requested)
-                        })?
-                    } else {
-                        let bound = TcpListener::bind(key.requested).await.with_context(|| {
-                            format!("failed to bind socks5-listen on {}", key.requested)
-                        })?;
-                        if let Some(old) = sup.socks5.take() {
-                            old.stop().await;
-                        }
-                        bound
-                    };
-                    let bound_addr = listener.local_addr()?;
-                    let (tx, rx) = watch::channel(false);
-                    let task_router = Arc::clone(&router);
-                    let task = tokio::spawn(async move {
-                        if let Err(err) =
-                            serve_socks5_listener(listener, task_router, key.allow_wifi_access, rx)
-                                .await
-                        {
-                            warn!(%bound_addr, error = %err, "SOCKS5 listener exited with error");
-                        }
-                    });
-                    info!(%bound_addr, "SOCKS5 proxy listener bound");
-                    sup.socks5 = Some(RunningListener {
-                        key,
-                        bound_addr,
-                        shutdown_tx: tx,
-                        task,
-                    });
-                }
-                None => {
-                    if let Some(old) = sup.socks5.take() {
-                        old.stop().await;
-                    }
-                }
-            }
-        }
+        // 2. SOCKS5 listeners: bind all unique configured `socks5-listen` addresses so secondary
+        // ports (for example `127.0.0.1:1080, 127.0.0.1:1089`) match `IN-PORT` rules cleanly.
+        let desired_socks5: Vec<SimpleListenerKey> = effective_listen_addrs(
+            profile.general.socks5_listen,
+            &profile.general.socks5_listen_addrs,
+        )
+        .into_iter()
+        .map(|requested| SimpleListenerKey {
+            requested,
+            allow_wifi_access: allow_wifi,
+            router_cfg,
+        })
+        .collect();
+        reconcile_multi_simple_listeners(
+            &mut sup.socks5,
+            &desired_socks5,
+            "socks5-listen",
+            true,
+            Arc::clone(&router),
+        )
+        .await?;
 
         // 3. Local Telegram MTProto listener (requires both mtproto-listen and mtproto-secret).
         let desired_mtproto = match (
@@ -982,7 +992,7 @@ impl DaemonState {
             (Some(requested), Some(secret)) => Some(MtProtoListenerKey {
                 requested,
                 allow_wifi_access: allow_wifi,
-                prefer_ipv6: profile.general.ipv6,
+                prefer_ipv6: profile.general.mtproto_ipv6.unwrap_or(profile.general.ipv6),
                 secret_bytes: secret.as_bytes().to_vec(),
                 router_cfg,
             }),
@@ -1100,8 +1110,10 @@ impl DaemonState {
     pub(crate) async fn bound_addrs(&self) -> BoundAddrs {
         let sup = self.listeners.lock().await;
         BoundAddrs {
-            http: sup.http.as_ref().map(|l| l.bound_addr),
-            socks5: sup.socks5.as_ref().map(|l| l.bound_addr),
+            http: sup.http.first().map(|l| l.bound_addr),
+            http_extra: sup.http.iter().skip(1).map(|l| l.bound_addr).collect(),
+            socks5: sup.socks5.first().map(|l| l.bound_addr),
+            socks5_extra: sup.socks5.iter().skip(1).map(|l| l.bound_addr).collect(),
             mtproto: sup.mtproto.as_ref().map(|l| l.bound_addr),
             dns_udp: sup.dns.as_ref().map(|d| d.udp_addr),
             dns_tcp: sup.dns.as_ref().map(|d| d.tcp_addr),
@@ -1109,42 +1121,25 @@ impl DaemonState {
         }
     }
 
-    /// Refreshes remote external resources and triggers a hot reload of the active profile.
+    /// Builds a deadlock-free [`FailoverFetchDialer`] evaluating routing rules first, falling back
+    /// to `DIRECT`, and finally to the first static unchained leaf proxy on cold-cache bootstrap.
+    pub(crate) fn make_failover_fetch_dialer(&self, profile: VelumProfile) -> FailoverFetchDialer {
+        FailoverFetchDialer {
+            router_engine: Arc::clone(&self.router_engine),
+            policy_lookup: Arc::clone(&self.policy_lookup),
+            profile,
+        }
+    }
+
+    /// Refreshes remote external resources and remote `.sgmodule` files in two stages:
+    /// `PolicyPath` subscriptions first (with immediate hot reload when updated so subscription
+    /// carrier groups like `RelayHK` become populated), then remaining `RuleSet`/`DomainSet`/MMDB
+    /// and remote `.sgmodule` files (hot-reloading when any updated) (V001).
     pub(crate) async fn refresh_external_resources(
         self: &Arc<Self>,
         name: Option<&str>,
     ) -> Result<Vec<ExternalResourceStatus>> {
-        let (profile, active_name, active_path, raw_text) = {
-            let guard = self
-                .active_profile
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            (
-                guard.profile.clone(),
-                guard.name.clone(),
-                guard.path.clone(),
-                guard.raw_text.clone(),
-            )
-        };
-
-        let dialer = {
-            let snap = self.policy_lookup.load();
-            pick_tier2_dns_policy(&profile)
-                .and_then(|p| snap.registry.get(&p))
-                .or_else(|| snap.registry.get("DIRECT"))
-                .ok_or_else(|| anyhow!("no DIRECT outbound available for resource refresh"))?
-        };
-
-        let errors =
-            refresh_remote_resources(&profile, name, &self.cache, &self.fetcher, dialer.as_ref())
-                .await;
-        let _ = self
-            .apply_profile(active_name, active_path, raw_text)
-            .await?;
-
-        if !errors.is_empty() {
-            warn!(errors = ?errors, "some external resources failed to refresh");
-        }
+        let _ = self.refresh_external_resources_staged(name, false).await?;
         let statuses = self
             .active_profile
             .read()
@@ -1152,6 +1147,229 @@ impl DaemonState {
             .external_resources
             .clone();
         Ok(statuses)
+    }
+
+    /// Two-stage conditional refresh used by both explicit `RefreshExternalResources` and
+    /// cold-cache / periodic background refresh (`only_due == true` skips fresh cached resources).
+    /// Serialized under `refresh_lock` and re-reads current active profile state before each
+    /// reload so concurrent profile edits or switches are never clobbered. Returns the total count
+    /// of resources updated on disk.
+    pub(crate) async fn refresh_external_resources_staged(
+        self: &Arc<Self>,
+        name: Option<&str>,
+        only_due: bool,
+    ) -> Result<usize> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let (profile, ext_statuses) = {
+            let guard = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (guard.profile.clone(), guard.external_resources.clone())
+        };
+        let now = now_unix_secs();
+        let fetched_by_name: HashMap<(ExternalResourceKind, String), Option<u64>> = ext_statuses
+            .iter()
+            .map(|s| ((s.kind, s.name.clone()), s.fetched_unix_secs))
+            .collect();
+        let is_due = |kind: ExternalResourceKind, res_name: &str, interval: Option<u64>| -> bool {
+            if !only_due {
+                return true;
+            }
+            let max_age = interval
+                .filter(|&v| v > 0)
+                .unwrap_or(DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS);
+            match fetched_by_name
+                .get(&(kind, res_name.to_owned()))
+                .copied()
+                .flatten()
+            {
+                None => true,
+                Some(ts) => now.saturating_sub(ts) >= max_age,
+            }
+        };
+
+        let mut total_updated = 0usize;
+        let mut all_errors = Vec::new();
+
+        // Stage 1: Fetch `PolicyPath` subscriptions first via failover dialer and hot-reload
+        // immediately when updated so carrier/exit subscription groups become usable before
+        // fetching RuleSets, DomainSets, MMDB, or remote modules.
+        let stage1_dialer = self.make_failover_fetch_dialer(profile.clone());
+        let (pp_updated, pp_errors) = refresh_remote_resources_matching(
+            &profile,
+            name,
+            |desc| {
+                desc.kind == ExternalResourceKind::PolicyPath
+                    && is_due(desc.kind, &desc.name, desc.update_interval_secs)
+            },
+            &self.cache,
+            &self.fetcher,
+            &stage1_dialer,
+        )
+        .await;
+        total_updated += pp_updated;
+        all_errors.extend(pp_errors);
+
+        if pp_updated > 0 {
+            let (cur_name, cur_path, cur_raw) = {
+                let guard = self
+                    .active_profile
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                (
+                    guard.name.clone(),
+                    guard.path.clone(),
+                    guard.raw_text.clone(),
+                )
+            };
+            let _ = self.apply_profile(cur_name, cur_path, cur_raw).await?;
+        }
+
+        // Stage 2: Refresh remaining external resources (`RuleSet`, `DomainSet`, `GeoIpMmdb`) and
+        // any remote `.sgmodule` files using the freshly reloaded routing/policy state.
+        let updated_profile = self
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .clone();
+        let stage2_dialer = self.make_failover_fetch_dialer(updated_profile.clone());
+        let (rest_updated, rest_errors) = refresh_remote_resources_matching(
+            &updated_profile,
+            name,
+            |desc| {
+                desc.kind != ExternalResourceKind::PolicyPath
+                    && is_due(desc.kind, &desc.name, desc.update_interval_secs)
+            },
+            &self.cache,
+            &self.fetcher,
+            &stage2_dialer,
+        )
+        .await;
+        total_updated += rest_updated;
+        all_errors.extend(rest_errors);
+
+        let should_refresh_modules = !only_due
+            || has_due_remote_module(&self.state_dir, now, DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS);
+        let mod_updated = if should_refresh_modules {
+            let (m_upd, m_errs) = refresh_remote_modules(
+                &self.profile_dir,
+                &self.state_dir,
+                name,
+                &self.module_lock,
+                &self.cache,
+                &self.fetcher,
+                &stage2_dialer,
+            )
+            .await;
+            all_errors.extend(m_errs);
+            m_upd
+        } else {
+            0
+        };
+        total_updated += mod_updated;
+
+        if rest_updated > 0 || mod_updated > 0 {
+            let (cur_name, cur_path, cur_raw) = {
+                let guard = self
+                    .active_profile
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                (
+                    guard.name.clone(),
+                    guard.path.clone(),
+                    guard.raw_text.clone(),
+                )
+            };
+            let _ = self.apply_profile(cur_name, cur_path, cur_raw).await?;
+        }
+
+        if !all_errors.is_empty() {
+            warn!(errors = ?all_errors, "some external resources failed to refresh");
+        }
+        Ok(total_updated)
+    }
+
+    /// Probes all `Smart` policy groups concurrently in bottom-up topological order (leaf/carrier
+    /// `Smart` groups before parent `Smart` groups) so parent groups inherit calibrated carriers.
+    pub(crate) async fn probe_all_smart_groups_topo(&self) {
+        let (profile, default_url, probe_timeout) = {
+            let guard = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let url = guard
+                .profile
+                .general
+                .proxy_test_url
+                .clone()
+                .unwrap_or_else(|| DEFAULT_PROBE_HTTP_URL.to_owned());
+            let timeout = Duration::from_secs(guard.profile.general.test_timeout_secs.max(1));
+            (guard.profile.clone(), url, timeout)
+        };
+
+        let ordered_smart_groups = smart_groups_in_topo_order(&profile);
+        let snap = self.policy_lookup.load();
+        for group_name in ordered_smart_groups {
+            let target = snap
+                .registry
+                .default_probe_target(&group_name)
+                .unwrap_or_else(|| ProbeTarget::TcpHttp {
+                    url: default_url.clone(),
+                });
+            match snap
+                .registry
+                .probe_group(&group_name, &target, probe_timeout)
+                .await
+            {
+                Ok(report) => {
+                    let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+                    for item in report.results {
+                        if let Some(ms) = item.rtt_ms {
+                            tel.proxy_tcp_rtt.insert(item.member.to_string(), ms);
+                        }
+                    }
+                }
+                Err(err) => {
+                    debug!(group = %group_name, error = %err, "background smart group probe skipped");
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when any configured HTTP(S) external resource or remote `.sgmodule` is
+    /// missing from disk cache or past its refresh interval (`43_200 s` default).
+    pub(crate) fn has_due_remote_resources(&self) -> bool {
+        let now = now_unix_secs();
+        let (profile, statuses) = {
+            let guard = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (guard.profile.clone(), guard.external_resources.clone())
+        };
+        let fetched_by_name: HashMap<(ExternalResourceKind, String), Option<u64>> = statuses
+            .iter()
+            .map(|s| ((s.kind, s.name.clone()), s.fetched_unix_secs))
+            .collect();
+        for desc in collect_resource_descriptors(&profile) {
+            if !is_http_url(&desc.url) {
+                continue;
+            }
+            let max_age = desc
+                .update_interval_secs
+                .filter(|&v| v > 0)
+                .unwrap_or(DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS);
+            let fetched = fetched_by_name
+                .get(&(desc.kind, desc.name))
+                .copied()
+                .flatten();
+            if fetched.is_none_or(|ts| now.saturating_sub(ts) >= max_age) {
+                return true;
+            }
+        }
+        has_due_remote_module(&self.state_dir, now, DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS)
     }
 
     /// Enables Enhanced Mode (`utun` + `netstack-utun` + `velum-helper`), keeping the
@@ -1177,6 +1395,7 @@ impl DaemonState {
 
         let session = start_enhanced_session(
             &self.helper_engine_socket,
+            self.utun_mtu_override,
             &general,
             Arc::clone(&self.router_engine),
             Arc::clone(&self.dns_resolver),
@@ -1191,16 +1410,20 @@ impl DaemonState {
         *guard = Some(session);
         drop(guard);
 
-        let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
-        tel.enhanced_mode_enabled = true;
-        tel.utun_interface = Some(utun_name);
-        tel.utun_mtu = Some(mtu);
-        tel.pf_anchor_active = true;
-        tel.lockdown_state = if vif_lockdown {
-            LockdownState::ArmedLockdown
-        } else {
-            LockdownState::ArmedFailOpen
+        let sys_proxy = {
+            let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+            tel.enhanced_mode_enabled = true;
+            tel.utun_interface = Some(utun_name);
+            tel.utun_mtu = Some(mtu);
+            tel.pf_anchor_active = true;
+            tel.lockdown_state = if vif_lockdown {
+                LockdownState::ArmedLockdown
+            } else {
+                LockdownState::ArmedFailOpen
+            };
+            tel.system_proxy_enabled
         };
+        save_runtime_modes(&self.state_dir, true, sys_proxy);
         Ok(())
     }
 
@@ -1219,12 +1442,16 @@ impl DaemonState {
             Ok(())
         };
 
-        let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
-        tel.enhanced_mode_enabled = false;
-        tel.utun_interface = None;
-        tel.utun_mtu = None;
-        tel.pf_anchor_active = false;
-        tel.lockdown_state = LockdownState::Disarmed;
+        let sys_proxy = {
+            let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+            tel.enhanced_mode_enabled = false;
+            tel.utun_interface = None;
+            tel.utun_mtu = None;
+            tel.pf_anchor_active = false;
+            tel.lockdown_state = LockdownState::Disarmed;
+            tel.system_proxy_enabled
+        };
+        save_runtime_modes(&self.state_dir, false, sys_proxy);
         result
     }
 
@@ -1236,14 +1463,23 @@ impl DaemonState {
         enabled: bool,
     ) -> std::result::Result<(), EnhancedModeError> {
         let bound = self.bound_addrs().await;
-        let skip_hosts = self
-            .active_profile
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .profile
-            .general
-            .skip_proxy
-            .clone();
+        let (mut skip_hosts, exclude_simple) = {
+            let guard = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                guard.profile.general.skip_proxy.clone(),
+                guard.profile.general.exclude_simple_hostnames,
+            )
+        };
+        if exclude_simple {
+            for host in ["<local>", "localhost"] {
+                if !skip_hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                    skip_hosts.push(host.to_owned());
+                }
+            }
+        }
 
         let mut enhanced_guard = self.enhanced_session.lock().await;
         let res = if let Some(session) = enhanced_guard.as_mut() {
@@ -1282,10 +1518,12 @@ impl DaemonState {
         };
 
         res.map_err(|err| EnhancedModeError::Internal(err.to_string()))?;
-        self.telemetry
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .system_proxy_enabled = enabled;
+        let enhanced = {
+            let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+            tel.system_proxy_enabled = enabled;
+            tel.enhanced_mode_enabled
+        };
+        save_runtime_modes(&self.state_dir, enhanced, enabled);
         Ok(())
     }
 
@@ -1363,6 +1601,8 @@ impl DaemonState {
             tel.pf_anchor_active = false;
             tel.lockdown_state = LockdownState::Disarmed;
             tel.system_proxy_enabled = false;
+            drop(tel);
+            save_runtime_modes(&self.state_dir, false, false);
         }
         Ok(())
     }
@@ -1474,6 +1714,8 @@ pub struct VelumRuntime {
     control_task: Option<JoinHandle<()>>,
     sparkline_task: JoinHandle<()>,
     iface_task: JoinHandle<()>,
+    bootstrap_task: JoinHandle<()>,
+    refresh_task: JoinHandle<()>,
 }
 
 impl VelumRuntime {
@@ -1507,6 +1749,26 @@ impl VelumRuntime {
                 "{}",
                 warning.message
             );
+        }
+
+        // Automatically resume Enhanced Mode and System Proxy across `launchd` respawns or host
+        // reboots whenever previously active or whenever `velum-helper` is in `LockdownHold`.
+        let persisted_modes = load_runtime_modes(&paths.state_dir);
+        let helper_in_hold = state
+            .telemetry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .lockdown_state
+            == LockdownState::LockdownHold;
+        if (persisted_modes.enhanced_mode || helper_in_hold)
+            && let Err(err) = state.enable_enhanced_mode().await
+        {
+            warn!(error = %err, "failed to auto-resume Enhanced Mode on startup");
+        }
+        if persisted_modes.system_proxy
+            && let Err(err) = state.set_system_proxy(true).await
+        {
+            warn!(error = %err, "failed to auto-resume System Proxy on startup");
         }
 
         // Bind control RPC Unix domain socket before emitting readiness.
@@ -1556,6 +1818,59 @@ impl VelumRuntime {
             .iface_monitor
             .spawn_refresh_loop(Duration::from_secs(10));
 
+        // Background cold-cache resource bootstrap + topological Smart group initial probe
+        // (respecting daemon shutdown so startup stays non-blocking and tests stay fast).
+        let bootstrap_state = Arc::clone(&state);
+        let mut bootstrap_shutdown = state.shutdown_tx.subscribe();
+        let bootstrap_task = tokio::spawn(async move {
+            let work = async {
+                if bootstrap_state.has_due_remote_resources()
+                    && let Err(err) = bootstrap_state
+                        .refresh_external_resources_staged(None, true)
+                        .await
+                {
+                    warn!(error = %err, "startup external resource bootstrap failed");
+                }
+                let active_profile = bootstrap_state
+                    .active_profile
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .profile
+                    .clone();
+                if has_probable_smart_groups(&active_profile) {
+                    bootstrap_state.probe_all_smart_groups_topo().await;
+                }
+            };
+            tokio::select! {
+                () = work => {}
+                _ = wait_shutdown_flag(&mut bootstrap_shutdown) => {}
+            }
+        });
+
+        // Periodic 60-second background check conditionally refreshing due external resources
+        // and remote `.sgmodule` files (hot-reloading only when a payload actually changed).
+        let refresh_state = Arc::clone(&state);
+        let mut refresh_shutdown = state.shutdown_tx.subscribe();
+        let refresh_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if refresh_state.has_due_remote_resources()
+                            && let Err(err) = refresh_state
+                                .refresh_external_resources_staged(None, true)
+                                .await
+                        {
+                            warn!(error = %err, "periodic external resource refresh failed");
+                        }
+                    }
+                    _ = wait_shutdown_flag(&mut refresh_shutdown) => break,
+                }
+            }
+        });
+
         info!(
             control_socket = %cli.control_socket.display(),
             profile = %paths.profile_name,
@@ -1568,6 +1883,8 @@ impl VelumRuntime {
             control_task: Some(control_task),
             sparkline_task,
             iface_task,
+            bootstrap_task,
+            refresh_task,
         })
     }
 
@@ -1583,7 +1900,7 @@ impl VelumRuntime {
                 paths.state_dir.display()
             )
         })?;
-        ensure_private_dir(&paths.profile_dir, false).with_context(|| {
+        ensure_private_dir(&paths.profile_dir, true).with_context(|| {
             format!(
                 "failed to create profile directory '{}'",
                 paths.profile_dir.display()
@@ -1591,8 +1908,11 @@ impl VelumRuntime {
         })?;
 
         let cache = ResourceCache::new(paths.state_dir.join("cache"));
-        let fetcher = ResourceFetcher::new()
+        let mut fetcher = ResourceFetcher::new()
             .map_err(|err| anyhow!("failed to initialize HTTPS resource fetcher: {err}"))?;
+        if options.allow_loopback_http_fetch {
+            fetcher = fetcher.with_allow_loopback_http(true);
+        }
         let selection_persistence =
             SelectionPersistence::new(paths.state_dir.join("select-state.json"));
         let iface_monitor = Arc::new(PhysicalInterfaceMonitor::new());
@@ -1643,9 +1963,11 @@ impl VelumRuntime {
         Ok(Arc::new(DaemonState {
             started_at: Instant::now(),
             profile_dir: paths.profile_dir.clone(),
+            state_dir: paths.state_dir.clone(),
             control_socket: cli.control_socket.clone(),
             helper_engine_socket: cli.helper_engine_socket.clone(),
             dns_listen_arg: cli.dns_listen,
+            utun_mtu_override: cli.utun_mtu,
             options,
             cache,
             fetcher,
@@ -1665,6 +1987,7 @@ impl VelumRuntime {
                 doc: empty_doc,
                 profile: empty_profile,
                 external_resources: Vec::new(),
+                module_reports: Vec::new(),
             }),
             telemetry: RwLock::new(RuntimeTelemetry::default()),
             sparkline: Mutex::new(SparklineState::new()),
@@ -1676,6 +1999,8 @@ impl VelumRuntime {
             listeners: AsyncMutex::new(ListenerSupervisor::new()),
             enhanced_session: AsyncMutex::new(None),
             reload_lock: AsyncMutex::new(()),
+            refresh_lock: AsyncMutex::new(()),
+            module_lock: AsyncMutex::new(()),
         }))
     }
 
@@ -1742,6 +2067,8 @@ impl VelumRuntime {
     /// Gracefully stops all listeners, active flows, background samplers, and removes the Unix
     /// control socket file.
     pub async fn shutdown(mut self) {
+        self.bootstrap_task.abort();
+        self.refresh_task.abort();
         self.sparkline_task.abort();
         self.iface_task.abort();
         let _ = self.control_shutdown_tx.send(true);
@@ -1753,7 +2080,7 @@ impl VelumRuntime {
     }
 }
 
-fn ensure_private_dir(dir: &Path, enforce_existing: bool) -> Result<()> {
+pub(crate) fn ensure_private_dir(dir: &Path, enforce_existing: bool) -> Result<()> {
     let existed = dir.exists();
     if !existed {
         let mut builder = std::fs::DirBuilder::new();
@@ -1992,6 +2319,475 @@ fn build_router_config(general: &velum_config_surge::GeneralConfig) -> RouterCon
         ),
         sniff_timeout: DEFAULT_SNIFF_TIMEOUT,
         enable_sniff: true,
+        exclude_simple_hostnames: general.exclude_simple_hostnames,
+    }
+}
+
+fn build_local_host_overrides(profile: &VelumProfile) -> Option<Arc<LocalHostOverrides>> {
+    if !profile.general.use_local_host_item_for_proxy {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for entry in &profile.hosts {
+        match &entry.value {
+            HostValue::Ips(ips) if !ips.is_empty() => {
+                entries.push((entry.host.clone(), ProxyHostTarget::Ips(ips.clone())));
+            }
+            HostValue::Alias(target) if !target.trim().is_empty() => {
+                entries.push((entry.host.clone(), ProxyHostTarget::Alias(target.clone())));
+            }
+            _ => {}
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    Some(Arc::new(LocalHostOverrides {
+        entries,
+        ipv6: profile.general.ipv6 || profile.general.ipv6_vif,
+    }))
+}
+
+fn effective_listen_addrs(primary: Option<SocketAddr>, all: &[SocketAddr]) -> Vec<SocketAddr> {
+    if !all.is_empty() {
+        return all.to_vec();
+    }
+    primary.into_iter().collect()
+}
+
+async fn reconcile_multi_simple_listeners(
+    running: &mut Vec<RunningListener<SimpleListenerKey>>,
+    desired: &[SimpleListenerKey],
+    label: &str,
+    is_socks5: bool,
+    router: Arc<InboundRouter>,
+) -> Result<()> {
+    let current_keys: Vec<&SimpleListenerKey> = running.iter().map(|r| &r.key).collect();
+    let desired_refs: Vec<&SimpleListenerKey> = desired.iter().collect();
+    if current_keys == desired_refs {
+        return Ok(());
+    }
+
+    // Phase 1: pre-bind every genuinely new socket address BEFORE stopping any existing listener
+    // so a bind failure on a secondary port leaves all currently active listeners intact (V001).
+    let mut prebound: HashMap<usize, (TcpListener, SocketAddr)> = HashMap::new();
+    for (idx, key) in desired.iter().enumerate() {
+        let already_held = running
+            .iter()
+            .any(|r| &r.key == key || r.key.requested == key.requested);
+        if already_held {
+            continue;
+        }
+        let listener = TcpListener::bind(key.requested)
+            .await
+            .with_context(|| format!("failed to bind {label} on {}", key.requested))?;
+        let bound_addr = listener.local_addr()?;
+        prebound.insert(idx, (listener, bound_addr));
+    }
+
+    let mut old_list = std::mem::take(running);
+    let mut next_list: Vec<RunningListener<SimpleListenerKey>> = Vec::with_capacity(desired.len());
+
+    for (idx, key) in desired.iter().enumerate() {
+        if let Some(pos) = old_list.iter().position(|r| &r.key == key) {
+            next_list.push(old_list.remove(pos));
+            continue;
+        }
+        let (listener, bound_addr) = if let Some(pair) = prebound.remove(&idx) {
+            pair
+        } else {
+            // Same socket address with changed options: stop the old socket on that exact port
+            // before rebinding; preserve surviving listeners if the rebind fails.
+            if let Some(same_pos) = old_list
+                .iter()
+                .position(|r| r.key.requested == key.requested)
+            {
+                old_list.remove(same_pos).stop().await;
+            }
+            match TcpListener::bind(key.requested).await {
+                Ok(l) => match l.local_addr() {
+                    Ok(addr) => (l, addr),
+                    Err(err) => {
+                        next_list.extend(old_list);
+                        *running = next_list;
+                        return Err(err.into());
+                    }
+                },
+                Err(err) => {
+                    next_list.extend(old_list);
+                    *running = next_list;
+                    return Err(err)
+                        .with_context(|| format!("failed to bind {label} on {}", key.requested));
+                }
+            }
+        };
+        let (tx, rx) = watch::channel(false);
+        let task_router = Arc::clone(&router);
+        let allow_wifi = key.allow_wifi_access;
+        let task = tokio::spawn(async move {
+            let res = if is_socks5 {
+                serve_socks5_listener(listener, task_router, allow_wifi, rx).await
+            } else {
+                serve_http_listener(listener, task_router, allow_wifi, rx).await
+            };
+            if let Err(err) = res {
+                warn!(%bound_addr, error = %err, "proxy listener exited with error");
+            }
+        });
+        info!(%bound_addr, listener = label, "proxy listener bound");
+        next_list.push(RunningListener {
+            key: key.clone(),
+            bound_addr,
+            shutdown_tx: tx,
+            task,
+        });
+    }
+
+    for stale in old_list {
+        stale.stop().await;
+    }
+    *running = next_list;
+    Ok(())
+}
+
+/// Builds a [`RouterSnapshot`] from base profile `[Rule]` text (preserving 1-based source line
+/// numbers from `default.conf`) with runtime `.sgmodule` overlay rules spliced right before the
+/// first `FINAL` rule (V001, V003).
+fn build_router_snapshot_with_module_rules(
+    base_rules_text: &str,
+    module_rule_lines: &[String],
+    resources: &velum_rule_engine::RuleResources,
+    geo_asn: Arc<dyn GeoAsnLookup>,
+) -> Result<RouterSnapshot> {
+    let (mut rules, mut warnings) = velum_rule_engine::parse_rules_text(base_rules_text, resources)
+        .map_err(|err| anyhow!("rule compilation failed: {err}"))?;
+    if !module_rule_lines.is_empty() {
+        let mut extra = Vec::with_capacity(module_rule_lines.len());
+        for (idx, raw_line) in module_rule_lines.iter().enumerate() {
+            let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+            match velum_rule_engine::parse_rule_line(raw_line, line_no, resources) {
+                Ok(velum_rule_engine::ParsedRuleLine::Rule {
+                    rule,
+                    warnings: mut rule_warnings,
+                }) => {
+                    extra.push(rule);
+                    warnings.append(&mut rule_warnings);
+                }
+                Ok(velum_rule_engine::ParsedRuleLine::Warning(w)) => warnings.push(w),
+                Ok(velum_rule_engine::ParsedRuleLine::Skip) => {}
+                Err(err) => {
+                    warn!(error = %err, "skipping invalid runtime module rule line");
+                }
+            }
+        }
+        if !extra.is_empty() {
+            let insert_pos = rules
+                .iter()
+                .position(|r| matches!(r.kind, CompiledRuleKind::Final { .. }))
+                .unwrap_or(rules.len());
+            rules.splice(insert_pos..insert_pos, extra);
+        }
+    }
+    Ok(RouterSnapshot::new(rules, geo_asn, warnings))
+}
+
+/// Failover [`OutboundDialer`] for fetching remote `policy-path`, `RULE-SET`, `DOMAIN-SET`, MMDB,
+/// and `.sgmodule` URLs without cold-cache bootstrap deadlocks (V001).
+///
+/// Evaluates `router_engine.evaluate_phase1` for the resource URL's host first; tries the matched
+/// policy when not `REJECT`; on `DialError` (for example an empty unpopulated carrier group like
+/// `RelayHK`), automatically falls back to `DIRECT`, and finally to the first static unchained
+/// leaf proxy in `profile.proxies`.
+pub(crate) struct FailoverFetchDialer {
+    router_engine: Arc<RouterEngine>,
+    policy_lookup: Arc<SwappablePolicyLookup>,
+    profile: VelumProfile,
+}
+
+impl FailoverFetchDialer {
+    fn first_static_unchained_leaf(&self) -> Option<String> {
+        self.profile.proxies.iter().find_map(|p| match &p.config {
+            ProxyConfig::BuiltIn(_) => None,
+            ProxyConfig::Bauta(b) if b.underlying_proxy.is_none() => Some(p.name.clone()),
+            ProxyConfig::Masque(m) if m.underlying_proxy.is_none() => Some(p.name.clone()),
+            ProxyConfig::Shadowsocks(s) if s.underlying_proxy.is_none() => Some(p.name.clone()),
+            _ => None,
+        })
+    }
+}
+
+impl OutboundDialer for FailoverFetchDialer {
+    fn name(&self) -> &str {
+        "failover-fetch"
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+        early: &'a [u8],
+    ) -> BoxFuture<'a, std::result::Result<Box<dyn ProxyStream>, DialError>> {
+        Box::pin(async move {
+            let meta = SessionMeta {
+                protocol: TransportProtocol::Tcp,
+                inbound: InboundSource::Http,
+                target: target.clone(),
+                domain_source: matches!(target.host, TargetHost::Domain(_))
+                    .then_some(DomainSource::ProxyLiteral),
+                src_addr: None,
+                process_name: None,
+                process_pid: None,
+            };
+
+            let snap = self.policy_lookup.load();
+            let mut tried_direct = false;
+            let mut last_err: Option<DialError> = None;
+            // Per-candidate connect ceiling so a blackholed primary or DIRECT path fails over
+            // well within `ResourceFetcher`'s 30 s end-to-end budget (V001).
+            const CANDIDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+            let primary_action = match self.router_engine.evaluate_phase1(&meta, None) {
+                Phase1Result::Decided(decision) => Some(decision.action),
+                Phase1Result::NeedsTier2Dns { .. } => {
+                    pick_tier2_dns_policy(&self.profile).map(RuleAction::Policy)
+                }
+            };
+
+            if let Some(action) = primary_action
+                && !matches!(action, RuleAction::Reject)
+                && let Some((dialer, _, _)) = snap.resolve_with_chain(&action)
+            {
+                if matches!(action, RuleAction::Direct) {
+                    tried_direct = true;
+                }
+                match tokio::time::timeout(
+                    CANDIDATE_CONNECT_TIMEOUT,
+                    dialer.dial_tcp(target, early),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(err)) => {
+                        debug!(
+                            policy = %action,
+                            target = %target,
+                            error = %err,
+                            "resource fetch via primary policy failed; attempting failover"
+                        );
+                        last_err = Some(err);
+                    }
+                    Err(_) => {
+                        debug!(
+                            policy = %action,
+                            target = %target,
+                            "resource fetch via primary policy timed out; attempting failover"
+                        );
+                        last_err = Some(DialError::PreConnect(
+                            "primary resource fetch dial timed out".into(),
+                        ));
+                    }
+                }
+            }
+
+            if !tried_direct && let Some(direct) = snap.registry.get("DIRECT") {
+                match tokio::time::timeout(
+                    CANDIDATE_CONNECT_TIMEOUT,
+                    direct.dial_tcp(target, early),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(err)) => {
+                        debug!(
+                            target = %target,
+                            error = %err,
+                            "resource fetch DIRECT failover failed"
+                        );
+                        last_err = Some(err);
+                    }
+                    Err(_) => {
+                        debug!(
+                            target = %target,
+                            "resource fetch DIRECT failover timed out"
+                        );
+                        last_err = Some(DialError::PreConnect(
+                            "DIRECT resource fetch dial timed out".into(),
+                        ));
+                    }
+                }
+            }
+
+            if let Some(leaf_name) = self.first_static_unchained_leaf()
+                && let Some(leaf_dialer) = snap.registry.get(&leaf_name)
+            {
+                match tokio::time::timeout(
+                    CANDIDATE_CONNECT_TIMEOUT,
+                    leaf_dialer.dial_tcp(target, early),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(err)) => {
+                        debug!(
+                            leaf = %leaf_name,
+                            target = %target,
+                            error = %err,
+                            "resource fetch static leaf failover failed"
+                        );
+                        last_err = Some(err);
+                    }
+                    Err(_) => {
+                        debug!(
+                            leaf = %leaf_name,
+                            target = %target,
+                            "resource fetch static leaf failover timed out"
+                        );
+                        last_err = Some(DialError::PreConnect(
+                            "static leaf resource fetch dial timed out".into(),
+                        ));
+                    }
+                }
+            }
+
+            Err(last_err.unwrap_or_else(|| {
+                DialError::PreConnect("no outbound available for external resource fetch".into())
+            }))
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+    ) -> BoxFuture<'a, std::result::Result<Box<dyn ProxyDatagram>, DialError>> {
+        Box::pin(async move {
+            let snap = self.policy_lookup.load();
+            let direct = snap.registry.get("DIRECT").ok_or_else(|| {
+                DialError::PreConnect("no DIRECT outbound available for UDP".into())
+            })?;
+            direct.dial_udp(target).await
+        })
+    }
+}
+
+/// Computes bottom-up topological order of all `Smart` policy groups across both direct group
+/// membership (`members`, `include-other-group`) and proxy `underlying-proxy` carrier edges so
+/// carrier `Smart` groups (such as `RelayHK`) are probed before parent `Smart` groups (`SMART`).
+pub(crate) fn smart_groups_in_topo_order(profile: &VelumProfile) -> Vec<String> {
+    let proxy_underlying: HashMap<&str, &str> = profile
+        .proxies
+        .iter()
+        .filter_map(|p| {
+            velum_config_surge::proxy_underlying_name(&p.config).map(|up| (p.name.as_str(), up))
+        })
+        .collect();
+    let group_map: HashMap<&str, (&velum_config_surge::ProxyGroupConfig, Vec<String>)> = profile
+        .proxy_groups
+        .iter()
+        .map(|g| {
+            (
+                g.name.as_str(),
+                (g, expand_inline_group_members(g, &profile.proxies)),
+            )
+        })
+        .collect();
+
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut order: Vec<String> = Vec::new();
+
+    fn dfs(
+        name: &str,
+        proxy_underlying: &HashMap<&str, &str>,
+        group_map: &HashMap<&str, (&velum_config_surge::ProxyGroupConfig, Vec<String>)>,
+        visited: &mut HashSet<String>,
+        order: &mut Vec<String>,
+    ) {
+        if !visited.insert(name.to_owned()) {
+            return;
+        }
+        if let Some((grp, members)) = group_map.get(name) {
+            for dep in members.iter().chain(grp.include_other_groups.iter()) {
+                if group_map.contains_key(dep.as_str()) {
+                    dfs(dep, proxy_underlying, group_map, visited, order);
+                } else if let Some(&carrier) = proxy_underlying.get(dep.as_str()) {
+                    dfs(carrier, proxy_underlying, group_map, visited, order);
+                }
+            }
+            if grp.kind == ProxyGroupKind::Smart {
+                order.push(grp.name.clone());
+            }
+        } else if let Some(&carrier) = proxy_underlying.get(name) {
+            dfs(carrier, proxy_underlying, group_map, visited, order);
+        }
+    }
+
+    for grp in &profile.proxy_groups {
+        dfs(
+            &grp.name,
+            &proxy_underlying,
+            &group_map,
+            &mut visited,
+            &mut order,
+        );
+    }
+    order
+}
+
+fn has_probable_smart_groups(profile: &VelumProfile) -> bool {
+    let proxy_map: HashMap<&str, &ProxyConfig> = profile
+        .proxies
+        .iter()
+        .map(|p| (p.name.as_str(), &p.config))
+        .collect();
+    for grp in &profile.proxy_groups {
+        if grp.kind != ProxyGroupKind::Smart {
+            continue;
+        }
+        if !grp.policy_paths.is_empty() {
+            return true;
+        }
+        for member in expand_inline_group_members(grp, &profile.proxies) {
+            if member.eq_ignore_ascii_case("DIRECT")
+                || member.eq_ignore_ascii_case("REJECT")
+                || member.eq_ignore_ascii_case("REJECT-TINYGIF")
+                || member.eq_ignore_ascii_case("REJECT-DROP")
+            {
+                continue;
+            }
+            if let Some(cfg) = proxy_map.get(member.as_str()) {
+                if !matches!(cfg, ProxyConfig::BuiltIn(_)) {
+                    return true;
+                }
+            } else {
+                // Nested policy group member.
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_due_remote_module(state_dir: &Path, now: u64, interval_secs: u64) -> bool {
+    let registry = load_module_registry(state_dir);
+    for rec in registry.modules {
+        if let Some(url) = rec.source_url
+            && is_http_url(&url)
+            && rec
+                .updated_unix_secs
+                .is_none_or(|ts| now.saturating_sub(ts) >= interval_secs)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn wait_shutdown_flag(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
     }
 }
 
@@ -2034,92 +2830,359 @@ fn collect_all_proxies(
     map
 }
 
-fn build_chain_specs(
-    proxies: &[NamedProxy],
-    sub_proxies: &HashMap<String, Vec<NamedProxy>>,
-) -> Vec<ProxyChainSpec> {
-    let mut seen = HashSet::new();
-    let mut specs = Vec::new();
+/// Late-bound [`OutboundDialer`] adapter allowing a `[Proxy]`'s `underlying-proxy` to reference a
+/// `[Proxy Group]` (`select` or `smart`) inside the unified policy DAG (V001).
+#[derive(Clone)]
+struct PolicyGroupCarrierDialer {
+    group_name: String,
+    policy_lookup: Arc<SwappablePolicyLookup>,
+}
 
-    for proxy in proxies
+impl OutboundDialer for PolicyGroupCarrierDialer {
+    fn name(&self) -> &str {
+        &self.group_name
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+        early: &'a [u8],
+    ) -> BoxFuture<'a, std::result::Result<Box<dyn ProxyStream>, DialError>> {
+        Box::pin(async move {
+            let group = self
+                .policy_lookup
+                .load()
+                .registry
+                .get(&self.group_name)
+                .ok_or_else(|| {
+                    DialError::PreConnect(format!(
+                        "underlying policy group '{}' not available",
+                        self.group_name
+                    ))
+                })?;
+            group.dial_tcp(target, early).await
+        })
+    }
+
+    fn dial_udp<'a>(
+        &'a self,
+        target: &'a TargetAddr,
+    ) -> BoxFuture<'a, std::result::Result<Box<dyn ProxyDatagram>, DialError>> {
+        Box::pin(async move {
+            let group = self
+                .policy_lookup
+                .load()
+                .registry
+                .get(&self.group_name)
+                .ok_or_else(|| {
+                    DialError::PreConnect(format!(
+                        "underlying policy group '{}' not available",
+                        self.group_name
+                    ))
+                })?;
+            group.dial_udp(target).await
+        })
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PersistedRuntimeModes {
+    enhanced_mode: bool,
+    system_proxy: bool,
+}
+
+fn load_runtime_modes(state_dir: &Path) -> PersistedRuntimeModes {
+    let path = state_dir.join("runtime-modes.json");
+    let Some(val) = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return PersistedRuntimeModes::default();
+    };
+    PersistedRuntimeModes {
+        enhanced_mode: val
+            .get("enhanced_mode")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        system_proxy: val
+            .get("system_proxy")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+fn save_runtime_modes(state_dir: &Path, enhanced_mode: bool, system_proxy: bool) {
+    let path = state_dir.join("runtime-modes.json");
+    let payload = serde_json::json!({
+        "enhanced_mode": enhanced_mode,
+        "system_proxy": system_proxy,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload)
+        && let Err(err) = atomic_write_private_file(&path, &bytes)
+    {
+        warn!(path = %path.display(), error = %err, "failed to persist runtime-modes.json");
+    }
+}
+
+fn proxy_chain_protocol(cfg: &ProxyConfig) -> (ChainProtocol, Option<String>) {
+    match cfg {
+        ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => (ChainProtocol::Direct, None),
+        ProxyConfig::BuiltIn(
+            BuiltInPolicy::Reject | BuiltInPolicy::RejectTinygif | BuiltInPolicy::RejectDrop,
+        ) => (ChainProtocol::Reject, None),
+        ProxyConfig::Bauta(b) => (
+            ChainProtocol::Bauta { fec: b.fec },
+            b.underlying_proxy.clone(),
+        ),
+        ProxyConfig::Masque(m) => (ChainProtocol::Masque, m.underlying_proxy.clone()),
+        ProxyConfig::Shadowsocks(s) => {
+            let cipher = map_ss_cipher(s.cipher);
+            let eih_count = if cipher.is_2022() {
+                s.eih.len() + s.password.as_str().matches(':').count()
+            } else {
+                s.eih.len()
+            };
+            (
+                ChainProtocol::Shadowsocks {
+                    cipher,
+                    udp_relay: s.udp_relay,
+                    eih_count,
+                },
+                s.underlying_proxy.clone(),
+            )
+        }
+    }
+}
+
+fn build_chain_specs(
+    profile: &VelumProfile,
+    sub_proxies: &HashMap<String, Vec<NamedProxy>>,
+) -> Result<Vec<ProxyChainSpec>> {
+    let mut proxy_order = Vec::new();
+    let mut proxy_map: HashMap<String, (ChainProtocol, Option<String>)> = HashMap::new();
+    for proxy in profile
+        .proxies
         .iter()
         .chain(sub_proxies.values().flat_map(|v| v.iter()))
     {
-        if !seen.insert(proxy.name.clone()) {
+        if proxy_map.contains_key(&proxy.name) {
             continue;
         }
-        let (protocol, underlying_proxy) = match &proxy.config {
-            ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => (ChainProtocol::Direct, None),
-            ProxyConfig::BuiltIn(
-                BuiltInPolicy::Reject | BuiltInPolicy::RejectTinygif | BuiltInPolicy::RejectDrop,
-            ) => (ChainProtocol::Reject, None),
-            ProxyConfig::Bauta(cfg) => (
-                ChainProtocol::Bauta { fec: cfg.fec },
-                cfg.underlying_proxy.clone(),
-            ),
-            ProxyConfig::Masque(cfg) => (ChainProtocol::Masque, cfg.underlying_proxy.clone()),
-            ProxyConfig::Shadowsocks(cfg) => {
-                let cipher = map_ss_cipher(cfg.cipher);
-                let eih_count = if cipher.is_2022() {
-                    cfg.eih.len() + cfg.password.as_str().matches(':').count()
-                } else {
-                    cfg.eih.len()
-                };
-                (
-                    ChainProtocol::Shadowsocks {
-                        cipher,
-                        udp_relay: cfg.udp_relay,
-                        eih_count,
-                    },
-                    cfg.underlying_proxy.clone(),
-                )
+        proxy_order.push(proxy.name.clone());
+        proxy_map.insert(proxy.name.clone(), proxy_chain_protocol(&proxy.config));
+    }
+
+    let mut group_map: HashMap<&str, (&velum_config_surge::ProxyGroupConfig, Vec<String>)> =
+        HashMap::new();
+    for grp in &profile.proxy_groups {
+        if proxy_map.contains_key(&grp.name) || group_map.contains_key(grp.name.as_str()) {
+            bail!("duplicate policy or group name '{}'", grp.name);
+        }
+        let mut members = expand_inline_group_members(grp, &profile.proxies);
+        if let Some(sub_nodes) = sub_proxies.get(&grp.name) {
+            for node in sub_nodes {
+                if !members.contains(&node.name) {
+                    members.push(node.name.clone());
+                }
             }
+        }
+        group_map.insert(grp.name.as_str(), (grp, members));
+    }
+
+    // Validate acyclicity and compute `(supports_udp, max_mtu_overhead)` in postorder across the
+    // unified `(Proxies U ProxyGroups)` graph so proxies may chain over `[Proxy Group]`s.
+    let mut color: HashMap<String, u8> = HashMap::new();
+    let mut computed: HashMap<String, (bool, u16)> = HashMap::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_unified(
+        name: &str,
+        proxy_map: &HashMap<String, (ChainProtocol, Option<String>)>,
+        group_map: &HashMap<&str, (&velum_config_surge::ProxyGroupConfig, Vec<String>)>,
+        color: &mut HashMap<String, u8>,
+        stack: &mut Vec<String>,
+        computed: &mut HashMap<String, (bool, u16)>,
+    ) -> Result<(bool, u16)> {
+        if name.eq_ignore_ascii_case("DIRECT") && !proxy_map.contains_key(name) {
+            return Ok((true, 0));
+        }
+        if (name.eq_ignore_ascii_case("REJECT")
+            || name.eq_ignore_ascii_case("REJECT-TINYGIF")
+            || name.eq_ignore_ascii_case("REJECT-DROP"))
+            && !proxy_map.contains_key(name)
+        {
+            return Ok((false, 0));
+        }
+        if let Some(&cached) = computed.get(name) {
+            return Ok(cached);
+        }
+        match color.get(name).copied().unwrap_or(0) {
+            2 => return Ok(computed.get(name).copied().unwrap_or((false, 0))),
+            1 => {
+                let start = stack.iter().position(|s| s == name).unwrap_or(0);
+                let mut cycle = stack[start..].to_vec();
+                cycle.push(name.to_owned());
+                bail!(
+                    "policy/underlying-proxy cycle detected: {}",
+                    cycle.join(" -> ")
+                );
+            }
+            _ => {}
+        }
+
+        color.insert(name.to_owned(), 1);
+        stack.push(name.to_owned());
+
+        let result = if let Some((proto, underlying)) = proxy_map.get(name) {
+            let (outer_udp, outer_overhead) = match underlying.as_deref() {
+                None => (true, 0),
+                Some(up) => {
+                    if !proxy_map.contains_key(up)
+                        && !group_map.contains_key(up)
+                        && !up.eq_ignore_ascii_case("DIRECT")
+                    {
+                        bail!("proxy '{name}' references unknown underlying-proxy '{up}'");
+                    }
+                    visit_unified(up, proxy_map, group_map, color, stack, computed)?
+                }
+            };
+            (
+                proto.supports_udp() && outer_udp,
+                outer_overhead.saturating_add(proto.own_mtu_overhead()),
+            )
+        } else if let Some((grp, members)) = group_map.get(name) {
+            for inc in &grp.include_other_groups {
+                if !group_map.contains_key(inc.as_str()) {
+                    bail!("proxy group '{name}' includes unknown group '{inc}'");
+                }
+            }
+            let mut any_child = false;
+            let mut any_udp = false;
+            let mut max_overhead = 0u16;
+            for dep in members.iter().chain(grp.include_other_groups.iter()) {
+                let known = dep.eq_ignore_ascii_case("DIRECT")
+                    || dep.eq_ignore_ascii_case("REJECT")
+                    || dep.eq_ignore_ascii_case("REJECT-TINYGIF")
+                    || dep.eq_ignore_ascii_case("REJECT-DROP")
+                    || proxy_map.contains_key(dep.as_str())
+                    || group_map.contains_key(dep.as_str());
+                if !known {
+                    bail!("proxy group '{name}' references unknown member '{dep}'");
+                }
+                any_child = true;
+                let (c_udp, c_overhead) =
+                    visit_unified(dep, proxy_map, group_map, color, stack, computed)?;
+                if c_udp {
+                    any_udp = true;
+                    max_overhead = max_overhead.max(c_overhead);
+                }
+            }
+            if !any_child && !grp.policy_paths.is_empty() {
+                // Subscription-backed group before initial remote fetch: conservatively reserve
+                // 64 bytes of outer UDP encapsulation budget until cached subscription nodes load.
+                (true, 64)
+            } else {
+                (any_udp, max_overhead)
+            }
+        } else {
+            bail!("unknown policy or group '{name}'");
         };
+
+        stack.pop();
+        color.insert(name.to_owned(), 2);
+        computed.insert(name.to_owned(), result);
+        Ok(result)
+    }
+
+    let mut stack = Vec::new();
+    for name in &proxy_order {
+        let _ = visit_unified(
+            name,
+            &proxy_map,
+            &group_map,
+            &mut color,
+            &mut stack,
+            &mut computed,
+        )?;
+    }
+    for grp in &profile.proxy_groups {
+        let _ = visit_unified(
+            &grp.name,
+            &proxy_map,
+            &group_map,
+            &mut color,
+            &mut stack,
+            &mut computed,
+        )?;
+    }
+
+    let mut specs = Vec::with_capacity(proxy_order.len() + profile.proxy_groups.len());
+    for grp in &profile.proxy_groups {
+        let (supports_udp, max_mtu_overhead) =
+            computed.get(&grp.name).copied().unwrap_or((false, 0));
         specs.push(ProxyChainSpec {
-            name: proxy.name.clone(),
+            name: grp.name.clone(),
+            protocol: ChainProtocol::Group {
+                supports_udp,
+                max_mtu_overhead,
+            },
+            underlying_proxy: None,
+        });
+    }
+    for name in proxy_order {
+        let (protocol, underlying_proxy) = proxy_map.remove(&name).expect("proxy entry present");
+        specs.push(ProxyChainSpec {
+            name,
             protocol,
             underlying_proxy,
         });
     }
 
-    specs
+    Ok(specs)
 }
 
 fn validate_group_dag(
     profile: &VelumProfile,
     planned_proxies: &HashMap<String, PlannedProxy>,
 ) -> Result<()> {
+    let group_names: HashSet<&str> = profile
+        .proxy_groups
+        .iter()
+        .map(|g| g.name.as_str())
+        .collect();
     let mut leaves: Vec<Arc<dyn OutboundDialer>> = Vec::new();
     let mut leaf_names = HashSet::new();
     for builtin in ["DIRECT", "REJECT", "REJECT-TINYGIF", "REJECT-DROP"] {
-        leaf_names.insert(builtin.to_owned());
-        leaves.push(Arc::new(RejectOutbound::new(builtin)));
+        if !group_names.contains(builtin) && leaf_names.insert(builtin.to_owned()) {
+            leaves.push(Arc::new(RejectOutbound::new(builtin)));
+        }
     }
     for name in planned_proxies.keys() {
-        if leaf_names.insert(name.clone()) {
+        if !group_names.contains(name.as_str()) && leaf_names.insert(name.clone()) {
             leaves.push(Arc::new(RejectOutbound::new(name.clone())));
         }
     }
 
     let mut specs = Vec::new();
     for grp in &profile.proxy_groups {
+        let mut members = expand_inline_group_members(grp, &profile.proxies);
         // Subscription-only groups without static members are allowed during offline `--check`
-        // because remote `policy-path` nodes are loaded at runtime.
-        if grp.members.is_empty()
-            && grp.include_other_groups.is_empty()
-            && !grp.policy_paths.is_empty()
+        // because remote `policy-path` nodes are loaded at runtime; inject a fail-closed
+        // placeholder so other groups referencing this group still validate cleanly.
+        if members.is_empty() && grp.include_other_groups.is_empty() && !grp.policy_paths.is_empty()
         {
-            continue;
+            members.push("REJECT".to_owned());
         }
         specs.push(GroupSpec {
             name: grp.name.clone(),
             kind: map_group_kind(grp.kind),
-            members: grp.members.clone(),
+            members,
             include_other_groups: grp.include_other_groups.clone(),
             smart_config: None,
             hidden: grp.hidden,
             test_url: grp.test_url.clone(),
             test_udp: None,
+            test_udp_domain: None,
         });
     }
 
@@ -2134,9 +3197,12 @@ type BuiltOutbounds = (
     HashMap<String, Arc<MasqueOutbound>>,
 );
 
+#[allow(clippy::too_many_arguments)]
 async fn build_outbounds(
     general: &velum_config_surge::GeneralConfig,
     proxies: &HashMap<String, NamedProxy>,
+    group_names: &HashSet<String>,
+    policy_lookup: Arc<SwappablePolicyLookup>,
     plan: &velum_outbound::ChainPlan,
     dns: Arc<dyn velum_core_types::DnsResolver>,
     iface_provider: InterfaceIndexProvider,
@@ -2165,6 +3231,14 @@ async fn build_outbounds(
     registry.register(Arc::new(RejectOutbound::new("REJECT-TINYGIF")));
     registry.register(Arc::new(RejectOutbound::new("REJECT-DROP")));
 
+    for g_name in group_names {
+        let adapter: Arc<dyn OutboundDialer> = Arc::new(PolicyGroupCarrierDialer {
+            group_name: g_name.clone(),
+            policy_lookup: Arc::clone(&policy_lookup),
+        });
+        registry.register_as(g_name.clone(), adapter);
+    }
+
     for name in &plan.build_order {
         let Some(named) = proxies.get(name) else {
             continue;
@@ -2185,6 +3259,7 @@ async fn build_outbounds(
                 let carrier = build_masque_carrier(
                     cfg.underlying_proxy.as_deref(),
                     planned.outer_mtu_overhead,
+                    map_bauta_datapath(cfg.datapath),
                     &registry,
                     Arc::clone(&dns),
                     effective_ip_pref,
@@ -2246,6 +3321,7 @@ async fn build_outbounds(
                 let carrier = build_masque_carrier(
                     cfg.underlying_proxy.as_deref(),
                     planned.outer_mtu_overhead,
+                    InProcessDatapath::default(),
                     &registry,
                     Arc::clone(&dns),
                     effective_ip_pref,
@@ -2264,6 +3340,7 @@ async fn build_outbounds(
                     server_cert_fingerprint_sha256: cfg.server_cert_fingerprint_sha256.clone(),
                     ml_dsa_cert_fingerprint_sha256: cfg.ml_dsa_cert_fingerprint_sha256.clone(),
                     ml_dsa_algorithm: cfg.ml_dsa_algorithm.map(map_ml_dsa_alg),
+                    ech_config: cfg.ech_config.clone(),
                     custom_tls: None,
                     initial_rtt: Duration::from_millis(333),
                     carrier,
@@ -2311,9 +3388,18 @@ async fn build_outbounds(
     Ok((registry, next_bautas, next_masques))
 }
 
+fn map_bauta_datapath(datapath: BautaDatapath) -> InProcessDatapath {
+    match datapath {
+        BautaDatapath::Auto => InProcessDatapath::default(),
+        BautaDatapath::NetworkFramework => InProcessDatapath::NetworkFramework,
+        BautaDatapath::Socket => InProcessDatapath::Socket,
+    }
+}
+
 fn build_masque_carrier(
     underlying: Option<&str>,
     outer_mtu_overhead: u16,
+    datapath: InProcessDatapath,
     registry: &OutboundRegistry,
     dns: Arc<dyn velum_core_types::DnsResolver>,
     ip_version: OutIpVersionPref,
@@ -2331,7 +3417,7 @@ fn build_masque_carrier(
             })
         }
         _ => Ok(MasqueCarrierConfig::Direct {
-            datapath: InProcessDatapath::default(),
+            datapath,
             dns: Some(dns),
             ip_version,
             interface_provider: Some(interface_provider),
@@ -2342,26 +3428,32 @@ fn build_masque_carrier(
 fn build_policy_registry(
     profile: &VelumProfile,
     loaded_ext: &LoadedExternalResources,
+    group_names: &HashSet<String>,
     outbound_registry: &OutboundRegistry,
     persisted_selections: &BTreeMap<String, String>,
 ) -> Result<Arc<PolicyRegistry>> {
     let mut leaves = Vec::new();
     for name in outbound_registry.names() {
+        if group_names.contains(&name) {
+            continue;
+        }
         if let Some(dialer) = outbound_registry.get(&name) {
             leaves.push(dialer);
         }
     }
 
     let default_test_url = profile.general.proxy_test_url.clone();
-    let default_test_udp = profile
+    let default_test_udp_spec = profile
         .general
         .proxy_test_udp
         .as_deref()
-        .and_then(parse_udp_probe_target);
+        .and_then(parse_udp_probe_spec);
+    let default_test_udp = default_test_udp_spec.as_ref().map(|(t, _)| t.clone());
+    let default_test_udp_domain = default_test_udp_spec.and_then(|(_, d)| d);
 
     let mut specs = Vec::with_capacity(profile.proxy_groups.len());
     for grp in &profile.proxy_groups {
-        let mut members = grp.members.clone();
+        let mut members = expand_inline_group_members(grp, &profile.proxies);
         if let Some(sub_nodes) = loaded_ext.group_subscription_proxies.get(&grp.name) {
             for node in sub_nodes {
                 if !members.contains(&node.name) {
@@ -2396,6 +3488,7 @@ fn build_policy_registry(
             hidden: grp.hidden,
             test_url: grp.test_url.clone().or_else(|| default_test_url.clone()),
             test_udp: default_test_udp.clone(),
+            test_udp_domain: default_test_udp_domain.clone(),
         });
     }
 
@@ -2498,38 +3591,46 @@ fn target_host_to_sni(host: &TargetHost) -> String {
 }
 
 /// Parses a `host:port`, bare IP, or Surge `domain@server[:port]` `proxy-test-udp` string into a
-/// [`TargetAddr`].
+/// `(TargetAddr, Option<query_domain>)` pair.
 #[must_use]
-pub(crate) fn parse_udp_probe_target(raw: &str) -> Option<TargetAddr> {
+pub(crate) fn parse_udp_probe_spec(raw: &str) -> Option<(TargetAddr, Option<String>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let server_part = match trimmed.split_once('@') {
+    let (query_domain, server_part) = match trimmed.split_once('@') {
         Some((domain, srv)) => {
             let d = domain.trim();
             let s = srv.trim();
             if d.is_empty() || s.is_empty() {
                 return None;
             }
-            s
+            (Some(d.to_owned()), s)
         }
-        None => trimmed,
+        None => (None, trimmed),
     };
-    if let Ok(sa) = server_part.parse::<SocketAddr>() {
-        return (sa.port() > 0).then(|| TargetAddr::from_socket_addr(sa));
-    }
-    if let Ok(ip) = server_part.parse::<IpAddr>() {
-        return Some(TargetAddr::new(TargetHost::from_ip(ip), 53));
-    }
-    if let Some((host, port_s)) = server_part.rsplit_once(':')
+    let target = if let Ok(sa) = server_part.parse::<SocketAddr>() {
+        (sa.port() > 0).then(|| TargetAddr::from_socket_addr(sa))
+    } else if let Ok(ip) = server_part.parse::<IpAddr>() {
+        Some(TargetAddr::new(TargetHost::from_ip(ip), 53))
+    } else if let Some((host, port_s)) = server_part.rsplit_once(':')
         && let Ok(port) = port_s.parse::<u16>()
         && !host.is_empty()
         && port > 0
     {
-        return Some(TargetAddr::from_domain(host.to_ascii_lowercase(), port));
-    }
-    None
+        Some(TargetAddr::from_domain(host.to_ascii_lowercase(), port))
+    } else {
+        None
+    }?;
+    Some((target, query_domain))
+}
+
+/// Parses a `host:port`, bare IP, or Surge `domain@server[:port]` `proxy-test-udp` string into a
+/// [`TargetAddr`].
+#[must_use]
+#[cfg(test)]
+pub(crate) fn parse_udp_probe_target(raw: &str) -> Option<TargetAddr> {
+    parse_udp_probe_spec(raw).map(|(target, _)| target)
 }
 
 #[cfg(test)]
@@ -2592,7 +3693,7 @@ mod tests {
             .expect("parse")
             .compile()
             .expect("compile");
-        let specs = build_chain_specs(&profile.proxies, &HashMap::new());
+        let specs = build_chain_specs(&profile, &HashMap::new()).expect("chain specs");
         assert_eq!(specs.len(), 1);
         assert_eq!(
             specs[0].protocol,

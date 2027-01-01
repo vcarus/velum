@@ -1,24 +1,69 @@
 //! Surge `.conf` migration to native Velum profiles, converting `external` `bauta` policies into
 //! first-class `bauta` entries while preserving comments, ordering, and safe defaults (V001).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::compile::{parse_ml_dsa_alg, try_split_option_kv};
+use crate::compile::{
+    parse_bauta_datapath, parse_ml_dsa_alg, strip_rule_platform_tag, try_split_option_kv,
+};
 use crate::cst::{
-    ProfileDocument, format_surge_value, is_blank_or_comment,
-    split_csv_respecting_quotes_and_parens, split_inline_comment, split_key_value_line,
-    unquote_value,
+    ProfileDocument, VELUM_DISABLED_PREFIX, format_surge_value, is_blank_or_comment,
+    is_rule_entry_line, split_csv_respecting_quotes_and_parens, split_inline_comment,
+    split_key_value_line, unquote_value,
 };
 use crate::error::{ConfigError, ProfileWarning, WarningCode};
-use crate::model::MlDsaAlgorithm;
+use crate::model::{BautaDatapath, MlDsaAlgorithm};
+use crate::mtproto::MtProtoSecret;
+use crate::sgmodule::{
+    parse_sgmodule_meta, sgmodule_system_matches_current_os, substitute_sgmodule_arguments,
+};
+
+/// Maximum `#!include` nesting depth permitted during detached Surge profile expansion.
+const MAX_INCLUDE_DEPTH: usize = 8;
+
+/// Maximum total included files permitted across one `#!include` expansion to bound DAG fan-out.
+const MAX_TOTAL_INCLUDES: usize = 32;
+
+/// Maximum cumulative expanded profile size in bytes (`8 MiB`) during `#!include` expansion.
+const MAX_INCLUDE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Known supported Velum section names (everything else is reported as a skipped Surge section).
 const SUPPORTED_SECTIONS: &[&str] = &["General", "Proxy", "Proxy Group", "Rule", "Host"];
+
+/// Surge-only L7 HTTP-engine `[General]` keys skipped with a note when merging `.sgmodule` files.
+const SKIPPED_SGMODULE_GENERAL_KEYS: &[&str] = &[
+    "always-raw-tcp-keywords",
+    "always-raw-tcp-hosts",
+    "force-http-engine-hosts",
+];
+
+/// Supported `[Rule]` head keywords accepted when merging `.sgmodule` rules into a Velum profile.
+const SUPPORTED_SGMODULE_RULE_HEADS: &[&str] = &[
+    "DOMAIN",
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "DOMAIN-WILDCARD",
+    "DOMAIN-SET",
+    "RULE-SET",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "GEOIP",
+    "IP-ASN",
+    "DEST-PORT",
+    "SRC-IP",
+    "IN-PORT",
+    "PROTOCOL",
+    "PROCESS-NAME",
+    "AND",
+    "OR",
+    "NOT",
+];
 
 /// Parsed summary of a standalone `bauta.toml` configuration file used by [`import_surge_profile`].
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -48,6 +93,8 @@ pub struct BautaTomlSummary {
     pub fec_rate_mbps: Option<u32>,
     /// Optional initial RTT estimate in ms from `[server].initial_rtt_ms`.
     pub initial_rtt_ms: Option<u64>,
+    /// Optional direct OS packet datapath override from `[server].datapath`.
+    pub datapath: Option<BautaDatapath>,
     /// HTTP Basic auth username from `[auth].username`.
     pub username: Option<String>,
     /// HTTP Basic auth password from `[auth].password` (redacted in `Debug`).
@@ -78,6 +125,7 @@ impl fmt::Debug for BautaTomlSummary {
             .field("fec_burst_mb", &self.fec_burst_mb)
             .field("fec_rate_mbps", &self.fec_rate_mbps)
             .field("initial_rtt_ms", &self.initial_rtt_ms)
+            .field("datapath", &self.datapath)
             .field("username", &self.username)
             .field(
                 "password",
@@ -179,6 +227,12 @@ impl BautaTomlSummary {
                         )
                     })?);
                 }
+                ("server", "datapath") => {
+                    summary.datapath = Some(
+                        parse_bauta_datapath(&val, line_no)
+                            .map_err(|err| ConfigError::at(line_no, "bauta.toml", err.message))?,
+                    );
+                }
                 ("auth", "username") => summary.username = Some(val),
                 ("auth", "password") => summary.password = Some(Zeroizing::new(val)),
                 ("socks5", "listen") => summary.socks5_listen = Some(val),
@@ -208,6 +262,14 @@ pub struct ConvertedProxy {
     pub underlying_proxy: Option<String>,
 }
 
+/// Optional inputs controlling Surge profile migration, including ordered `.sgmodule` merges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SurgeImportOptions {
+    /// Ordered `(module_label, module_raw_text)` pairs from Surge `.sgmodule` files merged during
+    /// one-shot migration.
+    pub module_sources: Vec<(String, String)>,
+}
+
 /// Migration summary produced by [`import_surge_profile`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportReport {
@@ -219,6 +281,9 @@ pub struct ImportReport {
     pub added_udp_reject_default: bool,
     /// Actionable warnings collected during conversion and compilation.
     pub warnings: Vec<ProfileWarning>,
+    /// Informational notes emitted while merging `.sgmodule` files or skipping out-of-scope items.
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 /// Migrates a Surge `.conf` text into a Velum [`ProfileDocument`] and [`ImportReport`].
@@ -231,8 +296,22 @@ pub fn import_surge_profile(
     src: &str,
     bauta_configs: &BTreeMap<String, BautaTomlSummary>,
 ) -> Result<(ProfileDocument, ImportReport), ConfigError> {
+    import_surge_profile_with_options(src, bauta_configs, &SurgeImportOptions::default())
+}
+
+/// Migrates a Surge `.conf` text together with [`SurgeImportOptions`] (such as ordered `.sgmodule`
+/// merges) into a Velum [`ProfileDocument`] and [`ImportReport`].
+pub fn import_surge_profile_with_options(
+    src: &str,
+    bauta_configs: &BTreeMap<String, BautaTomlSummary>,
+    options: &SurgeImportOptions,
+) -> Result<(ProfileDocument, ImportReport), ConfigError> {
     let mut doc = ProfileDocument::parse(src)?;
     let mut report = ImportReport::default();
+
+    for (label, module_text) in &options.module_sources {
+        merge_sgmodule_into_doc(&mut doc, label, module_text, &mut report)?;
+    }
 
     // Index `IN-PORT,<port>,<Policy>` rules and proxy `local-port` assignments so `socks5_proxy`
     // chaining in bauta.toml maps cleanly onto native `underlying-proxy=<Name>`.
@@ -254,7 +333,7 @@ pub fn import_surge_profile(
             continue;
         };
 
-        let Some(summary) = bauta_configs.get(&cfg_path) else {
+        let Some(summary) = lookup_bauta_summary(bauta_configs, &cfg_path) else {
             report.warnings.push(ProfileWarning::new(
                 Some(entry.line),
                 Some("Proxy".to_owned()),
@@ -312,6 +391,8 @@ pub fn import_surge_profile(
         report.added_udp_reject_default = true;
     }
 
+    migrate_surge_mtproto_section(&mut doc);
+
     for section in &doc.sections {
         if !SUPPORTED_SECTIONS
             .iter()
@@ -329,11 +410,563 @@ pub fn import_surge_profile(
     Ok((doc, report))
 }
 
+/// Expands Surge detached-profile `#!include <file1>, <file2>` directives relative to `base_dir`,
+/// rejecting absolute paths, `..` traversal, symlinks escaping `base_dir`, circular includes, and
+/// DAG amplification beyond 32 included files or 8 MiB total output so imported Velum profiles
+/// stay self-contained under `/Library/Application Support/Velum/` (V001).
+pub fn expand_surge_includes(src: &str, base_dir: &Path) -> Result<String, ConfigError> {
+    let canonical_root = std::fs::canonicalize(base_dir).map_err(|err| {
+        ConfigError::new(format!(
+            "failed to canonicalize #!include root '{}': {err}",
+            base_dir.display()
+        ))
+    })?;
+    let mut out = String::with_capacity(src.len().min(MAX_INCLUDE_TOTAL_BYTES));
+    let mut active_section: Option<String> = None;
+    let mut stack = HashSet::new();
+    let mut total_includes = 0usize;
+    expand_includes_inner(
+        src,
+        base_dir,
+        &canonical_root,
+        &mut active_section,
+        None,
+        0,
+        &mut total_includes,
+        &mut stack,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_includes_inner(
+    src: &str,
+    base_dir: &Path,
+    canonical_root: &Path,
+    active_section: &mut Option<String>,
+    enclosing_section: Option<&str>,
+    depth: usize,
+    total_includes: &mut usize,
+    stack: &mut HashSet<PathBuf>,
+    out: &mut String,
+) -> Result<(), ConfigError> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return Err(ConfigError::new(format!(
+            "#!include nesting exceeds maximum depth {MAX_INCLUDE_DEPTH}"
+        )));
+    }
+
+    for raw_line in src.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(sec) = parse_section_header(trimmed) {
+            // Omit a redundant `[Section]` header at the top of an included `.dconf` fragment when
+            // it matches the enclosing section so entries merge cleanly into one CST section.
+            if enclosing_section.is_some_and(|enc| enc.eq_ignore_ascii_case(sec))
+                && active_section
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(sec))
+            {
+                continue;
+            }
+            *active_section = Some(sec.to_owned());
+            push_expanded_line(out, raw_line)?;
+            continue;
+        }
+
+        if let Some(include_list) = parse_include_directive(trimmed) {
+            let current_sec_snapshot = active_section.clone();
+            for item in include_list {
+                *total_includes += 1;
+                if *total_includes > MAX_TOTAL_INCLUDES {
+                    return Err(ConfigError::new(format!(
+                        "#!include count exceeds maximum limit of {MAX_TOTAL_INCLUDES} files"
+                    )));
+                }
+                let rel_path = validate_relative_include_path(&item)?;
+                let target = base_dir.join(&rel_path);
+                let canonical = std::fs::canonicalize(&target).map_err(|err| {
+                    ConfigError::new(format!(
+                        "failed to resolve #!include file '{}': {err}",
+                        target.display()
+                    ))
+                })?;
+                if !canonical.starts_with(canonical_root) {
+                    return Err(ConfigError::new(format!(
+                        "#!include path '{}' escapes profile directory via symlink",
+                        rel_path.display()
+                    )));
+                }
+                if !stack.insert(canonical.clone()) {
+                    return Err(ConfigError::new(format!(
+                        "circular #!include detected for '{}'",
+                        rel_path.display()
+                    )));
+                }
+                let included_text = std::fs::read_to_string(&canonical).map_err(|err| {
+                    ConfigError::new(format!(
+                        "failed to read #!include file '{}': {err}",
+                        target.display()
+                    ))
+                })?;
+                let child_base = canonical.parent().unwrap_or(canonical_root);
+                expand_includes_inner(
+                    &included_text,
+                    child_base,
+                    canonical_root,
+                    active_section,
+                    current_sec_snapshot.as_deref(),
+                    depth + 1,
+                    total_includes,
+                    stack,
+                    out,
+                )?;
+                stack.remove(&canonical);
+            }
+            continue;
+        }
+
+        push_expanded_line(out, raw_line)?;
+    }
+
+    Ok(())
+}
+
+fn push_expanded_line(out: &mut String, line: &str) -> Result<(), ConfigError> {
+    if out.len().saturating_add(line.len()).saturating_add(1) > MAX_INCLUDE_TOTAL_BYTES {
+        return Err(ConfigError::new(format!(
+            "expanded profile exceeds maximum #!include size of {MAX_INCLUDE_TOTAL_BYTES} bytes"
+        )));
+    }
+    out.push_str(line);
+    out.push('\n');
+    Ok(())
+}
+
+fn parse_section_header(trimmed: &str) -> Option<&str> {
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?.trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
+fn parse_include_directive(trimmed: &str) -> Option<Vec<String>> {
+    if trimmed.len() <= 9 || !trimmed.as_bytes()[..9].eq_ignore_ascii_case(b"#!include") {
+        return None;
+    }
+    let rest_raw = &trimmed[9..];
+    if !rest_raw.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (rest, _) = split_inline_comment(rest_raw);
+    let items: Vec<String> = rest
+        .split(',')
+        .map(unquote_value)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+fn validate_relative_include_path(item: &str) -> Result<PathBuf, ConfigError> {
+    let p = Path::new(item);
+    if p.is_absolute() {
+        return Err(ConfigError::new(format!(
+            "#!include path '{item}' must be relative to the Surge profile directory"
+        )));
+    }
+    for comp in p.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(ConfigError::new(format!(
+                "#!include path '{item}' cannot traverse parent directories"
+            )));
+        }
+    }
+    Ok(p.to_path_buf())
+}
+
+fn lookup_bauta_summary<'a>(
+    bauta_configs: &'a BTreeMap<String, BautaTomlSummary>,
+    cfg_path: &str,
+) -> Option<&'a BautaTomlSummary> {
+    if let Some(exact) = bauta_configs.get(cfg_path) {
+        return Some(exact);
+    }
+    let req_name = Path::new(cfg_path).file_name()?.to_str()?;
+    let mut matched: Option<&'a BautaTomlSummary> = None;
+    for (k, v) in bauta_configs {
+        if Path::new(k).file_name().and_then(|n| n.to_str()) == Some(req_name) {
+            if let Some(prev) = matched {
+                if prev != v {
+                    return None;
+                }
+            } else {
+                matched = Some(v);
+            }
+        }
+    }
+    matched
+}
+
+/// Migrates an enabled Surge `[MTProto]` section (`interface`, `mtproto-port` / `port`, `ipv6`,
+/// and hex user secret) into Velum's `[General]` `mtproto-listen`, `mtproto-secret`, and
+/// `mtproto-ipv6` keys when not already set.
+fn migrate_surge_mtproto_section(doc: &mut ProfileDocument) {
+    let mut enabled = true;
+    let mut interface_host: Option<String> = None;
+    let mut port_num: Option<u16> = None;
+    let mut explicit_listen: Option<String> = None;
+    let mut mtproto_ipv6: Option<bool> = None;
+    let mut secret_hex: Option<Zeroizing<String>> = None;
+
+    for section in doc
+        .sections
+        .iter()
+        .filter(|s| s.name.eq_ignore_ascii_case("MTProto"))
+    {
+        for raw in &section.lines {
+            if is_blank_or_comment(&raw.text) {
+                continue;
+            }
+            let Some(kv) = split_key_value_line(&raw.text) else {
+                continue;
+            };
+            let key_lower = kv.key.trim().to_ascii_lowercase();
+            let val = unquote_value(kv.value);
+            match key_lower.as_str() {
+                "enabled" | "enable" | "mtproto-enabled" => {
+                    if matches!(
+                        val.trim().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "off" | "no" | "disable" | "disabled"
+                    ) {
+                        enabled = false;
+                    }
+                }
+                "interface" | "mtproto-interface" => {
+                    let host = val.trim();
+                    if !host.is_empty() {
+                        interface_host = Some(host.to_owned());
+                    }
+                }
+                "port" | "mtproto-port" => {
+                    if let Ok(port) = val.trim().parse::<u16>()
+                        && port > 0
+                    {
+                        port_num = Some(port);
+                    }
+                }
+                "listen" | "mtproto-listen" => {
+                    if let Ok(sa) = val.trim().parse::<SocketAddr>() {
+                        explicit_listen = Some(sa.to_string());
+                    } else if let Ok(port) = val.trim().parse::<u16>()
+                        && port > 0
+                    {
+                        port_num = Some(port);
+                    }
+                }
+                "ipv6" | "mtproto-ipv6" => match val.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "on" | "yes" | "enable" | "enabled" => {
+                        mtproto_ipv6 = Some(true);
+                    }
+                    "false" | "0" | "off" | "no" | "disable" | "disabled" => {
+                        mtproto_ipv6 = Some(false);
+                    }
+                    _ => {}
+                },
+                _ => {
+                    if secret_hex.is_none()
+                        && let Ok(parsed) = MtProtoSecret::parse(&val)
+                    {
+                        secret_hex = Some(parsed.to_hex());
+                    }
+                }
+            }
+        }
+    }
+
+    if !enabled {
+        return;
+    }
+
+    if doc.get_general_raw("mtproto-listen").is_none()
+        && doc.get_general_raw("mtproto-secret").is_none()
+        && let Some(sec) = secret_hex
+    {
+        let listen = explicit_listen.unwrap_or_else(|| {
+            let port = port_num.unwrap_or(1090);
+            let raw_host = interface_host.as_deref().unwrap_or("127.0.0.1");
+            let unbracketed = raw_host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(raw_host);
+            if unbracketed.parse::<Ipv6Addr>().is_ok() {
+                format!("[{unbracketed}]:{port}")
+            } else {
+                format!("{unbracketed}:{port}")
+            }
+        });
+        doc.set_general_key("mtproto-listen", &listen);
+        doc.set_general_key("mtproto-secret", &sec);
+    }
+
+    if let Some(v6) = mtproto_ipv6
+        && doc.get_general_raw("mtproto-ipv6").is_none()
+    {
+        doc.set_general_key("mtproto-ipv6", if v6 { "true" } else { "false" });
+    }
+}
+
+/// Merges a single Surge `.sgmodule` text into `doc` (`[General]` `%APPEND%`/`%INSERT%`/plain,
+/// `[Host]`, `[Proxy]`, `[Proxy Group]`, and `[Rule]` inserted before the first `FINAL` rule)
+/// with full `#!arguments` substitution and `#!macos-only`/`#!ios-only`/`#!tvos-only` platform
+/// tag filtering for parity with runtime overlays (`V001`).
+fn merge_sgmodule_into_doc(
+    doc: &mut ProfileDocument,
+    label: &str,
+    module_text: &str,
+    report: &mut ImportReport,
+) -> Result<(), ConfigError> {
+    let meta = parse_sgmodule_meta(module_text);
+    if let Some(raw_system) = &meta.system
+        && !sgmodule_system_matches_current_os(raw_system)
+    {
+        report.notes.push(format!(
+            "skipped module '{label}': #!system={raw_system} does not target this platform"
+        ));
+        return Ok(());
+    }
+
+    let empty_overrides = BTreeMap::new();
+    let expanded =
+        substitute_sgmodule_arguments(module_text, &meta.default_arguments, &empty_overrides);
+    let module_doc = ProfileDocument::parse(&expanded)?;
+    let mut existing_hosts: HashSet<String> = doc
+        .sections
+        .iter()
+        .filter(|s| s.name.eq_ignore_ascii_case("Host"))
+        .flat_map(|s| s.lines.iter())
+        .filter_map(|l| split_key_value_line(&l.text))
+        .map(|kv| kv.key.to_ascii_lowercase())
+        .collect();
+    let mut existing_rules: HashSet<String> = doc
+        .sections
+        .iter()
+        .filter(|s| s.name.eq_ignore_ascii_case("Rule"))
+        .flat_map(|s| s.lines.iter())
+        .filter(|l| is_rule_entry_line(&l.text))
+        .map(|l| l.text.trim().to_ascii_lowercase())
+        .collect();
+    let mut rule_insert_idx = find_first_final_rule_slot(doc).unwrap_or_else(|| doc.rule_count());
+
+    for section in &module_doc.sections {
+        if section.name.eq_ignore_ascii_case("General") {
+            merge_sgmodule_general(doc, label, &section.lines, report)?;
+        } else if section.name.eq_ignore_ascii_case("Host") {
+            for raw in &section.lines {
+                if is_blank_or_comment(&raw.text) {
+                    continue;
+                }
+                let Some(kv) = split_key_value_line(&raw.text) else {
+                    continue;
+                };
+                if existing_hosts.insert(kv.key.to_ascii_lowercase()) {
+                    doc.upsert_host_line(kv.key, kv.value);
+                }
+            }
+        } else if section.name.eq_ignore_ascii_case("Proxy") {
+            for raw in &section.lines {
+                if is_blank_or_comment(&raw.text) {
+                    continue;
+                }
+                if let Some(kv) = split_key_value_line(&raw.text) {
+                    doc.upsert_proxy_line(kv.key, kv.value);
+                }
+            }
+        } else if section.name.eq_ignore_ascii_case("Proxy Group") {
+            for raw in &section.lines {
+                if is_blank_or_comment(&raw.text) {
+                    continue;
+                }
+                if let Some(kv) = split_key_value_line(&raw.text) {
+                    doc.upsert_proxy_group_line(kv.key, kv.value);
+                }
+            }
+        } else if section.name.eq_ignore_ascii_case("Rule") {
+            for raw in &section.lines {
+                if !is_rule_entry_line(&raw.text) {
+                    continue;
+                }
+                let trimmed = raw.text.trim();
+                if trimmed.starts_with(VELUM_DISABLED_PREFIX) {
+                    continue;
+                }
+                let (cleaned, tag) = strip_rule_platform_tag(trimmed);
+                if let Some(platform_tag) = tag
+                    && !platform_tag.matches_current_platform()
+                {
+                    continue;
+                }
+                let (body, _) = split_inline_comment(&cleaned);
+                let body = body.trim();
+                if body.is_empty() {
+                    continue;
+                }
+                let Ok(tokens) = split_csv_respecting_quotes_and_parens(body) else {
+                    report.notes.push(format!(
+                        "module '{label}': skipped malformed [Rule] line '{body}'"
+                    ));
+                    continue;
+                };
+                let head = tokens
+                    .first()
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .unwrap_or_default();
+                if !SUPPORTED_SGMODULE_RULE_HEADS.contains(&head.as_str()) {
+                    report.notes.push(format!(
+                        "module '{label}': skipped unsupported [Rule] type '{head}'"
+                    ));
+                    continue;
+                }
+                if existing_rules.insert(trimmed.to_ascii_lowercase()) {
+                    doc.insert_rule_line(rule_insert_idx, trimmed);
+                    rule_insert_idx += 1;
+                }
+            }
+        } else {
+            report.notes.push(format!(
+                "module '{label}': skipped out-of-scope section '[{}]' (V001)",
+                section.name
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn merge_sgmodule_general(
+    doc: &mut ProfileDocument,
+    label: &str,
+    lines: &[crate::cst::RawLine],
+    report: &mut ImportReport,
+) -> Result<(), ConfigError> {
+    for raw in lines {
+        if is_blank_or_comment(&raw.text) {
+            continue;
+        }
+        let Some(kv) = split_key_value_line(&raw.text) else {
+            continue;
+        };
+        let key_lower = kv.key.to_ascii_lowercase();
+        if SKIPPED_SGMODULE_GENERAL_KEYS.contains(&key_lower.as_str()) {
+            report.notes.push(format!(
+                "module '{label}': skipped Surge HTTP-engine [General] key '{}'",
+                kv.key
+            ));
+            continue;
+        }
+
+        if let Some(rest) = strip_prefix_ci(kv.value, "%APPEND%") {
+            let new_tokens = parse_module_csv_tokens(rest)?;
+            let existing_tokens = doc
+                .get_general_raw(kv.key)
+                .map(parse_module_csv_tokens)
+                .transpose()?
+                .unwrap_or_default();
+            let merged = merge_csv_dedup(&existing_tokens, &new_tokens);
+            doc.set_general_key(kv.key, &merged);
+        } else if let Some(rest) = strip_prefix_ci(kv.value, "%INSERT%") {
+            let new_tokens = parse_module_csv_tokens(rest)?;
+            let existing_tokens = doc
+                .get_general_raw(kv.key)
+                .map(parse_module_csv_tokens)
+                .transpose()?
+                .unwrap_or_default();
+            let merged = merge_csv_dedup(&new_tokens, &existing_tokens);
+            doc.set_general_key(kv.key, &merged);
+        } else {
+            doc.set_general_key(kv.key, kv.value);
+        }
+    }
+    Ok(())
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let trimmed = s.trim_start();
+    if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(trimmed[prefix.len()..].trim_start())
+    } else {
+        None
+    }
+}
+
+fn parse_module_csv_tokens(raw: &str) -> Result<Vec<String>, ConfigError> {
+    let parts = split_csv_respecting_quotes_and_parens(raw)?;
+    Ok(parts
+        .into_iter()
+        .map(|tok| unquote_value(&tok))
+        .filter(|tok| !tok.is_empty())
+        .collect())
+}
+
+fn merge_csv_dedup(first: &[String], second: &[String]) -> String {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(first.len() + second.len());
+    for tok in first.iter().chain(second.iter()) {
+        if seen.insert(tok.to_ascii_lowercase()) {
+            out.push(format_surge_value(tok));
+        }
+    }
+    out.join(", ")
+}
+
+fn find_first_final_rule_slot(doc: &ProfileDocument) -> Option<usize> {
+    let mut slot = 0usize;
+    for section in doc
+        .sections
+        .iter()
+        .filter(|s| s.name.eq_ignore_ascii_case("Rule"))
+    {
+        for raw in &section.lines {
+            if !is_rule_entry_line(&raw.text) {
+                continue;
+            }
+            let trimmed = raw.text.trim_start();
+            if !trimmed.starts_with(VELUM_DISABLED_PREFIX) {
+                let (body, _) = split_inline_comment(trimmed);
+                if let Ok(tokens) = split_csv_respecting_quotes_and_parens(body.trim())
+                    && tokens
+                        .first()
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("FINAL"))
+                {
+                    return Some(slot);
+                }
+            }
+            slot += 1;
+        }
+    }
+    None
+}
+
 /// Convenience wrapper around [`import_surge_profile`] accepting raw `bauta.toml` file contents
 /// keyed by config path.
 pub fn import_surge_profile_with_raw_toml(
     src: &str,
     bauta_toml_texts: &BTreeMap<String, String>,
+) -> Result<(ProfileDocument, ImportReport), ConfigError> {
+    import_surge_profile_with_raw_toml_and_options(
+        src,
+        bauta_toml_texts,
+        &SurgeImportOptions::default(),
+    )
+}
+
+/// Convenience wrapper around [`import_surge_profile_with_options`] accepting raw `bauta.toml`
+/// file contents keyed by config path together with [`SurgeImportOptions`].
+pub fn import_surge_profile_with_raw_toml_and_options(
+    src: &str,
+    bauta_toml_texts: &BTreeMap<String, String>,
+    options: &SurgeImportOptions,
 ) -> Result<(ProfileDocument, ImportReport), ConfigError> {
     let mut parsed = BTreeMap::new();
     for (path, text) in bauta_toml_texts {
@@ -342,7 +975,7 @@ pub fn import_surge_profile_with_raw_toml(
         })?;
         parsed.insert(path.clone(), summary);
     }
-    import_surge_profile(src, &parsed)
+    import_surge_profile_with_options(src, &parsed, options)
 }
 
 struct ExternalBautaEntry {
@@ -627,6 +1260,11 @@ fn format_native_bauta_rhs(
     }
     if let Some(rtt) = summary.initial_rtt_ms {
         parts.push(format!("initial-rtt-ms={rtt}"));
+    }
+    if let Some(datapath @ (BautaDatapath::NetworkFramework | BautaDatapath::Socket)) =
+        summary.datapath
+    {
+        parts.push(format!("datapath={}", datapath.as_str()));
     }
     if let Some(up) = underlying_proxy {
         parts.push(format!("underlying-proxy={}", format_surge_value(up)));

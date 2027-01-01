@@ -31,6 +31,13 @@ pub enum ChainProtocol {
     },
     /// Pinned or public-CA HTTP/3 `masque` outbound over QUIC.
     Masque,
+    /// Policy group (`select` or `smart`) referenced as an `underlying-proxy` target.
+    Group {
+        /// Whether at least one member of the group supports UDP (or a `policy-path` awaits load).
+        supports_udp: bool,
+        /// Worst-case per-packet UDP encapsulation overhead across the group's members.
+        max_mtu_overhead: u16,
+    },
     /// Shadowsocks AEAD or SS-2022 outbound.
     Shadowsocks {
         /// Selected cipher determining salt/nonce/header overhead.
@@ -49,6 +56,7 @@ impl ChainProtocol {
         match self {
             Self::Direct | Self::Bauta { .. } | Self::Masque => true,
             Self::Reject => false,
+            Self::Group { supports_udp, .. } => supports_udp,
             Self::Shadowsocks { udp_relay, .. } => udp_relay,
         }
     }
@@ -69,6 +77,7 @@ impl ChainProtocol {
             | Self::Reject
             | Self::Bauta { fec: false }
             | Self::Masque
+            | Self::Group { .. }
             | Self::Shadowsocks { .. } => 0,
         }
     }
@@ -82,6 +91,9 @@ impl ChainProtocol {
                 QUIC_H3_UDP_OVERHEAD + if fec { BAUTA_FEC_TRAILER_OVERHEAD } else { 0 }
             }
             Self::Masque => QUIC_H3_UDP_OVERHEAD,
+            Self::Group {
+                max_mtu_overhead, ..
+            } => max_mtu_overhead,
             Self::Shadowsocks {
                 cipher, eih_count, ..
             } => udp_mtu_overhead(cipher, eih_count),

@@ -10,7 +10,8 @@ use tracing::debug;
 use velum_core_types::{OutboundDialer, TargetAddr};
 
 use crate::{
-    GroupError, GroupKind, SelectGroup, SmartConfig, SmartGroup, probe_tcp_http, probe_udp_dns,
+    GroupError, GroupKind, SelectGroup, SmartConfig, SmartGroup, SmartGroupState, probe_tcp_http,
+    probe_udp_dns_domain,
 };
 
 /// Declarative specification for constructing a `select` or `smart` policy group inside
@@ -34,6 +35,8 @@ pub struct GroupSpec {
     pub test_url: Option<String>,
     /// Optional default UDP DNS probe target configured on this group.
     pub test_udp: Option<TargetAddr>,
+    /// Optional custom DNS query domain for `test_udp` (`domain@server` syntax).
+    pub test_udp_domain: Option<String>,
 }
 
 /// Registered policy entry stored inside [`PolicyRegistry`].
@@ -79,6 +82,8 @@ pub enum ProbeTarget {
     UdpDns {
         /// DNS server IP or domain and port (typically port 53).
         target: TargetAddr,
+        /// Optional custom DNS query domain (`domain@server`; defaults to `example.com`).
+        query_domain: Option<String>,
     },
 }
 
@@ -143,6 +148,7 @@ struct GroupMeta {
     hidden: bool,
     test_url: Option<String>,
     test_udp: Option<TargetAddr>,
+    test_udp_domain: Option<String>,
 }
 
 /// Resolved acyclic graph of leaf outbounds, `SelectGroup`s, and `SmartGroup`s (V001).
@@ -257,6 +263,7 @@ impl PolicyRegistry {
                     hidden: spec.hidden,
                     test_url: spec.test_url.clone(),
                     test_udp: spec.test_udp.clone(),
+                    test_udp_domain: spec.test_udp_domain.clone(),
                 },
             );
         }
@@ -319,6 +326,28 @@ impl PolicyRegistry {
         out
     }
 
+    /// Exports EWMA RTT, failure counts, cooldown deadlines, and incumbency for every `smart`
+    /// group so profile hot reloads preserve learned scores across surviving members (V001).
+    #[must_use]
+    pub fn export_smart_states(&self) -> HashMap<String, SmartGroupState> {
+        let mut out = HashMap::new();
+        for name in &self.group_order {
+            if let Some(PolicyNode::Smart(group)) = self.nodes.get(name) {
+                out.insert(name.clone(), group.export_state());
+            }
+        }
+        out
+    }
+
+    /// Restores previously exported `smart` group telemetry onto surviving `(group, member)` pairs.
+    pub fn import_smart_states(&self, states: &HashMap<String, SmartGroupState>) {
+        for (name, saved) in states {
+            if let Some(PolicyNode::Smart(group)) = self.nodes.get(name) {
+                group.import_state(saved);
+            }
+        }
+    }
+
     /// Fans out concurrent health probes across every member of `group_name`, feeding measured RTTs
     /// or failures back into `SmartGroup` EWMA telemetry and caching latest latencies for
     /// [`Self::group_snapshot`].
@@ -343,8 +372,17 @@ impl PolicyRegistry {
                     ProbeTarget::TcpHttp { url } => {
                         probe_tcp_http(dialer.as_ref(), url, timeout).await
                     }
-                    ProbeTarget::UdpDns { target } => {
-                        probe_udp_dns(dialer.as_ref(), target, timeout).await
+                    ProbeTarget::UdpDns {
+                        target,
+                        query_domain,
+                    } => {
+                        probe_udp_dns_domain(
+                            dialer.as_ref(),
+                            target,
+                            query_domain.as_deref(),
+                            timeout,
+                        )
+                        .await
                     }
                 };
                 (idx, member_name, res)
@@ -411,6 +449,7 @@ impl PolicyRegistry {
         }
         meta.test_udp.as_ref().map(|target| ProbeTarget::UdpDns {
             target: target.clone(),
+            query_domain: meta.test_udp_domain.clone(),
         })
     }
 

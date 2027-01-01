@@ -555,9 +555,23 @@ impl ProfileView {
     #[must_use]
     pub fn from_profile(profile: &VelumProfile) -> Self {
         let g = &profile.general;
+        let join_addrs = |addrs: &[std::net::SocketAddr],
+                          fallback: Option<std::net::SocketAddr>| {
+            if addrs.is_empty() {
+                fallback.map(|a| a.to_string())
+            } else {
+                Some(
+                    addrs
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            }
+        };
         let general = GeneralView {
-            http_listen: g.http_listen.map(|a| a.to_string()),
-            socks5_listen: g.socks5_listen.map(|a| a.to_string()),
+            http_listen: join_addrs(&g.http_listen_addrs, g.http_listen),
+            socks5_listen: join_addrs(&g.socks5_listen_addrs, g.socks5_listen),
             mtproto_listen: g.mtproto_listen.map(|a| a.to_string()),
             mtproto_secret_configured: g.mtproto_secret.is_some(),
             mtproto_mode: g.mtproto_secret.as_ref().map(|s| s.mode()),
@@ -650,7 +664,7 @@ impl ProfileView {
                     has_cert_pin: cfg.server_cert_fingerprint_sha256.is_some()
                         || cfg.ml_dsa_cert_fingerprint_sha256.is_some(),
                     ml_dsa_algorithm: cfg.ml_dsa_algorithm,
-                    has_ech: false,
+                    has_ech: cfg.ech_config.is_some(),
                     fec: false,
                     fec_burst_mb: None,
                     fec_rate_mbps: None,
@@ -760,6 +774,39 @@ pub struct ExternalResourceStatus {
     pub fetched_unix_secs: Option<u64>,
     /// Cached HTTP `ETag` validator if provided by the origin server.
     pub etag: Option<String>,
+}
+
+/// Redacted runtime view of one installed Surge `.sgmodule` overlay (redacts URL tokens, V001).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleView {
+    /// Stable filesystem identifier (`<id>.sgmodule`).
+    pub id: String,
+    /// Display name from `#!name` (or fallback `id`).
+    pub name: String,
+    /// Optional description from `#!desc`.
+    pub description: Option<String>,
+    /// Whether this module overlay is enabled during runtime profile compilation.
+    pub enabled: bool,
+    /// Optional redacted remote source URL (`https://host/[REDACTED]`).
+    pub url_redacted: Option<String>,
+    /// Configured argument overrides for `{{{arg}}}` substitution.
+    #[serde(default)]
+    pub arguments: BTreeMap<String, String>,
+    /// Last install or remote refresh timestamp in Unix epoch seconds.
+    pub updated_unix_secs: Option<u64>,
+    /// `true` when applied on this OS (`false` when disabled or skipped by `#!system`).
+    pub applied: bool,
+    /// Reason why the module was skipped, if any.
+    pub skipped_reason: Option<String>,
+    /// Count of `[General]` keys applied from this module.
+    pub general_keys_applied: usize,
+    /// Count of `[Host]` entries added from this module.
+    pub hosts_added: usize,
+    /// Count of supported `[Rule]` entries spliced from this module.
+    pub rules_added: usize,
+    /// Out-of-scope Surge sections ignored inertly (`[MITM]`, `[Script]`, etc.).
+    #[serde(default)]
+    pub ignored_sections: Vec<String>,
 }
 
 /// Response payload for [`ControlRequest::GetTelegramLinks`].
@@ -979,6 +1026,32 @@ pub enum ControlRequest {
         /// Optional resource name; refreshes all resources when `None`.
         name: Option<String>,
     },
+    /// List all installed runtime `.sgmodule` overlays and their last apply summaries.
+    ListModules,
+    /// Enable or disable an installed runtime `.sgmodule` overlay and hot-reload.
+    SetModuleEnabled {
+        /// Stable module identifier.
+        id: String,
+        /// Desired enabled state.
+        enabled: bool,
+    },
+    /// Install or update a runtime `.sgmodule` overlay from inline content and/or HTTPS URL.
+    InstallModule {
+        /// Optional explicit module identifier (derived from `#!name`, URL, or filename when
+        /// `None`).
+        id: Option<String>,
+        /// Optional raw `.sgmodule` content (fetched from `url` when `None`).
+        content: Option<String>,
+        /// Optional remote HTTPS source URL used for installation and periodic updates.
+        url: Option<String>,
+        /// Initial enabled state (defaults to `true`).
+        enabled: bool,
+    },
+    /// Remove an installed runtime `.sgmodule` overlay and hot-reload.
+    RemoveModule {
+        /// Stable module identifier.
+        id: String,
+    },
     /// Trace two-phase rule matching and outbound chain selection without sending network traffic.
     DryRunRule {
         /// Destination domain or IP literal.
@@ -1065,6 +1138,16 @@ pub enum ControlResponse {
     /// Response to [`ControlRequest::ListExternalResources`] or
     /// [`ControlRequest::RefreshExternalResources`].
     ExternalResources(Vec<ExternalResourceStatus>),
+    /// Response to [`ControlRequest::ListModules`].
+    Modules {
+        /// Ordered list of installed runtime `.sgmodule` overlays.
+        modules: Vec<ModuleView>,
+    },
+    /// Response to [`ControlRequest::InstallModule`].
+    ModuleInstalled {
+        /// Installed or updated module summary.
+        module: ModuleView,
+    },
     /// Response to [`ControlRequest::DryRunRule`].
     DryRunRule(DryRunRuleResult),
     /// Response to [`ControlRequest::ProbeDns`].

@@ -54,7 +54,8 @@ pub trait PolicyLookup: Send + Sync {
     fn resolve(&self, action: &RuleAction) -> Option<(Arc<dyn OutboundDialer>, Vec<String>, bool)>;
 }
 
-/// Runtime policy toggles controlling [`InboundRouter`] sniffing, QUIC blocking, and UDP fallback.
+/// Runtime policy toggles controlling [`InboundRouter`] sniffing, QUIC blocking, simple hostname
+/// exclusion, and UDP fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouterConfig {
     /// QUIC UDP/443 blocking behaviour.
@@ -66,6 +67,9 @@ pub struct RouterConfig {
     pub sniff_timeout: Duration,
     /// Enable bounded TLS/HTTP/QUIC sniffing on real-IP flows that lack a domain.
     pub enable_sniff: bool,
+    /// Route single-label hostnames (`!host.contains('.')`) `DIRECT` when no explicit rule matches
+    /// (`exclude-simple-hostnames`).
+    pub exclude_simple_hostnames: bool,
 }
 
 impl Default for RouterConfig {
@@ -75,7 +79,103 @@ impl Default for RouterConfig {
             udp_unsupported_reject: true,
             sniff_timeout: DEFAULT_SNIFF_TIMEOUT,
             enable_sniff: true,
+            exclude_simple_hostnames: false,
         }
+    }
+}
+
+/// Static `[Host]` mapping target applied to proxied domain targets when
+/// `use-local-host-item-for-proxy = true` (V001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyHostTarget {
+    /// Rewrite the destination domain to the first usable IP address (honoring `ipv6`).
+    Ips(Vec<IpAddr>),
+    /// Rewrite the destination domain to an aliased hostname (followed up to 8 hops).
+    Alias(String),
+}
+
+/// Ordered `[Host]` overrides applied to proxied `TargetHost::Domain` targets when
+/// `use-local-host-item-for-proxy = true` (V001).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalHostOverrides {
+    /// Exact or wildcard (`*.example.com`, `.example.com`, `+.example.com`) `[Host]` mappings.
+    pub entries: Vec<(String, ProxyHostTarget)>,
+    /// Whether IPv6 entries in [`ProxyHostTarget::Ips`] may be selected.
+    pub ipv6: bool,
+}
+
+impl LocalHostOverrides {
+    /// Rewrites `target` if its host is a domain matching a configured `[Host]` IP or alias entry,
+    /// following up to 8 alias hops safely without cycles.
+    #[must_use]
+    pub fn rewrite_target(&self, target: &TargetAddr) -> TargetAddr {
+        let TargetHost::Domain(orig) = &target.host else {
+            return target.clone();
+        };
+        let mut current = orig.trim().trim_end_matches('.').to_ascii_lowercase();
+        let mut visited = vec![current.clone()];
+        let mut rewritten = false;
+
+        for _ in 0..8 {
+            let Some(found) = self.find_match(&current) else {
+                break;
+            };
+            match found {
+                ProxyHostTarget::Ips(ips) => {
+                    if let Some(ip) = ips.iter().copied().find(|ip| self.ipv6 || ip.is_ipv4()) {
+                        return TargetAddr::new(TargetHost::from_ip(ip), target.port);
+                    }
+                    break;
+                }
+                ProxyHostTarget::Alias(next_raw) => {
+                    let next = next_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+                    if next.is_empty() || visited.iter().any(|s| s == &next) {
+                        break;
+                    }
+                    visited.push(next.clone());
+                    current = next;
+                    rewritten = true;
+                }
+            }
+        }
+
+        if rewritten {
+            TargetAddr::from_domain(current, target.port)
+        } else {
+            target.clone()
+        }
+    }
+
+    fn find_match(&self, domain_lower: &str) -> Option<&ProxyHostTarget> {
+        for (pattern, target) in &self.entries {
+            if host_pattern_matches(pattern, domain_lower) {
+                return Some(target);
+            }
+        }
+        None
+    }
+}
+
+fn host_pattern_matches(pattern: &str, domain_lower: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    let norm = trimmed.trim_end_matches('.').to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = norm.strip_prefix("+.").or_else(|| norm.strip_prefix('.')) {
+        domain_lower == suffix
+            || (domain_lower.len() > suffix.len()
+                && domain_lower.ends_with(suffix)
+                && domain_lower.as_bytes()[domain_lower.len() - suffix.len() - 1] == b'.')
+    } else if let Some(suffix) = norm.strip_prefix("*.") {
+        domain_lower.len() > suffix.len()
+            && domain_lower.ends_with(suffix)
+            && domain_lower.as_bytes()[domain_lower.len() - suffix.len() - 1] == b'.'
+    } else {
+        domain_lower == norm
     }
 }
 
@@ -163,6 +263,7 @@ pub struct InboundRouter {
     tracker: Arc<FlowTracker>,
     process_lookup: Option<ProcessLookupFn>,
     config: RouterConfig,
+    local_host_overrides: Option<Arc<LocalHostOverrides>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -211,9 +312,24 @@ impl InboundRouter {
             tracker,
             process_lookup,
             config,
+            local_host_overrides: None,
             shutdown_tx,
             shutdown_rx,
         }
+    }
+
+    /// Attaches `[Host]` overrides applied to non-`DIRECT` domain dials when
+    /// `use-local-host-item-for-proxy = true`.
+    #[must_use]
+    pub fn with_local_host_overrides(mut self, overrides: Option<Arc<LocalHostOverrides>>) -> Self {
+        self.local_host_overrides = overrides;
+        self
+    }
+
+    /// Returns the active `[Host]` proxy overrides, if `use-local-host-item-for-proxy = true`.
+    #[must_use]
+    pub fn local_host_overrides(&self) -> Option<&LocalHostOverrides> {
+        self.local_host_overrides.as_deref()
     }
 
     /// Returns the shared [`FlowTracker`] tracking all active and recently closed flows.
@@ -328,10 +444,17 @@ impl InboundRouter {
             process_pid,
         };
 
-        let decision = self
+        let mut decision = self
             .rules
             .evaluate(&meta, inbound_port, self.dns.as_ref())
             .await;
+
+        if self.config.exclude_simple_hostnames
+            && is_simple_hostname_target(&meta.target.host)
+            && is_final_fallback_decision(&decision)
+        {
+            decision.action = RuleAction::Direct;
+        }
 
         if matches!(decision.action, RuleAction::Reject) {
             self.tracker.record_rejected(build_flow_init(
@@ -353,8 +476,13 @@ impl InboundRouter {
             .ok_or_else(|| RouteError::PolicyNotFound(decision.action.to_string()))?;
 
         let is_direct = matches!(decision.action, RuleAction::Direct);
+        let dial_target = if !is_direct && let Some(overrides) = &self.local_host_overrides {
+            overrides.rewrite_target(&meta.target)
+        } else {
+            meta.target.clone()
+        };
         let dial_started = Instant::now();
-        let stream = dialer.dial_tcp(&meta.target, &early).await?;
+        let stream = dialer.dial_tcp(&dial_target, &early).await?;
         let handshake_ms = u64::try_from(dial_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let (handle, cancel_rx) = self.tracker.register_flow(build_flow_init(
@@ -428,10 +556,17 @@ impl InboundRouter {
             process_pid,
         };
 
-        let decision = self
+        let mut decision = self
             .rules
             .evaluate(&meta, inbound_port, self.dns.as_ref())
             .await;
+
+        if self.config.exclude_simple_hostnames
+            && is_simple_hostname_target(&meta.target.host)
+            && is_final_fallback_decision(&decision)
+        {
+            decision.action = RuleAction::Direct;
+        }
 
         let is_quic =
             meta.domain_source == Some(DomainSource::SniffQuicSni) || meta.target.port == 443;
@@ -497,8 +632,13 @@ impl InboundRouter {
             effective_direct = true;
         }
 
+        let dial_target = if !effective_direct && let Some(overrides) = &self.local_host_overrides {
+            overrides.rewrite_target(&meta.target)
+        } else {
+            meta.target.clone()
+        };
         let dial_started = Instant::now();
-        let datagram = dialer.dial_udp(&meta.target).await?;
+        let datagram = dialer.dial_udp(&dial_target).await?;
         let handshake_ms = u64::try_from(dial_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let (handle, cancel_rx) = self.tracker.register_flow(build_flow_init(
@@ -512,7 +652,7 @@ impl InboundRouter {
 
         Ok(EstablishedUdpFlow {
             datagram,
-            target: meta.target,
+            target: dial_target,
             handle,
             cancel_rx,
             decision,
@@ -597,8 +737,8 @@ impl InboundRouter {
         target: TargetAddr,
         first_datagram: &[u8],
     ) -> Result<EstablishedUdpFlow, RouteError> {
-        // Capture the original L3/L4 destination before Fake-IP reverse-mapping replaces it with a
-        // domain so macOS `pcblist_n` can resolve the local owning process on `utun` UDP flows.
+        // Capture the original L3/L4 destination before Fake-IP reverse-mapping replaces it with
+        // a domain so macOS `pcblist_n` can resolve the owning process on `utun` UDP flows.
         let orig_dst = target
             .host
             .as_ip()
@@ -747,6 +887,24 @@ const fn should_block_quic(mode: BlockQuicMode, is_direct: bool) -> bool {
         BlockQuicMode::On => !is_direct,
         BlockQuicMode::All => true,
     }
+}
+
+fn is_simple_hostname_target(host: &TargetHost) -> bool {
+    match host {
+        TargetHost::Domain(name) => {
+            let trimmed = name.trim().trim_end_matches('.');
+            !trimmed.is_empty() && !trimmed.contains('.')
+        }
+        TargetHost::Ip(_) => false,
+    }
+}
+
+fn is_final_fallback_decision(decision: &RuleDecision) -> bool {
+    let summary = decision.attribution.rule_summary.trim_start();
+    summary.starts_with("IMPLICIT-FINAL")
+        || summary
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("FINAL"))
 }
 
 fn build_flow_init(

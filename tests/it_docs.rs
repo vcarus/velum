@@ -58,6 +58,7 @@ const ALL_RULE_KEYWORDS: &[&str] = &[
     "DOMAIN",
     "DOMAIN-SUFFIX",
     "DOMAIN-KEYWORD",
+    "DOMAIN-WILDCARD",
     "DOMAIN-SET",
     "IP-CIDR",
     "IP-CIDR6",
@@ -94,6 +95,10 @@ const ALL_VELUMCTL_SUBCOMMANDS: &[&str] = &[
     "diagnostics",
     "lockdown",
     "captive-bypass",
+    "enhanced-mode",
+    "system-proxy",
+    "update-resources",
+    "module",
 ];
 
 const ALL_UNIX_SOCKETS: &[&str] = &[
@@ -383,8 +388,8 @@ fn configuration_doc_covers_all_general_keys_protocols_and_ciphers() {
 
     assert_eq!(
         ALL_RULE_KEYWORDS.len(),
-        18,
-        "expected exactly 18 [Rule] keywords in test list"
+        19,
+        "expected exactly 19 [Rule] keywords in test list"
     );
     for kw in ALL_RULE_KEYWORDS {
         let needle = format!("`{kw}`");
@@ -402,8 +407,8 @@ fn operations_doc_covers_all_velumctl_subcommands_and_socket_paths() {
 
     assert_eq!(
         ALL_VELUMCTL_SUBCOMMANDS.len(),
-        18,
-        "expected exactly 18 velumctl subcommands in test list"
+        22,
+        "expected exactly 22 velumctl subcommands in test list"
     );
     for subcmd in ALL_VELUMCTL_SUBCOMMANDS {
         let needle = format!("`{subcmd}`");

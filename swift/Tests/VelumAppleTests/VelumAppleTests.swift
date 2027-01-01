@@ -26,6 +26,7 @@ final class VelumAppleTests: XCTestCase {
             (.getRawProfile, "get_raw_profile"),
             (.getCompiledProfile, "get_compiled_profile"),
             (.listExternalResources, "list_external_resources"),
+            (.listModules, "list_modules"),
             (.exportDiagnosticsBundle, "export_diagnostics_bundle"),
         ]
 
@@ -64,6 +65,60 @@ final class VelumAppleTests: XCTestCase {
         XCTAssertEqual(dryParams["process_name"] as? String, "curl")
         XCTAssertEqual(dryParams["inbound_port"] as? Int, 6152)
         XCTAssertEqual(try decoder.decode(ControlRequest.self, from: dryData), dryReq)
+
+        // Module management request/response round-trip matching Rust serde wire format.
+        let installReq = ControlRequest.installModule(
+            id: "adblock-dns",
+            content: "#!name=Adblock DNS\n[Rule]\nDOMAIN-WILDCARD,ad*.example.com,REJECT\n",
+            url: "https://example.com/adblock.sgmodule",
+            enabled: true
+        )
+        let installData = try encoder.encode(installReq)
+        let installObj = try XCTUnwrap(JSONSerialization.jsonObject(with: installData) as? [String: Any])
+        XCTAssertEqual(installObj["method"] as? String, "install_module")
+        XCTAssertEqual(try decoder.decode(ControlRequest.self, from: installData), installReq)
+
+        let setModReq = ControlRequest.setModuleEnabled(id: "adblock-dns", enabled: false)
+        XCTAssertEqual(
+            try decoder.decode(ControlRequest.self, from: try encoder.encode(setModReq)),
+            setModReq
+        )
+        let removeModReq = ControlRequest.removeModule(id: "adblock-dns")
+        XCTAssertEqual(
+            try decoder.decode(ControlRequest.self, from: try encoder.encode(removeModReq)),
+            removeModReq
+        )
+
+        let modView = ModuleView(
+            id: "adblock-dns",
+            name: "Adblock DNS",
+            description: "Wildcard domain filter",
+            enabled: true,
+            urlRedacted: "https://example.com/[REDACTED]",
+            arguments: ["mode": "strict"],
+            updatedUnixSecs: 1_700_000_000,
+            applied: true,
+            skippedReason: nil,
+            generalKeysApplied: 1,
+            hostsAdded: 0,
+            rulesAdded: 1,
+            ignoredSections: ["MITM"]
+        )
+        let modListResp = ControlResponse.modules([modView])
+        XCTAssertEqual(
+            try decoder.decode(ControlResponse.self, from: try encoder.encode(modListResp)),
+            modListResp
+        )
+        let modInstResp = ControlResponse.moduleInstalled(modView)
+        XCTAssertEqual(
+            try decoder.decode(ControlResponse.self, from: try encoder.encode(modInstResp)),
+            modInstResp
+        )
+        XCTAssertEqual(RuleKind.domainWildcard.surgeKeyword, "DOMAIN-WILDCARD")
+        XCTAssertEqual(
+            try decoder.decode(RuleKind.self, from: Data(#""DomainWildcard""#.utf8)),
+            .domainWildcard
+        )
     }
 
     func testControlResponseAndRustEnumWireCompatibility() throws {
@@ -438,10 +493,63 @@ final class VelumAppleTests: XCTestCase {
         )
         let legacyRule = try JSONDecoder().decode(ParsedRuleLine.self, from: legacyRuleJson)
         XCTAssertEqual(legacyRule.cstIndex, 0)
+        XCTAssertFalse(legacyRule.isModuleRule)
+
+        // [C1] Decode Rust-shaped JSON containing a runtime `.sgmodule` rule (`cst_index:
+        // 4294967295`, `source_module: "always-real-ip"`) without Int overflow or ID collision,
+        // and verify `ImportReport.notes` decoding.
+        let moduleRuleJson = Data(
+            #"{"line":5,"cst_index":4294967295,"enabled":true,"expr":{"Leaf":{"kind":"Domain","pattern":"mod.example.com","options":{"no_resolve":false,"pre_matching":false,"dns_failed":false}}},"policy":"REJECT","options":{"no_resolve":false,"pre_matching":false,"dns_failed":false},"source_module":"always-real-ip"}"#
+                .utf8
+        )
+        let modRule = try JSONDecoder().decode(ParsedRuleLine.self, from: moduleRuleJson)
+        XCTAssertEqual(modRule.cstIndex, 4_294_967_295)
+        XCTAssertEqual(modRule.sourceModule, "always-real-ip")
+        XCTAssertTrue(modRule.isModuleRule)
+        XCTAssertNotEqual(modRule.id, legacyRule.id)
+
+        let reportJson = Data(
+            #"{"converted_proxies":[],"skipped_sections":["MITM"],"added_udp_reject_default":true,"warnings":[],"notes":["Skipped MITM section"]}"#
+                .utf8
+        )
+        let decodedReport = try JSONDecoder().decode(ImportReport.self, from: reportJson)
+        XCTAssertEqual(decodedReport.notes, ["Skipped MITM section"])
 
         let mockControl = MockControlTransport(failWithOffline: false)
         let mockHelper = MockHelperAdminTransport(initialMode: .disarmed)
         let store = VelumStore(controlTransport: mockControl, helperTransport: mockHelper)
+
+        // Reordering editable profile rules across a spliced read-only module rule must permute
+        // only base CST slots (0..<2) without overflowing on `4_294_967_295`.
+        let mixedControl = MockControlTransport(failWithOffline: false)
+        let mixedStore = VelumStore(controlTransport: mixedControl, helperTransport: mockHelper)
+        let mixedRules = [
+            ParsedRuleLine(
+                line: 10,
+                cstIndex: 0,
+                enabled: true,
+                expr: .leaf(kind: .domain, pattern: "a.example.com", options: RuleOptions()),
+                policy: "DIRECT"
+            ),
+            modRule,
+            ParsedRuleLine(
+                line: 11,
+                cstIndex: 1,
+                enabled: true,
+                expr: .leaf(kind: .finalRule, pattern: nil, options: RuleOptions()),
+                policy: "SMART"
+            ),
+        ]
+        await mixedControl.setCustomCompiledProfile(
+            ProfileView(general: GeneralView(), rules: mixedRules, totalCstRules: 2)
+        )
+        await mixedStore.refreshCompiledProfile()
+        let cannotMoveModule = await mixedStore.reorderCompiledRule(at: 1, delta: -1)
+        XCTAssertFalse(cannotMoveModule)
+        let movedAcrossModule = await mixedStore.reorderCompiledRule(at: 0, delta: 1)
+        XCTAssertTrue(movedAcrossModule)
+        let recordedAcross = await mixedControl.recordedMutations()
+        XCTAssertEqual(recordedAcross, [.reorderRules(permutation: [1, 0])])
 
         // Slot 1 is an inert URL-REGEX rule omitted from compiled rules; compiled slots are 0,2,3.
         let rules = [

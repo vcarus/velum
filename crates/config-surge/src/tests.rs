@@ -131,6 +131,13 @@ fn compile_extracts_all_general_proxy_group_host_and_rule_fields() {
         Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6153))
     );
     assert_eq!(
+        g.socks5_listen_addrs,
+        vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6153),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1089),
+        ]
+    );
+    assert_eq!(
         g.mtproto_listen,
         Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1090))
     );
@@ -353,7 +360,7 @@ fn compile_extracts_all_general_proxy_group_host_and_rule_fields() {
 
     // Verify expected warnings were recorded with accurate categories.
     let codes: Vec<WarningCode> = profile.warnings.iter().map(|w| w.code).collect();
-    assert!(codes.contains(&WarningCode::ExtraListenAddress));
+    assert!(!codes.contains(&WarningCode::ExtraListenAddress));
     assert!(codes.contains(&WarningCode::IgnoredGeneralKey));
     assert!(codes.contains(&WarningCode::UnsupportedProxyType));
     assert!(codes.contains(&WarningCode::UnsupportedProxyGroupType));
@@ -1288,4 +1295,412 @@ proptest! {
         doc.set_rule_enabled(idx, true).expect("re-enable");
         prop_assert_eq!(doc.to_string(), src);
     }
+}
+
+#[test]
+fn sgmodule_runtime_overlay_preserves_cst_indices_and_applies_directives() {
+    let base_conf = "\
+[General]
+skip-proxy = 127.0.0.1, localhost
+always-real-ip = *.apple.com
+
+[Proxy]
+DIRECT = direct
+
+[Host]
+base.example.com = 192.0.2.1
+
+[Rule]
+DOMAIN,allow.example.com,DIRECT
+FINAL,DIRECT
+";
+    let mac_module = "\
+#!name=Custom Overlay
+#!desc=Applies general, host, and rule directives
+#!system=mac,ios
+#!arguments=blocked_host:ads.example.com, extra_skip:*.corp.local
+
+[General]
+skip-proxy = %APPEND% {{{extra_skip}}}, localhost
+always-real-ip = %INSERT% portal.example.net, *.APPLE.COM
+always-raw-tcp-hosts = *.raw.example.com
+force-http-engine-hosts = *.http.example.com
+read-etc-hosts = true
+
+[Host]
+base.example.com = 198.51.100.99
+mod.example.com = 198.51.100.10
+
+[Rule]
+DOMAIN,{{{blocked_host}}},REJECT
+DOMAIN-WILDCARD,track-*.example.net,REJECT
+URL-REGEX,^https://ignored,REJECT
+
+[MITM]
+enable = true
+
+[Script]
+demo = type=http-request
+";
+    let ios_only_module = "\
+#!name=iOS Only
+#!system=ios
+
+[General]
+ipv6 = true
+
+[Rule]
+DOMAIN,ios-only.example.com,REJECT
+";
+
+    let doc = ProfileDocument::parse(base_conf).expect("parse base");
+    let mut args = BTreeMap::new();
+    args.insert(
+        "blocked_host".to_owned(),
+        "override-ads.example.com".to_owned(),
+    );
+    let empty_args = BTreeMap::new();
+    let inputs = vec![
+        crate::SgModuleInput {
+            id: "custom-overlay",
+            content: mac_module,
+            arguments: &args,
+        },
+        crate::SgModuleInput {
+            id: "ios-only",
+            content: ios_only_module,
+            arguments: &empty_args,
+        },
+    ];
+
+    let (profile, reports) = doc
+        .compile_with_modules(&inputs)
+        .expect("compile_with_modules");
+
+    // Base ProfileDocument remains untouched byte-for-byte.
+    assert_eq!(doc.to_string(), base_conf);
+    assert_eq!(profile.total_cst_rules, 2);
+
+    // No unsolicited DNS defaults were injected.
+    assert!(profile.general.rule_dns_server.is_empty());
+    assert!(profile.general.dns_server.is_empty());
+    assert!(profile.general.encrypted_dns_server.is_empty());
+
+    // %APPEND% and %INSERT% merged and deduplicated case-insensitively while preserving order.
+    assert_eq!(
+        profile.general.skip_proxy,
+        vec!["127.0.0.1", "localhost", "*.corp.local"]
+    );
+    assert_eq!(
+        profile.general.always_real_ip,
+        vec!["portal.example.net", "*.APPLE.COM"]
+    );
+    assert!(profile.general.read_etc_hosts);
+    if cfg!(target_os = "macos") {
+        assert!(!profile.general.ipv6);
+        assert!(!reports[1].applied);
+        assert!(reports[1].skipped_reason.is_some());
+    }
+
+    // [Host] preserves existing base mapping and appends new non-duplicate entries.
+    assert_eq!(profile.hosts.len(), 2);
+    assert_eq!(profile.hosts[0].host, "base.example.com");
+    assert_eq!(profile.hosts[1].host, "mod.example.com");
+
+    // V003 CST slot-sync invariant: base rules keep exact 0..doc.rule_count() cst_index, and
+    // module rules are spliced right BEFORE FINAL with MODULE_OVERLAY_CST_INDEX + source_module!
+    assert_eq!(profile.rules.len(), 4);
+    assert_eq!(profile.rules[0].cst_index, 0);
+    assert_eq!(profile.rules[0].source_module, None);
+    assert_eq!(profile.rules[1].cst_index, crate::MODULE_OVERLAY_CST_INDEX);
+    assert_eq!(
+        profile.rules[1].source_module.as_deref(),
+        Some("custom-overlay")
+    );
+    assert_eq!(profile.rules[2].cst_index, crate::MODULE_OVERLAY_CST_INDEX);
+    assert_eq!(
+        profile.rules[2].source_module.as_deref(),
+        Some("custom-overlay")
+    );
+    assert_eq!(profile.rules[3].cst_index, 1);
+    assert_eq!(profile.rules[3].source_module, None);
+    assert!(matches!(
+        profile.rules[3].expr,
+        RuleExpr::Leaf {
+            kind: RuleKind::Final,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &profile.rules[1].expr,
+        RuleExpr::Leaf {
+            kind: RuleKind::Domain,
+            pattern: Some(p),
+            ..
+        } if p == "override-ads.example.com"
+    ));
+    assert!(matches!(
+        &profile.rules[2].expr,
+        RuleExpr::Leaf {
+            kind: RuleKind::DomainWildcard,
+            pattern: Some(p),
+            ..
+        } if p == "track-*.example.net"
+    ));
+
+    assert_eq!(reports[0].ignored_sections, vec!["MITM", "Script"]);
+    assert_eq!(reports[0].rules_added, 2);
+    assert_eq!(reports[0].hosts_added, 1);
+    assert!(
+        reports[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("always-raw-tcp-hosts"))
+    );
+    assert!(reports[0].notes.iter().any(|n| n.contains("URL-REGEX")));
+}
+
+#[test]
+fn import_surge_profile_with_options_bakes_sgmodule_and_migrates_mtproto_and_datapath() {
+    let surge_conf = "\
+[General]
+skip-proxy = 127.0.0.1
+
+[Proxy]
+EdgeBauta = external, exec=\"/usr/local/bin/bauta\", args=\"--config /etc/bauta/edge.toml\"
+
+[MTProto]
+enabled = true
+interface = ::1
+port = 1099
+ipv6 = true
+user = ee00112233445566778899aabbccddeeff6578616d706c652e636f6d
+
+[Rule]
+DOMAIN,pre.example.com,REJECT,pre-matching#!macos-only
+DOMAIN,ios.example.com,REJECT #!ios-only
+DOMAIN-WILDCARD,cdn-*.example.com,DIRECT
+FINAL,DIRECT
+";
+    let bauta_toml = "\
+[server]
+address = \"edge.example.com:443\"
+sni = \"edge.example.com\"
+certificate_sha256 = \"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\"
+datapath = \"socket\"
+";
+    let module_src = "\
+#!name=Extra
+[General]
+skip-proxy = %APPEND% 10.0.0.0/8
+[Rule]
+DOMAIN,from-mod.example.com,REJECT
+[URL Rewrite]
+^https://a https://b 302
+";
+
+    let mut tomls = BTreeMap::new();
+    tomls.insert("/etc/bauta/edge.toml".to_owned(), bauta_toml.to_owned());
+    let options = crate::SurgeImportOptions {
+        module_sources: vec![("extra".to_owned(), module_src.to_owned())],
+    };
+
+    let (doc, report) =
+        crate::import_surge_profile_with_raw_toml_and_options(surge_conf, &tomls, &options)
+            .expect("import succeeds");
+    let compiled = doc.compile().expect("compile succeeds");
+
+    assert_eq!(
+        compiled.general.mtproto_listen,
+        Some("[::1]:1099".parse().expect("v6 socket"))
+    );
+    assert_eq!(compiled.general.mtproto_ipv6, Some(true));
+    assert_eq!(compiled.general.skip_proxy, vec!["127.0.0.1", "10.0.0.0/8"]);
+    assert!(report.notes.iter().any(|n| n.contains("URL Rewrite")));
+
+    let ProxyConfig::Bauta(b) = &compiled.proxy("EdgeBauta").expect("EdgeBauta").config else {
+        panic!("expected bauta");
+    };
+    assert_eq!(b.datapath, crate::BautaDatapath::Socket);
+
+    // Attached `#!macos-only` preserves `pre-matching`, `#!ios-only` is skipped on macOS,
+    // and baked module rule sits before FINAL.
+    assert!(doc.to_string().contains("pre-matching#!macos-only"));
+    assert!(doc.to_string().contains("#!ios-only"));
+    let pre_rule = compiled
+        .rules
+        .iter()
+        .find(|r| {
+            matches!(
+                &r.expr,
+                RuleExpr::Leaf {
+                    kind: RuleKind::Domain,
+                    pattern: Some(p),
+                    ..
+                } if p == "pre.example.com"
+            )
+        })
+        .expect("macos rule compiled");
+    assert!(pre_rule.options.pre_matching);
+    if cfg!(target_os = "macos") {
+        assert!(!compiled.rules.iter().any(|r| {
+            matches!(
+                &r.expr,
+                RuleExpr::Leaf {
+                    kind: RuleKind::Domain,
+                    pattern: Some(p),
+                    ..
+                } if p == "ios.example.com"
+            )
+        }));
+    }
+    let mod_pos = compiled
+        .rules
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.expr,
+                RuleExpr::Leaf {
+                    kind: RuleKind::Domain,
+                    pattern: Some(p),
+                    ..
+                } if p == "from-mod.example.com"
+            )
+        })
+        .expect("module rule baked");
+    let final_pos = compiled
+        .rules
+        .iter()
+        .position(|r| {
+            matches!(
+                r.expr,
+                RuleExpr::Leaf {
+                    kind: RuleKind::Final,
+                    ..
+                }
+            )
+        })
+        .expect("FINAL present");
+    assert!(mod_pos < final_pos);
+}
+
+#[test]
+fn ss_skips_obfs_and_shadow_tls_and_accepts_harmless_options_and_update_interval() {
+    let conf = "\
+[Proxy]
+PlainSS = ss, 198.51.100.10, 443, encrypt-method=aes-256-gcm, password=secret, udp-relay=true, tfo=true, fast-open=true, mptcp=false, tos=16, test-url=http://example.com, test-timeout=3, interface=en0
+ObfsSS = ss, 198.51.100.11, 443, encrypt-method=aes-256-gcm, password=secret, obfs=http, obfs-host=bing.com
+ShadowTlsSS = ss, 198.51.100.12, 443, encrypt-method=aes-256-gcm, password=secret, shadow-tls-password=stls, shadow-tls-version=3
+
+[Proxy Group]
+SubGroup = smart, PlainSS, policy-path=https://example.com/sub, update-interval=3600
+";
+    let profile = ProfileDocument::parse(conf)
+        .expect("parse")
+        .compile()
+        .expect("compile");
+    assert_eq!(profile.proxies.len(), 1);
+    assert_eq!(profile.proxies[0].name, "PlainSS");
+    assert!(
+        profile
+            .warnings
+            .iter()
+            .filter(|w| w.code == WarningCode::UnsupportedProxyType)
+            .count()
+            >= 2
+    );
+    assert!(
+        !profile
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::UnknownProxyOption)
+    );
+    assert_eq!(
+        profile
+            .proxy_group("SubGroup")
+            .expect("SubGroup")
+            .update_interval_secs,
+        Some(3600)
+    );
+}
+
+#[test]
+fn audit_wave1_includes_platform_comment_and_malformed_host_regressions() {
+    // [M2] Reject malformed IPv6 brackets or raw colons in proxy domain hostnames.
+    let bad_host_conf = "\
+[Proxy]
+BadV6 = ss, [::1, 443, encrypt-method=aes-256-gcm, password=secret
+";
+    assert!(
+        ProfileDocument::parse(bad_host_conf)
+            .expect("parse")
+            .compile()
+            .is_err()
+    );
+
+    // [M6] Platform tag appearing inside an inline comment must NOT filter out the rule.
+    let comment_tag_conf = "\
+[Rule]
+DOMAIN,kept.example.com,DIRECT # note mentioning #!ios-only
+DOMAIN,filtered.example.com,DIRECT #!ios-only
+FINAL,DIRECT
+";
+    let compiled = ProfileDocument::parse(comment_tag_conf)
+        .expect("parse")
+        .compile()
+        .expect("compile");
+    assert!(compiled.rules.iter().any(|r| {
+        matches!(
+            &r.expr,
+            RuleExpr::Leaf {
+                kind: RuleKind::Domain,
+                pattern: Some(p),
+                ..
+            } if p == "kept.example.com"
+        )
+    }));
+    if cfg!(target_os = "macos") {
+        assert!(!compiled.rules.iter().any(|r| {
+            matches!(
+                &r.expr,
+                RuleExpr::Leaf {
+                    kind: RuleKind::Domain,
+                    pattern: Some(p),
+                    ..
+                } if p == "filtered.example.com"
+            )
+        }));
+    }
+
+    // [H1] Inline comment on `#!include` works; symlink escaping base_dir is rejected.
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("velum-inc-audit-{unique}"));
+    let outside = std::env::temp_dir().join(format!("velum-inc-outside-{unique}.dconf"));
+    std::fs::create_dir_all(&root).expect("mkdir root");
+    std::fs::write(root.join("child.dconf"), "DIRECT2 = direct\n").expect("write child");
+    std::fs::write(&outside, "LEAK = direct\n").expect("write outside");
+
+    let expanded = crate::expand_surge_includes(
+        "[Proxy]\n#!include child.dconf # detached proxy file\n",
+        &root,
+    )
+    .expect("inline comment on #!include");
+    assert!(expanded.contains("DIRECT2 = direct"));
+
+    #[cfg(unix)]
+    {
+        let escape_link = root.join("escape.dconf");
+        std::os::unix::fs::symlink(&outside, &escape_link).expect("symlink");
+        let err = crate::expand_surge_includes("#!include escape.dconf\n", &root)
+            .expect_err("symlink escaping base_dir must be rejected");
+        assert!(err.to_string().contains("escapes profile directory"));
+        let _ = std::fs::remove_file(&escape_link);
+    }
+
+    let _ = std::fs::remove_file(&outside);
+    let _ = std::fs::remove_file(root.join("child.dconf"));
+    let _ = std::fs::remove_dir(&root);
 }

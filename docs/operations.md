@@ -98,6 +98,10 @@ Administrators can always recover networking even when `velumd` is stopped by ru
 | `diagnostics` | `[--out <PATH>]` | Exports a secret-redacted diagnostics bundle as JSON to stdout or `--out`. |
 | `lockdown` | `<status \| on \| off>` | Queries, arms, or disarms fail-closed `pf` `com.velum` `vif-lockdown` (`status` and `off` fall back directly to `velum-helper`). |
 | `captive-bypass` | `[--seconds <1..=300>]` | Suspends `pf` rule 7 for `1..=300` seconds (default `300`) so captive-portal login pages can complete before automatic rearming. |
+| `enhanced-mode` | `<status \| on \| off>` | Queries, enables, or disables Enhanced Mode (`utun` + Fake-IP + `pf` `com.velum`), persisting desired state across `launchd` restarts. |
+| `system-proxy` | `<status \| on \| off>` | Queries, enables, or disables macOS system HTTP/SOCKS5 proxy settings via `velumd`. |
+| `update-resources` | `[--name <NAME>]` | Refreshes external `RULE-SET`, `DOMAIN-SET`, `policy-path` subscriptions, remote `.sgmodule` files, and `Country.mmdb` in `ETag` disk cache. |
+| `module` | `<list \| add <PATH\|URL> \| enable <ID> \| disable <ID> \| remove <ID>>` | Manages runtime `.sgmodule` overlays stored outside `default.conf` without modifying base CST rule slots. |
 
 ### Common CLI workflows
 

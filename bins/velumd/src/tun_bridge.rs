@@ -31,7 +31,7 @@ use velum_rule_engine::{
     CompiledRule, CompiledRuleKind, Condition, Phase1Result, ProtocolPredicate, RouterEngine,
     RuleAction, RuleDecision,
 };
-use velum_utun_ffi::AsyncTunDevice;
+use velum_utun_ffi::{AsyncTunDevice, MAX_UTUN_MTU, MIN_UTUN_MTU};
 
 use crate::control::csprng_16_bytes;
 use crate::dns_builder::SwappableDnsResolver;
@@ -344,6 +344,7 @@ pub(crate) struct RunningEnhancedSession {
 /// starts the [`NetstackEngine`] packet pump (V001).
 pub(crate) async fn start_enhanced_session(
     helper_engine_socket: &Path,
+    utun_mtu_override: Option<u16>,
     general: &GeneralConfig,
     router_engine: Arc<RouterEngine>,
     dns_resolver: Arc<SwappableDnsResolver>,
@@ -356,7 +357,9 @@ pub(crate) async fn start_enhanced_session(
             EnhancedModeError::Unavailable(format!("velum-helper engine socket unavailable: {err}"))
         })?;
 
-    let req_mtu = validated_default_utun_mtu();
+    let req_mtu = utun_mtu_override
+        .map(|m| m.clamp(MIN_UTUN_MTU, MAX_UTUN_MTU))
+        .unwrap_or_else(validated_default_utun_mtu);
     let (utun_name, mtu, owned_fd) = match client
         .request(&EngineHelperRequest::OpenUtun {
             mtu: req_mtu,

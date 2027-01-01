@@ -334,6 +334,7 @@ public enum RuleKind: String, Codable, Sendable, Equatable, Hashable, CaseIterab
     case domain = "Domain"
     case domainSuffix = "DomainSuffix"
     case domainKeyword = "DomainKeyword"
+    case domainWildcard = "DomainWildcard"
     case domainSet = "DomainSet"
     case ruleSet = "RuleSet"
     case ipCidr = "IpCidr"
@@ -352,6 +353,7 @@ public enum RuleKind: String, Codable, Sendable, Equatable, Hashable, CaseIterab
         case .domain: return "DOMAIN"
         case .domainSuffix: return "DOMAIN-SUFFIX"
         case .domainKeyword: return "DOMAIN-KEYWORD"
+        case .domainWildcard: return "DOMAIN-WILDCARD"
         case .domainSet: return "DOMAIN-SET"
         case .ruleSet: return "RULE-SET"
         case .ipCidr: return "IP-CIDR"
@@ -491,8 +493,11 @@ public struct ParsedRuleLine: Codable, Sendable, Equatable, Hashable, Identifiab
     public var expr: RuleExpr
     public var policy: String
     public var options: RuleOptions
+    public var sourceModule: String?
 
-    public var id: Int { line }
+    public var isModuleRule: Bool { sourceModule != nil }
+
+    public var id: String { "\(sourceModule ?? "profile")-\(cstIndex)-\(line)" }
 
     public init(
         line: Int,
@@ -500,7 +505,8 @@ public struct ParsedRuleLine: Codable, Sendable, Equatable, Hashable, Identifiab
         enabled: Bool,
         expr: RuleExpr,
         policy: String,
-        options: RuleOptions = RuleOptions()
+        options: RuleOptions = RuleOptions(),
+        sourceModule: String? = nil
     ) {
         self.line = line
         self.cstIndex = cstIndex
@@ -508,6 +514,7 @@ public struct ParsedRuleLine: Codable, Sendable, Equatable, Hashable, Identifiab
         self.expr = expr
         self.policy = policy
         self.options = options
+        self.sourceModule = sourceModule
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -517,6 +524,7 @@ public struct ParsedRuleLine: Codable, Sendable, Equatable, Hashable, Identifiab
         case expr
         case policy
         case options
+        case sourceModule = "source_module"
     }
 
     public init(from decoder: Decoder) throws {
@@ -527,6 +535,7 @@ public struct ParsedRuleLine: Codable, Sendable, Equatable, Hashable, Identifiab
         self.expr = try container.decode(RuleExpr.self, forKey: .expr)
         self.policy = try container.decode(String.self, forKey: .policy)
         self.options = try container.decode(RuleOptions.self, forKey: .options)
+        self.sourceModule = try container.decodeIfPresent(String.self, forKey: .sourceModule)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -537,6 +546,7 @@ public struct ParsedRuleLine: Codable, Sendable, Equatable, Hashable, Identifiab
         try container.encode(expr, forKey: .expr)
         try container.encode(policy, forKey: .policy)
         try container.encode(options, forKey: .options)
+        try container.encodeIfPresent(sourceModule, forKey: .sourceModule)
     }
 
     /// Reconstructs the Surge `[Rule]` line without `#!velum-disabled ` prefix.
@@ -683,17 +693,20 @@ public struct ImportReport: Codable, Sendable, Equatable {
     public var skippedSections: [String]
     public var addedUdpRejectDefault: Bool
     public var warnings: [ProfileWarning]
+    public var notes: [String]
 
     public init(
         convertedProxies: [ConvertedProxy] = [],
         skippedSections: [String] = [],
         addedUdpRejectDefault: Bool = false,
-        warnings: [ProfileWarning] = []
+        warnings: [ProfileWarning] = [],
+        notes: [String] = []
     ) {
         self.convertedProxies = convertedProxies
         self.skippedSections = skippedSections
         self.addedUdpRejectDefault = addedUdpRejectDefault
         self.warnings = warnings
+        self.notes = notes
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -701,6 +714,25 @@ public struct ImportReport: Codable, Sendable, Equatable {
         case skippedSections = "skipped_sections"
         case addedUdpRejectDefault = "added_udp_reject_default"
         case warnings
+        case notes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.convertedProxies = try container.decode([ConvertedProxy].self, forKey: .convertedProxies)
+        self.skippedSections = try container.decode([String].self, forKey: .skippedSections)
+        self.addedUdpRejectDefault = try container.decode(Bool.self, forKey: .addedUdpRejectDefault)
+        self.warnings = try container.decode([ProfileWarning].self, forKey: .warnings)
+        self.notes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(convertedProxies, forKey: .convertedProxies)
+        try container.encode(skippedSections, forKey: .skippedSections)
+        try container.encode(addedUdpRejectDefault, forKey: .addedUdpRejectDefault)
+        try container.encode(warnings, forKey: .warnings)
+        try container.encode(notes, forKey: .notes)
     }
 }
 
@@ -1782,6 +1814,69 @@ public struct ExternalResourceStatus: Codable, Sendable, Equatable, Identifiable
     }
 }
 
+/// Redacted runtime `.sgmodule` overlay summary matching `velum_control::ModuleView`.
+public struct ModuleView: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+    public var description: String?
+    public var enabled: Bool
+    public var urlRedacted: String?
+    public var arguments: [String: String]
+    public var updatedUnixSecs: UInt64?
+    public var applied: Bool
+    public var skippedReason: String?
+    public var generalKeysApplied: Int
+    public var hostsAdded: Int
+    public var rulesAdded: Int
+    public var ignoredSections: [String]
+
+    public init(
+        id: String,
+        name: String,
+        description: String? = nil,
+        enabled: Bool = true,
+        urlRedacted: String? = nil,
+        arguments: [String: String] = [:],
+        updatedUnixSecs: UInt64? = nil,
+        applied: Bool = true,
+        skippedReason: String? = nil,
+        generalKeysApplied: Int = 0,
+        hostsAdded: Int = 0,
+        rulesAdded: Int = 0,
+        ignoredSections: [String] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.enabled = enabled
+        self.urlRedacted = urlRedacted
+        self.arguments = arguments
+        self.updatedUnixSecs = updatedUnixSecs
+        self.applied = applied
+        self.skippedReason = skippedReason
+        self.generalKeysApplied = generalKeysApplied
+        self.hostsAdded = hostsAdded
+        self.rulesAdded = rulesAdded
+        self.ignoredSections = ignoredSections
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case description
+        case enabled
+        case urlRedacted = "url_redacted"
+        case arguments
+        case updatedUnixSecs = "updated_unix_secs"
+        case applied
+        case skippedReason = "skipped_reason"
+        case generalKeysApplied = "general_keys_applied"
+        case hostsAdded = "hosts_added"
+        case rulesAdded = "rules_added"
+        case ignoredSections = "ignored_sections"
+    }
+}
+
 /// Telegram MTProto deep-link bundle matching `velum_control::TelegramLinksResponse`.
 public struct TelegramLinksResponse: Codable, Sendable, Equatable {
     public var listen: String?
@@ -2181,6 +2276,10 @@ public enum ControlRequest: Sendable, Equatable {
     case applySurgeImport(profileName: String, surgeConf: String, bautaTomls: [String: String])
     case listExternalResources
     case refreshExternalResources(name: String?)
+    case listModules
+    case setModuleEnabled(id: String, enabled: Bool)
+    case installModule(id: String?, content: String?, url: String?, enabled: Bool)
+    case removeModule(id: String)
     case dryRunRule(
         host: String,
         port: UInt16,
@@ -2215,6 +2314,14 @@ extension ControlRequest: Codable {
     private struct DrainPolicyParams: Codable { let policy: String }
     private struct NameParams: Codable { let name: String }
     private struct OptionalNameParams: Codable { let name: String? }
+    private struct ModuleIdParams: Codable { let id: String }
+    private struct SetModuleEnabledParams: Codable { let id: String; let enabled: Bool }
+    private struct InstallModuleParams: Codable {
+        let id: String?
+        let content: String?
+        let url: String?
+        let enabled: Bool
+    }
     private struct ContentParams: Codable { let content: String }
     private struct MutationsParams: Codable { let mutations: [ConfigMutation] }
     private struct TelegramParams: Codable {
@@ -2348,6 +2455,16 @@ extension ControlRequest: Codable {
         case "refresh_external_resources":
             let p = try container.decode(OptionalNameParams.self, forKey: .params)
             self = .refreshExternalResources(name: p.name)
+        case "list_modules": self = .listModules
+        case "set_module_enabled":
+            let p = try container.decode(SetModuleEnabledParams.self, forKey: .params)
+            self = .setModuleEnabled(id: p.id, enabled: p.enabled)
+        case "install_module":
+            let p = try container.decode(InstallModuleParams.self, forKey: .params)
+            self = .installModule(id: p.id, content: p.content, url: p.url, enabled: p.enabled)
+        case "remove_module":
+            let p = try container.decode(ModuleIdParams.self, forKey: .params)
+            self = .removeModule(id: p.id)
         case "dry_run_rule":
             let p = try container.decode(DryRunParams.self, forKey: .params)
             self = .dryRunRule(
@@ -2461,6 +2578,23 @@ extension ControlRequest: Codable {
         case let .refreshExternalResources(name):
             try container.encode("refresh_external_resources", forKey: .method)
             try container.encode(OptionalNameParams(name: name), forKey: .params)
+        case .listModules:
+            try container.encode("list_modules", forKey: .method)
+        case let .setModuleEnabled(id, enabled):
+            try container.encode("set_module_enabled", forKey: .method)
+            try container.encode(
+                SetModuleEnabledParams(id: id, enabled: enabled),
+                forKey: .params
+            )
+        case let .installModule(id, content, url, enabled):
+            try container.encode("install_module", forKey: .method)
+            try container.encode(
+                InstallModuleParams(id: id, content: content, url: url, enabled: enabled),
+                forKey: .params
+            )
+        case let .removeModule(id):
+            try container.encode("remove_module", forKey: .method)
+            try container.encode(ModuleIdParams(id: id), forKey: .params)
         case let .dryRunRule(host, port, protocolKind, processName, inboundPort):
             try container.encode("dry_run_rule", forKey: .method)
             try container.encode(
@@ -2512,6 +2646,8 @@ public enum ControlResponse: Sendable, Equatable {
     case surgeImportPreview(SurgeImportPreview)
     case surgeImportApplied(profileName: String, report: ImportReport)
     case externalResources([ExternalResourceStatus])
+    case modules([ModuleView])
+    case moduleInstalled(ModuleView)
     case dryRunRule(DryRunRuleResult)
     case dnsProbe(DnsProbeResult)
     case logs([LogEntry])
@@ -2539,6 +2675,8 @@ extension ControlResponse: Codable {
             case report
         }
     }
+    private struct ModulesData: Codable { let modules: [ModuleView] }
+    private struct ModuleInstalledData: Codable { let module: ModuleView }
     private struct ErrorData: Codable {
         let code: ControlErrorCode
         let message: String
@@ -2584,6 +2722,12 @@ extension ControlResponse: Codable {
             self = .externalResources(
                 try container.decode([ExternalResourceStatus].self, forKey: .data)
             )
+        case "modules":
+            let d = try container.decode(ModulesData.self, forKey: .data)
+            self = .modules(d.modules)
+        case "module_installed":
+            let d = try container.decode(ModuleInstalledData.self, forKey: .data)
+            self = .moduleInstalled(d.module)
         case "dry_run_rule":
             self = .dryRunRule(try container.decode(DryRunRuleResult.self, forKey: .data))
         case "dns_probe":
@@ -2653,6 +2797,12 @@ extension ControlResponse: Codable {
         case let .externalResources(resources):
             try container.encode("external_resources", forKey: .status)
             try container.encode(resources, forKey: .data)
+        case let .modules(modules):
+            try container.encode("modules", forKey: .status)
+            try container.encode(ModulesData(modules: modules), forKey: .data)
+        case let .moduleInstalled(module):
+            try container.encode("module_installed", forKey: .status)
+            try container.encode(ModuleInstalledData(module: module), forKey: .data)
         case let .dryRunRule(result):
             try container.encode("dry_run_rule", forKey: .status)
             try container.encode(result, forKey: .data)

@@ -2213,3 +2213,123 @@ fn model_check_mtproto_replay_cache_and_dc_domain() {
         );
     }
 }
+
+#[tokio::test]
+async fn exclude_simple_hostnames_and_use_local_host_item_for_proxy_apply_accurately() {
+    let direct = Arc::new(EchoDialer::new("DIRECT"));
+    let proxy = Arc::new(EchoDialer::new("PROXY"));
+    let policies = MockPolicyMap::new(direct.clone()).with_policy(
+        "PROXY",
+        proxy.clone(),
+        vec!["PROXY".to_owned()],
+        true,
+    );
+
+    let rules = "\
+DOMAIN,blocked-simple,REJECT
+FINAL,PROXY
+";
+    let cfg = RouterConfig {
+        exclude_simple_hostnames: true,
+        ..RouterConfig::default()
+    };
+    let overrides = Arc::new(crate::LocalHostOverrides {
+        entries: vec![
+            (
+                "ip-override.example.com".to_owned(),
+                crate::ProxyHostTarget::Ips(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]),
+            ),
+            (
+                "alias-override.example.com".to_owned(),
+                crate::ProxyHostTarget::Alias("canonical.example.org".to_owned()),
+            ),
+        ],
+        ipv6: false,
+    });
+    let snapshot = Arc::new(
+        RouterSnapshot::from_rules_text(rules, &RuleResources::new(), Arc::new(EmptyGeoAsn))
+            .expect("rules"),
+    );
+    let router = InboundRouter::new(
+        Arc::new(RouterEngine::new(snapshot)),
+        Arc::new(MockDns::new()),
+        Arc::new(policies),
+        Arc::new(FlowTracker::new()),
+        None,
+        cfg,
+    )
+    .with_local_host_overrides(Some(overrides));
+
+    // 1. Single-label hostname falling through to FINAL routes DIRECT.
+    let _ = router
+        .dial_tcp(
+            InboundSource::Http,
+            Some(6152),
+            None,
+            None,
+            TargetAddr::from_domain("intranet", 80),
+            Some(DomainSource::ProxyLiteral),
+            bytes::Bytes::new(),
+        )
+        .await
+        .expect("simple hostname routed DIRECT");
+    assert_eq!(direct.recorded().len(), 1);
+    assert_eq!(
+        direct.recorded()[0].0,
+        TargetAddr::from_domain("intranet", 80)
+    );
+
+    // 2. Explicit rule on a single-label hostname still beats exclude_simple_hostnames.
+    let rejected = router
+        .dial_tcp(
+            InboundSource::Http,
+            Some(6152),
+            None,
+            None,
+            TargetAddr::from_domain("blocked-simple", 80),
+            Some(DomainSource::ProxyLiteral),
+            bytes::Bytes::new(),
+        )
+        .await;
+    assert!(matches!(rejected, Err(RouteError::Rejected(_))));
+
+    // 3. Proxied targets rewrite via LocalHostOverrides (Ips and Alias).
+    let _ = router
+        .dial_tcp(
+            InboundSource::Http,
+            Some(6152),
+            None,
+            None,
+            TargetAddr::from_domain("ip-override.example.com", 443),
+            Some(DomainSource::ProxyLiteral),
+            bytes::Bytes::new(),
+        )
+        .await
+        .expect("proxied ip override");
+    let _ = router
+        .dial_tcp(
+            InboundSource::Http,
+            Some(6152),
+            None,
+            None,
+            TargetAddr::from_domain("alias-override.example.com", 443),
+            Some(DomainSource::ProxyLiteral),
+            bytes::Bytes::new(),
+        )
+        .await
+        .expect("proxied alias override");
+
+    let proxy_rec = proxy.recorded();
+    assert_eq!(proxy_rec.len(), 2);
+    assert_eq!(
+        proxy_rec[0].0,
+        TargetAddr::from_socket_addr(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)),
+            443
+        ))
+    );
+    assert_eq!(
+        proxy_rec[1].0,
+        TargetAddr::from_domain("canonical.example.org", 443)
+    );
+}

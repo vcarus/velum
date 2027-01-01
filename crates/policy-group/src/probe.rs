@@ -16,9 +16,14 @@ const MAX_HTTP_PROBE_READ: usize = 4096;
 /// RFC 1035 DNS header size in bytes.
 const DNS_HEADER_LEN: usize = 12;
 
-/// RFC 1035 query wire length for `example.com` (`A` / `IN`): 12-byte header + 13-byte QNAME + 4
-/// bytes QTYPE/QCLASS.
-const EXAMPLE_COM_DNS_QUERY_LEN: usize = 29;
+/// Default DNS query domain used when `proxy-test-udp` omits a `domain@server` prefix.
+pub const DEFAULT_UDP_PROBE_DOMAIN: &str = "example.com";
+
+/// Maximum RFC 1035 label length in bytes.
+const MAX_DNS_LABEL_LEN: usize = 63;
+
+/// Maximum RFC 1035 wire QNAME length in bytes.
+const MAX_DNS_QNAME_LEN: usize = 255;
 
 /// Monotonic seed combined with sub-second timing to avoid duplicate UDP DNS probe TXIDs.
 static DNS_TXID_COUNTER: AtomicU16 = AtomicU16::new(1);
@@ -93,17 +98,28 @@ pub async fn probe_tcp_http(
         .map_err(|_| ProbeError::Timeout)?
 }
 
-/// Probes UDP latency through `dialer` by sending a 29-byte RFC 1035 `A` query for `example.com`
-/// with a non-zero transaction ID to `dns_target` and awaiting a matching `QR == 1` DNS response
-/// within `timeout`.
+/// Probes UDP latency through `dialer` by sending an RFC 1035 `A` query for `example.com` with a
+/// non-zero transaction ID to `dns_target` and awaiting a matching `QR == 1` DNS response within
+/// `timeout`.
 pub async fn probe_udp_dns(
     dialer: &dyn OutboundDialer,
     dns_target: &TargetAddr,
     timeout: Duration,
 ) -> Result<Duration, ProbeError> {
+    probe_udp_dns_domain(dialer, dns_target, None, timeout).await
+}
+
+/// Probes UDP latency through `dialer` by sending an RFC 1035 `A` query for `query_domain`
+/// (falling back to [`DEFAULT_UDP_PROBE_DOMAIN`] when `None` or not a valid QNAME) to `dns_target`
+/// and awaiting a matching `QR == 1` DNS response within `timeout`.
+pub async fn probe_udp_dns_domain(
+    dialer: &dyn OutboundDialer,
+    dns_target: &TargetAddr,
+    query_domain: Option<&str>,
+    timeout: Duration,
+) -> Result<Duration, ProbeError> {
     let txid = next_nonzero_txid();
-    let query = build_example_com_dns_query(txid);
-    debug_assert_eq!(query.len(), EXAMPLE_COM_DNS_QUERY_LEN);
+    let query = build_udp_dns_query(txid, query_domain);
 
     let start = Instant::now();
     let fut = async move {
@@ -132,20 +148,50 @@ fn next_nonzero_txid() -> u16 {
     if txid == 0 { 1 } else { txid }
 }
 
-pub(crate) fn build_example_com_dns_query(txid: u16) -> [u8; EXAMPLE_COM_DNS_QUERY_LEN] {
-    let mut buf = BytesMut::with_capacity(EXAMPLE_COM_DNS_QUERY_LEN);
+/// Builds an RFC 1035 `A` / `IN` query packet for `query_domain`, falling back to `example.com`
+/// when `query_domain` is `None` or not a valid wire QNAME.
+#[must_use]
+pub(crate) fn build_udp_dns_query(txid: u16, query_domain: Option<&str>) -> Vec<u8> {
+    let qname = query_domain
+        .and_then(encode_dns_qname)
+        .unwrap_or_else(|| b"\x07example\x03com\x00".to_vec());
+    let mut buf = BytesMut::with_capacity(DNS_HEADER_LEN + qname.len() + 4);
     buf.put_u16(txid);
     buf.put_u16(0x0100); // Standard query with Recursion Desired (RD=1).
     buf.put_u16(1); // QDCOUNT = 1.
     buf.put_u16(0); // ANCOUNT = 0.
     buf.put_u16(0); // NSCOUNT = 0.
     buf.put_u16(0); // ARCOUNT = 0.
-    buf.put_slice(b"\x07example\x03com\x00");
+    buf.put_slice(&qname);
     buf.put_u16(1); // QTYPE = A.
     buf.put_u16(1); // QCLASS = IN.
-    let mut out = [0u8; EXAMPLE_COM_DNS_QUERY_LEN];
-    out.copy_from_slice(&buf);
-    out
+    buf.to_vec()
+}
+
+fn encode_dns_qname(domain: &str) -> Option<Vec<u8>> {
+    let trimmed = domain.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(trimmed.len() + 2);
+    for label in trimmed.split('.') {
+        let len = label.len();
+        if len == 0
+            || len > MAX_DNS_LABEL_LEN
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        let len_u8 = u8::try_from(len).ok()?;
+        out.push(len_u8);
+        for b in label.bytes() {
+            out.push(b.to_ascii_lowercase());
+        }
+    }
+    out.push(0);
+    (out.len() <= MAX_DNS_QNAME_LEN).then_some(out)
 }
 
 pub(crate) fn is_matching_dns_response(payload: &[u8], expected_txid: u16) -> bool {

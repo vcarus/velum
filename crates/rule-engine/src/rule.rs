@@ -17,6 +17,8 @@ pub enum Condition {
     DomainSuffix(String),
     /// Substring lowercase domain match (`DOMAIN-KEYWORD`).
     DomainKeyword(String),
+    /// Linear-time case-insensitive glob domain match (`DOMAIN-WILDCARD`).
+    DomainWildcard(String),
     /// Compiled `DOMAIN-SET` backed by an arena byte-trie.
     DomainSet {
         /// Identifier or URL of the domain set.
@@ -166,6 +168,7 @@ impl Condition {
             Self::Domain(expected) => Some(domain_eq(domain, expected)),
             Self::DomainSuffix(suffix) => Some(domain_has_suffix(domain, suffix)),
             Self::DomainKeyword(kw) => Some(domain_contains_ci(domain, kw)),
+            Self::DomainWildcard(pat) => Some(domain_matches_wildcard(domain, pat)),
             Self::DomainSet { matcher, .. } => Some(matcher.contains(domain)),
             Self::And(items) => {
                 let mut result = true;
@@ -220,6 +223,10 @@ impl Condition {
             },
             Self::DomainKeyword(kw) => match domain {
                 Some(d) if domain_contains_ci(d, kw) => CondEval::Matched(None),
+                _ => CondEval::NotMatched,
+            },
+            Self::DomainWildcard(pat) => match domain {
+                Some(d) if domain_matches_wildcard(d, pat) => CondEval::Matched(None),
                 _ => CondEval::NotMatched,
             },
             Self::DomainSet { matcher, .. } => match domain {
@@ -404,6 +411,39 @@ pub(crate) fn domain_contains_ci(actual: &str, needle_lower: &str) -> bool {
     }
     hay.windows(needle.len())
         .any(|win| win.eq_ignore_ascii_case(needle))
+}
+
+/// Iterative two-pointer ASCII case-insensitive glob matcher (`*` matches 0+ bytes, `?` matches 1
+/// byte) avoiding recursion and exponential backtracking on crafted `DOMAIN-WILDCARD` patterns.
+pub(crate) fn domain_matches_wildcard(actual: &str, pattern_lower: &str) -> bool {
+    let s = trim_domain(actual).as_bytes();
+    let p = pattern_lower.as_bytes();
+    let mut si = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si].to_ascii_lowercase()) {
+            si += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn process_name_matches(pattern: &str, actual: &str) -> bool {

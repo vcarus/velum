@@ -1,16 +1,27 @@
 //! External resource (`RULE-SET`, `DOMAIN-SET`, `policy-path`, `geoip-maxmind-url`) cache-first
 //! loader, subscription parser, bounded `policy-regex-filter` matcher, and refresh tracker (V001).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use tracing::warn;
-use velum_config_surge::{NamedProxy, ProfileDocument, RuleExpr, RuleKind, VelumProfile};
+pub use velum_config_surge::matches_policy_filter;
+use velum_config_surge::{
+    IpVersionPref, NamedProxy, ProxyConfig, RuleExpr, RuleKind, ShadowsocksProxyConfig,
+    VelumProfile, compile_proxy_line, parse_ss_cipher,
+};
 use velum_control::{ExternalResourceKind, ExternalResourceStatus, redact_url_token};
-use velum_core_types::OutboundDialer;
+use velum_core_types::{OutboundDialer, TargetHost};
 use velum_fetch::{RefreshOutcome, ResourceCache, ResourceFetcher};
 use velum_rule_engine::{EmptyGeoAsn, GeoAsnLookup, MaxMindGeoAsn, RuleResources};
+use zeroize::Zeroizing;
+
+/// Default periodic refresh interval (12 hours) when a group or resource omits `update-interval`.
+pub const DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS: u64 = 43_200;
 
 /// Collected external resources ready for compiling [`velum_rule_engine::RouterSnapshot`] and
 /// expanding `policy-path` proxy groups.
@@ -38,6 +49,8 @@ pub struct ResourceDescriptor {
     pub cache_key: String,
     /// Optional `policy-regex-filter` applied when `kind == PolicyPath`.
     pub regex_filter: Option<String>,
+    /// Optional refresh interval in seconds (`update-interval`, defaulting to `43_200 s`).
+    pub update_interval_secs: Option<u64>,
 }
 
 /// Collects every remote or file-backed external resource referenced by `profile`.
@@ -55,12 +68,16 @@ pub fn collect_resource_descriptors(profile: &VelumProfile) -> Vec<ResourceDescr
     }
 
     for url in seen_rule_sets {
+        if velum_rule_engine::builtin_rule_set_text(&url).is_some() {
+            continue;
+        }
         out.push(ResourceDescriptor {
             name: resource_display_name(&url),
             kind: ExternalResourceKind::RuleSet,
             cache_key: cache_key_for("ruleset", &url),
             url,
             regex_filter: None,
+            update_interval_secs: None,
         });
     }
 
@@ -71,6 +88,7 @@ pub fn collect_resource_descriptors(profile: &VelumProfile) -> Vec<ResourceDescr
             cache_key: cache_key_for("domainset", &url),
             url,
             regex_filter: None,
+            update_interval_secs: None,
         });
     }
 
@@ -82,6 +100,7 @@ pub fn collect_resource_descriptors(profile: &VelumProfile) -> Vec<ResourceDescr
                 cache_key: cache_key_for("policypath", url),
                 url: url.clone(),
                 regex_filter: group.policy_regex_filter.clone(),
+                update_interval_secs: group.update_interval_secs,
             });
         }
     }
@@ -93,6 +112,7 @@ pub fn collect_resource_descriptors(profile: &VelumProfile) -> Vec<ResourceDescr
             cache_key: cache_key_for("mmdb", mmdb_url),
             url: mmdb_url.clone(),
             regex_filter: None,
+            update_interval_secs: None,
         });
     }
 
@@ -148,8 +168,8 @@ pub async fn load_external_resources_cache_first(
     }
 }
 
-/// Refreshes remote HTTP(S) external resources matching `filter_name` (or all remote resources
-/// when `filter_name` is `None`) via `fetcher` over `dialer`, updating [`ResourceCache`]
+/// Refreshes deduplicated remote HTTP(S) external resources matching `filter_name` (or all remote
+/// resources when `filter_name` is `None`) via `fetcher` over `dialer`, updating [`ResourceCache`]
 /// atomically on disk (V001).
 pub async fn refresh_remote_resources(
     profile: &VelumProfile,
@@ -158,7 +178,29 @@ pub async fn refresh_remote_resources(
     fetcher: &ResourceFetcher,
     dialer: &dyn OutboundDialer,
 ) -> Vec<String> {
+    let (_, errors) =
+        refresh_remote_resources_matching(profile, filter_name, |_| true, cache, fetcher, dialer)
+            .await;
+    errors
+}
+
+/// Refreshes deduplicated remote HTTP(S) external resources matching `filter_name` and `predicate`,
+/// returning `(updated_count, errors)`. Multiple groups sharing one `policy-path` URL only hit the
+/// network once per refresh pass.
+pub async fn refresh_remote_resources_matching<F>(
+    profile: &VelumProfile,
+    filter_name: Option<&str>,
+    mut predicate: F,
+    cache: &ResourceCache,
+    fetcher: &ResourceFetcher,
+    dialer: &dyn OutboundDialer,
+) -> (usize, Vec<String>)
+where
+    F: FnMut(&ResourceDescriptor) -> bool,
+{
     let descriptors = collect_resource_descriptors(profile);
+    let mut seen_keys = HashSet::new();
+    let mut updated_count = 0usize;
     let mut errors = Vec::new();
 
     for desc in descriptors {
@@ -168,14 +210,21 @@ pub async fn refresh_remote_resources(
         {
             continue;
         }
-        if !is_http_url(&desc.url) {
+        if !is_http_url(&desc.url) || !predicate(&desc) {
+            continue;
+        }
+        // Deduplicate fetches by cache_key so groups sharing one policy-path URL fetch only once.
+        if !seen_keys.insert(desc.cache_key.clone()) {
             continue;
         }
         match cache
             .refresh(&desc.cache_key, &desc.url, fetcher, dialer)
             .await
         {
-            Ok(RefreshOutcome::Updated(_)) | Ok(RefreshOutcome::NotModified(_)) => {}
+            Ok(RefreshOutcome::Updated(_)) => {
+                updated_count += 1;
+            }
+            Ok(RefreshOutcome::NotModified(_)) => {}
             Err(err) => {
                 let redacted = redact_resource_locator(&desc.url);
                 warn!(
@@ -189,7 +238,7 @@ pub async fn refresh_remote_resources(
         }
     }
 
-    errors
+    (updated_count, errors)
 }
 
 async fn load_single_cached_or_local(
@@ -297,213 +346,279 @@ fn build_geo_asn(mmdb_bytes: Option<Vec<u8>>) -> Arc<dyn GeoAsnLookup> {
     }
 }
 
-/// Parses a Surge `policy-path` subscription payload (either a full `.conf` containing `[Proxy]`
-/// or raw `Name = type, ...` proxy lines) and filters entries using `policy_regex_filter`.
+/// Parses a Surge `policy-path` subscription payload fault-tolerantly: auto-detects Base64-encoded
+/// subscriptions (standard or URL-safe, optional `=` padding), parses SIP002 and legacy `ss://`
+/// URIs (skipping any `plugin=` obfs/v2ray-plugin URIs per V001), and parses Surge `[Proxy]` or
+/// raw `Name = type, ...` lines individually so malformed, unsupported, or duplicate lines never
+/// abort the rest of the subscription. Filters surviving proxies via `policy_regex_filter`.
 #[must_use]
 pub fn parse_subscription_proxies(
     text: &str,
     policy_regex_filter: Option<&str>,
 ) -> Vec<NamedProxy> {
-    let has_section = text.lines().any(|line| {
+    let decoded_owned = maybe_decode_base64_subscription(text);
+    let effective = decoded_owned.as_deref().unwrap_or(text);
+
+    let has_section = effective.lines().any(|line| {
         let trimmed = line.trim();
         trimmed.starts_with('[') && trimmed.ends_with(']')
     });
-    let wrapped = if has_section {
-        text.to_owned()
-    } else {
-        format!("[Proxy]\n{text}\n")
-    };
 
-    let Ok(doc) = ProfileDocument::parse(&wrapped) else {
-        return Vec::new();
-    };
-    let Ok(compiled) = doc.compile() else {
-        return Vec::new();
-    };
+    let mut in_proxy_section = !has_section;
+    let mut seen_names = HashSet::new();
+    let mut proxies = Vec::new();
 
-    compiled
-        .proxies
-        .into_iter()
-        .filter(|proxy| match policy_regex_filter {
+    for (idx, raw_line) in effective.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with(';')
+            || trimmed.starts_with("//")
+        {
+            continue;
+        }
+        if has_section && trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
+            let sec_name = trimmed[1..trimmed.len() - 1].trim();
+            in_proxy_section = sec_name.eq_ignore_ascii_case("Proxy");
+            continue;
+        }
+        if !in_proxy_section {
+            continue;
+        }
+
+        let parsed = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("ss://") {
+            parse_ss_uri_line(trimmed, line_no)
+        } else {
+            match compile_proxy_line(trimmed) {
+                Ok(Some(mut proxy)) => {
+                    proxy.line = line_no;
+                    Some(proxy)
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    warn!(line = line_no, error = %err, "skipping malformed subscription proxy line");
+                    None
+                }
+            }
+        };
+
+        let Some(proxy) = parsed else {
+            continue;
+        };
+        if !seen_names.insert(proxy.name.clone()) {
+            warn!(
+                name = %proxy.name,
+                line = line_no,
+                "skipping duplicate proxy name in policy-path subscription"
+            );
+            continue;
+        }
+        let matches_filter = match policy_regex_filter {
             Some(pattern) if !pattern.trim().is_empty() => {
                 matches_policy_filter(&proxy.name, pattern)
             }
             _ => true,
-        })
-        .collect()
-}
-
-/// Evaluates a Surge `policy-regex-filter` pattern against `candidate` without an external regex
-/// crate, supporting `|` alternation, `^`/`$` anchors, `(?i)` case-insensitive flag, `.`/`.*`/`.+`
-/// wildcards, `?` optional atoms, and bounded backtracking.
-#[must_use]
-pub fn matches_policy_filter(candidate: &str, pattern: &str) -> bool {
-    let (case_insensitive, raw_pat) = if let Some(rest) = pattern.strip_prefix("(?i)") {
-        (true, rest)
-    } else {
-        (false, pattern)
-    };
-    let hay = if case_insensitive {
-        candidate.to_ascii_lowercase()
-    } else {
-        candidate.to_owned()
-    };
-
-    for alt in raw_pat.split('|') {
-        let alt_norm = if case_insensitive {
-            alt.to_ascii_lowercase()
-        } else {
-            alt.to_owned()
         };
-        if match_single_branch(&hay, &alt_norm) {
-            return true;
+        if matches_filter {
+            proxies.push(proxy);
         }
     }
-    false
+
+    proxies
 }
 
-fn match_single_branch(hay: &str, pat: &str) -> bool {
-    let anchored_start = pat.starts_with('^');
-    let anchored_end = pat.ends_with('$') && !pat.ends_with("\\$");
-    let inner = pat
-        .strip_prefix('^')
-        .unwrap_or(pat)
-        .strip_suffix('$')
-        .filter(|_| anchored_end)
-        .unwrap_or_else(|| pat.strip_prefix('^').unwrap_or(pat));
+fn maybe_decode_base64_subscription(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Skip decoding if payload already looks like Surge INI sections, key-value proxy lines, or
+    // raw `ss://` URI lines.
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') || l.starts_with(';') || l.starts_with("//") {
+            continue;
+        }
+        if (l.starts_with('[') && l.ends_with(']'))
+            || (l.len() >= 5 && l[..5].eq_ignore_ascii_case("ss://"))
+        {
+            return None;
+        }
+        if let Some((_, rhs)) = l.split_once('=')
+            && rhs.contains(',')
+        {
+            return None;
+        }
+    }
 
-    let tokens = tokenize_simple_regex(inner);
-    let hay_chars: Vec<char> = hay.chars().collect();
-    let start_positions: std::ops::RangeInclusive<usize> = if anchored_start {
-        0..=0
-    } else {
-        0..=hay_chars.len()
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if compact.is_empty()
+        || !compact
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
+    {
+        return None;
+    }
+    let decoded = decode_base64_tolerant(&compact)?;
+    let text = String::from_utf8(decoded).ok()?;
+    let looks_like_subscription = text.lines().any(|line| {
+        let l = line.trim();
+        (l.len() >= 5 && l[..5].eq_ignore_ascii_case("ss://"))
+            || (l.starts_with('[') && l.ends_with(']'))
+            || l.split_once('=').is_some_and(|(_, rhs)| rhs.contains(','))
+    });
+    looks_like_subscription.then_some(text)
+}
+
+fn decode_base64_tolerant(input: &str) -> Option<Vec<u8>> {
+    let stripped = input.trim().trim_end_matches('=');
+    STANDARD_NO_PAD
+        .decode(stripped)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(stripped))
+        .ok()
+}
+
+fn parse_ss_uri_line(uri: &str, line_no: usize) -> Option<NamedProxy> {
+    let rest = uri.get(5..)?;
+    let (without_frag, raw_tag) = match rest.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (rest, None),
+    };
+    let (authority_part, query_opt) = match without_frag.split_once('?') {
+        Some((before, q)) => (before, Some(q)),
+        None => (without_frag, None),
     };
 
-    for start in start_positions {
-        let mut budget = 10_000usize;
-        if eval_tokens(&hay_chars, start, &tokens, 0, anchored_end, &mut budget) {
-            return true;
+    // Skip SIP002 URIs specifying out-of-scope SIP003 plugins (obfs-local, v2ray-plugin, V001).
+    if let Some(query) = query_opt {
+        for pair in query.split('&') {
+            let key = pair.split('=').next().unwrap_or("").trim();
+            if key.eq_ignore_ascii_case("plugin")
+                && pair
+                    .split_once('=')
+                    .is_some_and(|(_, v)| !v.trim().is_empty())
+            {
+                warn!(
+                    line = line_no,
+                    "skipping ss:// URI with out-of-scope plugin= option"
+                );
+                return None;
+            }
         }
     }
-    false
+
+    let (method_raw, password_raw, host_port_raw) =
+        if let Some((userinfo, host_part)) = authority_part.rsplit_once('@') {
+            let host_clean = host_part.trim_end_matches('/');
+            let decoded_userinfo = percent_decode(userinfo);
+            let creds = if decoded_userinfo.contains(':') {
+                decoded_userinfo
+            } else {
+                let decoded = decode_base64_tolerant(&decoded_userinfo)?;
+                String::from_utf8(decoded).ok()?
+            };
+            let (method, password) = creds.split_once(':')?;
+            (
+                method.to_owned(),
+                password.to_owned(),
+                host_clean.to_owned(),
+            )
+        } else {
+            let decoded = decode_base64_tolerant(authority_part.trim_end_matches('/'))?;
+            let text = String::from_utf8(decoded).ok()?;
+            let (creds, host_clean) = text.rsplit_once('@')?;
+            let (method, password) = creds.split_once(':')?;
+            (
+                method.to_owned(),
+                password.to_owned(),
+                host_clean.to_owned(),
+            )
+        };
+
+    let cipher = parse_ss_cipher(&method_raw)?;
+    if password_raw.is_empty() {
+        return None;
+    }
+    let (host, port) = parse_ss_host_port(&host_port_raw)?;
+    let name = raw_tag
+        .map(percent_decode)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("ss-{host_port_raw}"));
+
+    Some(NamedProxy {
+        name,
+        line: line_no,
+        config: ProxyConfig::Shadowsocks(ShadowsocksProxyConfig {
+            host,
+            port,
+            cipher,
+            password: Zeroizing::new(password_raw),
+            udp_relay: true,
+            eih: Vec::new(),
+            ip_version: IpVersionPref::Dual,
+            underlying_proxy: None,
+        }),
+    })
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Atom {
-    Any,
-    Literal(char),
+fn parse_ss_host_port(raw: &str) -> Option<(TargetHost, u16)> {
+    let trimmed = raw.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return (sa.port() > 0).then(|| (TargetHost::from_ip(sa.ip()), sa.port()));
+    }
+    let (host_str, port_str) = trimmed.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let unbracketed = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_str)
+        .trim();
+    if unbracketed.is_empty() {
+        return None;
+    }
+    let host = if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        TargetHost::from_ip(ip)
+    } else if unbracketed.contains(['[', ']', ':']) {
+        return None;
+    } else {
+        TargetHost::from_domain(unbracketed.to_ascii_lowercase())
+    };
+    Some((host, port))
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Quant {
-    One,
-    ZeroOrMore,
-    OneOrMore,
-    Optional,
-}
-
-fn tokenize_simple_regex(pat: &str) -> Vec<(Atom, Quant)> {
-    let chars: Vec<char> = pat.chars().collect();
-    let mut out = Vec::new();
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
-    while i < chars.len() {
-        let atom = if chars[i] == '\\' && i + 1 < chars.len() {
-            i += 1;
-            Atom::Literal(chars[i])
-        } else if chars[i] == '.' {
-            Atom::Any
-        } else {
-            Atom::Literal(chars[i])
-        };
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
         i += 1;
-        let quant = if i < chars.len() {
-            match chars[i] {
-                '*' => {
-                    i += 1;
-                    Quant::ZeroOrMore
-                }
-                '+' => {
-                    i += 1;
-                    Quant::OneOrMore
-                }
-                '?' => {
-                    i += 1;
-                    Quant::Optional
-                }
-                _ => Quant::One,
-            }
-        } else {
-            Quant::One
-        };
-        out.push((atom, quant));
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-fn atom_matches(atom: Atom, ch: char) -> bool {
-    match atom {
-        Atom::Any => true,
-        Atom::Literal(lit) => lit == ch,
-    }
-}
-
-fn eval_tokens(
-    hay: &[char],
-    h_idx: usize,
-    tokens: &[(Atom, Quant)],
-    t_idx: usize,
-    anchored_end: bool,
-    budget: &mut usize,
-) -> bool {
-    if *budget == 0 {
-        return false;
-    }
-    *budget -= 1;
-
-    if t_idx == tokens.len() {
-        return !anchored_end || h_idx == hay.len();
-    }
-    let (atom, quant) = tokens[t_idx];
-    match quant {
-        Quant::One => {
-            h_idx < hay.len()
-                && atom_matches(atom, hay[h_idx])
-                && eval_tokens(hay, h_idx + 1, tokens, t_idx + 1, anchored_end, budget)
-        }
-        Quant::Optional => {
-            (h_idx < hay.len()
-                && atom_matches(atom, hay[h_idx])
-                && eval_tokens(hay, h_idx + 1, tokens, t_idx + 1, anchored_end, budget))
-                || eval_tokens(hay, h_idx, tokens, t_idx + 1, anchored_end, budget)
-        }
-        Quant::ZeroOrMore => {
-            let mut end = h_idx;
-            while end < hay.len() && atom_matches(atom, hay[end]) {
-                end += 1;
-            }
-            for pos in (h_idx..=end).rev() {
-                if eval_tokens(hay, pos, tokens, t_idx + 1, anchored_end, budget) {
-                    return true;
-                }
-            }
-            false
-        }
-        Quant::OneOrMore => {
-            if h_idx >= hay.len() || !atom_matches(atom, hay[h_idx]) {
-                return false;
-            }
-            let mut end = h_idx + 1;
-            while end < hay.len() && atom_matches(atom, hay[end]) {
-                end += 1;
-            }
-            for pos in (h_idx + 1..=end).rev() {
-                if eval_tokens(hay, pos, tokens, t_idx + 1, anchored_end, budget) {
-                    return true;
-                }
-            }
-            false
-        }
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -537,7 +652,9 @@ fn collect_expr_resources(
     }
 }
 
-fn is_http_url(locator: &str) -> bool {
+/// Returns `true` when `locator` is an HTTP or HTTPS URL.
+#[must_use]
+pub fn is_http_url(locator: &str) -> bool {
     let trimmed = locator.trim();
     trimmed.len() >= 8
         && (trimmed[..7].eq_ignore_ascii_case("http://")
@@ -599,4 +716,68 @@ pub fn cache_key_for(prefix: &str, url: &str) -> String {
         hash = hash.wrapping_mul(FNV_PRIME);
     }
     format!("{prefix}-{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
+    #[test]
+    fn parse_subscription_proxies_handles_surge_fault_tolerance_duplicates_and_regex() {
+        let payload = "\
+[Proxy]
+HK-01 = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=pw1, udp-relay=true, tfo=true
+BrokenLine = ss, not-enough-args
+ObfsSkip = ss, 198.51.100.2, 443, encrypt-method=aes-256-gcm, password=pw2, obfs=http
+ShadowTlsSkip = ss, 198.51.100.3, 443, encrypt-method=aes-256-gcm, password=pw3, shadow-tls-password=x
+HK-01 = ss, 198.51.100.99, 8443, encrypt-method=aes-256-gcm, password=dup
+JP-01 = ss, 198.51.100.4, 443, encrypt-method=chacha20-ietf-poly1305, password=pw4, udp-relay=true
+";
+        let all = parse_subscription_proxies(payload, None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].name, "HK-01");
+        assert_eq!(all[1].name, "JP-01");
+        let ProxyConfig::Shadowsocks(ss) = &all[0].config else {
+            panic!("expected ss");
+        };
+        assert_eq!(ss.port, 443);
+
+        let hk_only = parse_subscription_proxies(payload, Some("HK"));
+        assert_eq!(hk_only.len(), 1);
+        assert_eq!(hk_only[0].name, "HK-01");
+    }
+
+    #[test]
+    fn parse_subscription_proxies_decodes_base64_sip002_and_legacy_ss_uris() {
+        let sip002_userinfo = URL_SAFE_NO_PAD.encode("aes-256-gcm:secret-pass");
+        let legacy_body = STANDARD.encode("chacha20-ietf-poly1305:legacy-pw@198.51.100.20:8388");
+        let raw_list = format!(
+            "ss://{sip002_userinfo}@198.51.100.10:443/#HK%20Alpha\n\
+             ss://{sip002_userinfo}@198.51.100.11:443/?plugin=obfs-local%3Bobfs%3Dhttp#HK%20ObfsSkip\n\
+             ss://{legacy_body}#JP%20Legacy\n"
+        );
+        // Strip padding to verify optional `=` padding tolerance.
+        let b64_no_pad = STANDARD.encode(&raw_list).trim_end_matches('=').to_owned();
+        let parsed = parse_subscription_proxies(&b64_no_pad, None);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "HK Alpha");
+        assert_eq!(parsed[1].name, "JP Legacy");
+        let ProxyConfig::Shadowsocks(first) = &parsed[0].config else {
+            panic!("expected ss");
+        };
+        assert!(first.udp_relay);
+        assert_eq!(first.port, 443);
+
+        // [M2] Percent-encoded Base64 userinfo (`=` -> `%3D`) decodes cleanly, while malformed
+        // unclosed IPv6 host `[::1` is rejected cleanly.
+        let pct_b64 = STANDARD.encode("aes-128-gcm:pw").replace('=', "%3D");
+        let edge_list = format!(
+            "ss://{pct_b64}@198.51.100.30:8443/#PctEncoded\n\
+             ss://{sip002_userinfo}@[::1:443/#BadV6\n"
+        );
+        let edge_parsed = parse_subscription_proxies(&edge_list, None);
+        assert_eq!(edge_parsed.len(), 1);
+        assert_eq!(edge_parsed[0].name, "PctEncoded");
+    }
 }

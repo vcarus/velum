@@ -2,6 +2,7 @@
 //! DoQ + `rule-dns-server` proxied DoQ/UDP), lock-free swappable [`DnsResolver`], and side-by-side
 //! diagnostic `ProbeDns` runner (V001).
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,8 +18,8 @@ use velum_core_types::{
 };
 use velum_dns_fakeip::{
     DEFAULT_DNS_TIMEOUT, DnsEngine, DnsEngineConfig, DnsMessage, DnsUpstream, DnsUpstreamError,
-    DoqClient, PlainDnsUpstream, PreMatchRejectFn, RecordType, ResponseCode, TcpSocketBinder,
-    UdpSocketBinder, is_fake_ip, rewrite_packet_id,
+    DoqClient, HostRuleTarget, PlainDnsUpstream, PreMatchRejectFn, RecordType, ResponseCode,
+    TcpSocketBinder, UdpSocketBinder, is_fake_ip, normalize_domain_name, rewrite_packet_id,
 };
 use velum_outbound::InterfaceIndexProvider;
 
@@ -271,6 +272,142 @@ impl DnsUpstream for ProxiedUdpDnsUpstream {
     }
 }
 
+/// Parses `/etc/hosts`-formatted text into `(hostname, ips)` pairs while skipping comments, blank
+/// lines, and synthetic Fake-IPs (`198.18.0.0/15`, `fd00:198:18::/48`) and merging multiple lines
+/// targeting the same hostname in first-seen order (V001).
+#[must_use]
+pub fn parse_etc_hosts(text: &str) -> Vec<(String, Vec<IpAddr>)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_host: HashMap<String, Vec<IpAddr>> = HashMap::new();
+
+    for raw_line in text.lines() {
+        let body = raw_line.split('#').next().unwrap_or("").trim();
+        if body.is_empty() {
+            continue;
+        }
+        let mut tokens = body.split_whitespace();
+        let Some(ip_tok) = tokens.next() else {
+            continue;
+        };
+        let Ok(ip) = ip_tok.parse::<IpAddr>() else {
+            continue;
+        };
+        if is_fake_ip(ip) {
+            continue;
+        }
+        for raw_host in tokens {
+            let host = normalize_domain_name(raw_host);
+            if host.is_empty() {
+                continue;
+            }
+            let entry = by_host.entry(host.clone()).or_insert_with(|| {
+                order.push(host);
+                Vec::new()
+            });
+            if !entry.contains(&ip) {
+                entry.push(ip);
+            }
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|host| by_host.remove(&host).map(|ips| (host, ips)))
+        .collect()
+}
+
+/// System-resolver DNS upstream backing `[Host]` `server:system` entries without leaking Fake-IPs
+/// or triggering self-recursion under Enhanced Mode (V001).
+///
+/// Queries non-Fake-IP, non-loopback nameservers parsed from `/etc/resolv.conf` bound to the
+/// active physical interface, falling back to `plain_bootstrap` (`general.dns_server`) when
+/// `/etc/resolv.conf` points at the local Fake-IP resolver (`198.18.0.2`). Never calls
+/// `tokio::net::lookup_host`, which would recurse back into `mDNSResponder -> 198.18.0.2:53`.
+struct SystemDnsUpstream {
+    ipv6: bool,
+    iface_provider: InterfaceIndexProvider,
+    plain_bootstrap: Option<Arc<dyn DnsUpstream>>,
+}
+
+impl SystemDnsUpstream {
+    fn new(
+        ipv6: bool,
+        iface_provider: InterfaceIndexProvider,
+        plain_bootstrap: Option<Arc<dyn DnsUpstream>>,
+    ) -> Self {
+        Self {
+            ipv6,
+            iface_provider,
+            plain_bootstrap,
+        }
+    }
+
+    fn resolv_conf_upstreams(&self) -> Option<Arc<dyn DnsUpstream>> {
+        let text = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+        let mut entries = Vec::new();
+        for line in text.lines() {
+            let body = line.split(['#', ';']).next().unwrap_or("").trim();
+            if let Some(rest) = body.strip_prefix("nameserver")
+                && rest.starts_with(char::is_whitespace)
+            {
+                let addr_str = rest.trim();
+                if let Ok(ip) = addr_str.parse::<IpAddr>()
+                    && !is_fake_ip(ip)
+                    && !ip.is_loopback()
+                {
+                    entries.push(ip.to_string());
+                }
+            }
+        }
+        build_plain_dns_upstreams(&entries, self.ipv6, &self.iface_provider)
+    }
+}
+
+impl DnsUpstream for SystemDnsUpstream {
+    fn exchange<'a>(
+        &'a self,
+        wire_query: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
+        Box::pin(async move {
+            let mut last_err = None;
+            if let Some(upstream) = self.resolv_conf_upstreams() {
+                match upstream.exchange(wire_query).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(err) => {
+                        debug!(error = %err, "resolv.conf system DNS attempt failed; trying bootstrap");
+                        last_err = Some(err);
+                    }
+                }
+            }
+            if let Some(bootstrap) = &self.plain_bootstrap {
+                return bootstrap.exchange(wire_query).await;
+            }
+            Err(last_err.unwrap_or_else(|| {
+                DnsUpstreamError::Config(
+                    "no non-Fake-IP /etc/resolv.conf or dns-server upstream available for server:system"
+                        .into(),
+                )
+            }))
+        })
+    }
+}
+
+fn build_host_custom_upstream(
+    server: &str,
+    plain_bootstrap: Option<Arc<dyn DnsUpstream>>,
+    ipv6: bool,
+    iface_provider: &InterfaceIndexProvider,
+) -> Option<Arc<dyn DnsUpstream>> {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if strip_prefix_ci(trimmed, "quic://").is_some() {
+        return build_tier1_upstream(&[trimmed.to_owned()], plain_bootstrap, ipv6, iface_provider);
+    }
+    build_plain_dns_upstreams(&[trimmed.to_owned()], ipv6, iface_provider)
+}
+
 /// Constructed Tier-1 and Tier-2 DNS upstreams plus compiled [`DnsEngine`].
 pub struct BuiltDnsStack {
     /// Compiled two-tier [`DnsEngine`].
@@ -303,13 +440,54 @@ pub fn build_dns_stack(
     let tier2_upstream =
         tier2_dialer.and_then(|dialer| build_tier2_upstream(&general.rule_dns_server, dialer));
 
-    let static_hosts: Vec<(String, Vec<IpAddr>)> = hosts
-        .iter()
-        .filter_map(|entry| match &entry.value {
-            HostValue::Ips(ips) if !ips.is_empty() => Some((entry.host.clone(), ips.clone())),
-            _ => None,
-        })
-        .collect();
+    let system_upstream: Arc<dyn DnsUpstream> = Arc::new(SystemDnsUpstream::new(
+        general.ipv6 || general.ipv6_vif,
+        Arc::clone(&iface_provider),
+        plain_bootstrap.clone(),
+    ));
+    let mut host_rules: Vec<(String, HostRuleTarget)> = Vec::with_capacity(hosts.len());
+    for entry in hosts {
+        match &entry.value {
+            HostValue::Ips(ips) if !ips.is_empty() => {
+                host_rules.push((entry.host.clone(), HostRuleTarget::Ips(ips.clone())));
+            }
+            HostValue::Alias(target) if !target.trim().is_empty() => {
+                host_rules.push((entry.host.clone(), HostRuleTarget::Alias(target.clone())));
+            }
+            HostValue::DnsServer(server) => {
+                if let Some(up) = build_host_custom_upstream(
+                    server,
+                    plain_bootstrap.clone(),
+                    general.ipv6,
+                    &iface_provider,
+                ) {
+                    host_rules.push((entry.host.clone(), HostRuleTarget::Upstream(up)));
+                } else {
+                    warn!(host = %entry.host, server = %server, "ignoring unsupported [Host] server: upstream");
+                }
+            }
+            HostValue::System => {
+                host_rules.push((
+                    entry.host.clone(),
+                    HostRuleTarget::Upstream(Arc::clone(&system_upstream)),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let etc_hosts = if general.read_etc_hosts {
+        match std::fs::read_to_string("/etc/hosts") {
+            Ok(text) => parse_etc_hosts(&text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => {
+                warn!(error = %err, "failed to read /etc/hosts while read-etc-hosts = true");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     let cfg = DnsEngineConfig {
         // Allow RuleTier2 AAAA queries whenever either general.ipv6 or general.ipv6_vif is set;
@@ -317,9 +495,11 @@ pub fn build_dns_stack(
         ipv6: general.ipv6 || general.ipv6_vif,
         ipv6_vif: general.ipv6_vif,
         suppress_canaries: true,
+        exclude_simple_hostnames: general.exclude_simple_hostnames,
         fake_ip_capacity: velum_dns_fakeip::DEFAULT_FAKE_IP_CAPACITY,
         always_real_ip: general.always_real_ip.clone(),
-        hosts: static_hosts,
+        hosts: etc_hosts,
+        host_rules,
         pre_match_reject,
         tier1_upstream: tier1_upstream.clone(),
         tier2_upstream: tier2_upstream.clone(),
@@ -622,4 +802,42 @@ fn split_host_port_default(authority: &str, default_port: u16) -> Option<(String
         return Some((host.to_owned(), port));
     }
     Some((trimmed.to_owned(), default_port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_etc_hosts_merges_entries_and_ignores_fake_ips() {
+        let content = "\
+# Comment line
+127.0.0.1 localhost local.dev # inline comment
+::1 localhost
+198.18.0.5 fake-entry.example.com
+fd00:198:18::5 fake6.example.com
+192.0.2.10 app.internal APP.INTERNAL.
+2001:db8::10 app.internal
+192.0.2.10 app.internal
+";
+        let parsed = parse_etc_hosts(content);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].0, "localhost");
+        assert_eq!(
+            parsed[0].1,
+            vec![
+                "127.0.0.1".parse::<IpAddr>().expect("v4"),
+                "::1".parse::<IpAddr>().expect("v6"),
+            ]
+        );
+        assert_eq!(parsed[1].0, "local.dev");
+        assert_eq!(parsed[2].0, "app.internal");
+        assert_eq!(
+            parsed[2].1,
+            vec![
+                "192.0.2.10".parse::<IpAddr>().expect("v4"),
+                "2001:db8::10".parse::<IpAddr>().expect("v6"),
+            ]
+        );
+    }
 }

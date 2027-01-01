@@ -652,21 +652,31 @@ public final class VelumStore {
         await applyMutations([.removeRule(index: rule.cstIndex)])
     }
 
-    /// Swaps two compiled rules by their CST slot indices while anchoring inert unsupported rules
-    /// (`URL-REGEX`, `USER-AGENT`) at their exact positions in the `[Rule]` permutation (V001).
+    /// Swaps two editable profile rules by their CST slot indices while anchoring inert unsupported
+    /// rules (`URL-REGEX`, `USER-AGENT`) and skipping read-only runtime `.sgmodule` overlay rows
+    /// (`isModuleRule == true`) so base profile CST slots stay aligned (V001, V003).
     @discardableResult
     public func reorderCompiledRule(at index: Int, delta: Int) async -> Bool {
         let rules = compiledProfile?.rules ?? []
-        let target = index + delta
-        guard rules.indices.contains(index), rules.indices.contains(target) else {
+        guard rules.indices.contains(index), !rules[index].isModuleRule else {
             return false
         }
+        let editableIndices = rules.indices.filter { !rules[$0].isModuleRule }
+        guard let editablePos = editableIndices.firstIndex(of: index) else {
+            return false
+        }
+        let targetEditablePos = editablePos + delta
+        guard editableIndices.indices.contains(targetEditablePos) else {
+            return false
+        }
+        let targetIndex = editableIndices[targetEditablePos]
+        let editableRules = editableIndices.map { rules[$0] }
         let totalSlots = max(
-            compiledProfile?.totalCstRules ?? rules.count,
-            (rules.map(\.cstIndex).max().map { $0 + 1 }) ?? rules.count
+            compiledProfile?.totalCstRules ?? editableRules.count,
+            (editableRules.map(\.cstIndex).max().map { $0 + 1 }) ?? editableRules.count
         )
         let fromSlot = rules[index].cstIndex
-        let toSlot = rules[target].cstIndex
+        let toSlot = rules[targetIndex].cstIndex
         guard fromSlot >= 0, fromSlot < totalSlots, toSlot >= 0, toSlot < totalSlots else {
             return false
         }

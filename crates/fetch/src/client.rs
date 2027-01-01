@@ -20,6 +20,10 @@ use crate::FetchError;
 use crate::cache::CachedResourceMeta;
 use crate::url::{ParsedUrl, Scheme};
 
+/// Default HTTP `User-Agent` advertised on resource and subscription fetches so Surge-aware
+/// subscription endpoints return native Surge proxy lists.
+pub const DEFAULT_USER_AGENT: &str = "Surge Mac/6.13.1 Velum/0.1";
+
 /// Default response body cap (`32 MiB`, sized for `Country.mmdb` and large remote rule sets).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -79,6 +83,7 @@ pub struct ResourceFetcher {
     timeout: Duration,
     max_redirects: usize,
     allow_loopback_http: bool,
+    user_agent: String,
 }
 
 impl std::fmt::Debug for ResourceFetcher {
@@ -88,6 +93,7 @@ impl std::fmt::Debug for ResourceFetcher {
             .field("timeout", &self.timeout)
             .field("max_redirects", &self.max_redirects)
             .field("allow_loopback_http", &self.allow_loopback_http)
+            .field("user_agent", &self.user_agent)
             .finish_non_exhaustive()
     }
 }
@@ -116,7 +122,22 @@ impl ResourceFetcher {
             timeout: DEFAULT_FETCH_TIMEOUT,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             allow_loopback_http: false,
+            user_agent: DEFAULT_USER_AGENT.to_owned(),
         }
+    }
+
+    /// Overrides the HTTP `User-Agent` header sent on resource requests, rejecting empty values or
+    /// strings containing CR, LF, or NUL control bytes.
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Result<Self, FetchError> {
+        let value = user_agent.into();
+        if value.trim().is_empty() {
+            return Err(FetchError::InvalidUrl(
+                "header User-Agent must not be empty".into(),
+            ));
+        }
+        validate_header_value(&value, "User-Agent")?;
+        self.user_agent = value;
+        Ok(self)
     }
 
     /// Overrides the maximum response body size in bytes (default `32 MiB`).
@@ -173,11 +194,11 @@ impl ResourceFetcher {
             if current.scheme == Scheme::Http
                 && !(self.allow_loopback_http && current.is_loopback())
             {
-                return Err(FetchError::HttpNotAllowed(current.as_url_string()));
+                return Err(FetchError::HttpNotAllowed(current.redacted_url_string()));
             }
             debug!(
                 policy = dialer.name(),
-                url = %current.as_url_string(),
+                url = %current.redacted_url_string(),
                 hop,
                 "fetching external resource"
             );
@@ -212,8 +233,8 @@ impl ResourceFetcher {
                     })?;
                     let next = current.resolve_redirect(&location)?;
                     debug!(
-                        from = %current.as_url_string(),
-                        to = %next.as_url_string(),
+                        from = %current.redacted_url_string(),
+                        to = %next.redacted_url_string(),
                         status = response.status,
                         "following resource redirect"
                     );
@@ -221,7 +242,7 @@ impl ResourceFetcher {
                 }
                 other => {
                     warn!(
-                        url = %current.as_url_string(),
+                        url = %current.redacted_url_string(),
                         status = other,
                         "external resource returned non-success HTTP status"
                     );
@@ -242,7 +263,7 @@ impl ResourceFetcher {
     ) -> Result<RawHttpResponse, FetchError> {
         let target = url.to_target_addr();
         let stream: Box<dyn ProxyStream> = dialer.dial_tcp(&target, &[]).await?;
-        let request = build_http_request(url, conditional)?;
+        let request = build_http_request(url, conditional, &self.user_agent)?;
         match url.scheme {
             Scheme::Https => {
                 let server_name = server_name_from_host(&url.host)?;
@@ -280,13 +301,17 @@ fn server_name_from_host(host: &str) -> Result<ServerName<'static>, FetchError> 
 fn build_http_request(
     url: &ParsedUrl,
     conditional: Option<&CachedResourceMeta>,
+    user_agent: &str,
 ) -> Result<Vec<u8>, FetchError> {
+    validate_header_value(user_agent, "User-Agent")?;
     let mut req = String::with_capacity(256);
     req.push_str("GET ");
     req.push_str(&url.path_and_query);
     req.push_str(" HTTP/1.1\r\nHost: ");
     req.push_str(&url.host_header());
-    req.push_str("\r\nUser-Agent: Velum/0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
+    req.push_str("\r\nUser-Agent: ");
+    req.push_str(user_agent);
+    req.push_str("\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
 
     if let Some(meta) = conditional {
         if let Some(etag) = &meta.etag {

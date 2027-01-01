@@ -996,6 +996,7 @@ async fn bauta_pinned_and_masque_webpki_and_chained_transport_end_to_end() {
         server_cert_fingerprint_sha256: None,
         ml_dsa_cert_fingerprint_sha256: None,
         ml_dsa_algorithm: None,
+        ech_config: None,
         custom_tls: Some(server.custom_rustls_client_config()),
         initial_rtt: InProcessConfig::default_initial_rtt(),
         carrier: MasqueCarrierConfig::Direct {

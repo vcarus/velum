@@ -989,3 +989,91 @@ proptest! {
         let _ = parse_rule_set("fuzz.list", &line, false);
     }
 }
+
+#[test]
+fn domain_wildcard_and_platform_tags_evaluate_accurately() {
+    let mut resources = RuleResources::new();
+    resources.insert_rule_set_text(
+        "wild.list",
+        "DOMAIN-WILDCARD,rs-?.example.org\nDOMAIN,rs-ios.example.org #!ios-only\n",
+    );
+
+    let rules_text = "\
+DOMAIN-WILDCARD,ad-*.example.com,REJECT,pre-matching#!macos-only
+AND,((DOMAIN-WILDCARD,api-?.cdn.*.example.net),(DEST-PORT,443)),PROXY
+DOMAIN,ios-only.example.com,REJECT #!ios-only
+DOMAIN,mac-only.example.com,PROXY #!macos-only
+RULE-SET,wild.list,PROXY
+FINAL,DIRECT
+";
+    let snap = RouterSnapshot::from_rules_text(rules_text, &resources, Arc::new(EmptyGeoAsn))
+        .expect("compile snapshot");
+
+    // Pre-matching on DOMAIN-WILDCARD with attached `#!macos-only`.
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            snap.evaluate_dns_pre_match("AD-123.EXAMPLE.COM.")
+                .map(|d| d.action),
+            Some(RuleAction::Reject)
+        );
+        assert!(snap.evaluate_dns_pre_match("clean.example.com").is_none());
+    }
+
+    // Nested AND + DOMAIN-WILDCARD (`?` matches 1 char, `*` matches 0+ chars).
+    let Phase1Result::Decided(d_match) =
+        snap.evaluate_phase1(&domain_meta("api-1.cdn.us-west.example.net", 443), None)
+    else {
+        panic!("expected Phase1 decided");
+    };
+    assert_eq!(d_match.action, RuleAction::Policy("PROXY".to_owned()));
+
+    let Phase1Result::Decided(d_no_match) =
+        snap.evaluate_phase1(&domain_meta("api-12.cdn.us.example.net", 443), None)
+    else {
+        panic!("expected Phase1 decided");
+    };
+    assert_eq!(d_no_match.action, RuleAction::Direct);
+
+    // RULE-SET DOMAIN-WILDCARD match.
+    let Phase1Result::Decided(d_rs) =
+        snap.evaluate_phase1(&domain_meta("rs-a.example.org", 443), None)
+    else {
+        panic!("expected Phase1 decided");
+    };
+    assert_eq!(d_rs.action, RuleAction::Policy("PROXY".to_owned()));
+
+    // Platform tag filtering on macOS.
+    if cfg!(target_os = "macos") {
+        let Phase1Result::Decided(d_mac) =
+            snap.evaluate_phase1(&domain_meta("mac-only.example.com", 443), None)
+        else {
+            panic!("expected Phase1 decided");
+        };
+        assert_eq!(d_mac.action, RuleAction::Policy("PROXY".to_owned()));
+
+        let Phase1Result::Decided(d_ios) =
+            snap.evaluate_phase1(&domain_meta("ios-only.example.com", 443), None)
+        else {
+            panic!("expected Phase1 decided");
+        };
+        assert_eq!(d_ios.action, RuleAction::Direct);
+    }
+
+    // Platform tag inside an inline comment must NOT filter out the rule.
+    let comment_rules = "\
+DOMAIN,commented.example.com,PROXY # note mentioning #!ios-only
+FINAL,DIRECT
+";
+    let snap2 = RouterSnapshot::from_rules_text(
+        comment_rules,
+        &RuleResources::new(),
+        Arc::new(EmptyGeoAsn),
+    )
+    .expect("compile commented platform tag");
+    let Phase1Result::Decided(d_comment) =
+        snap2.evaluate_phase1(&domain_meta("commented.example.com", 443), None)
+    else {
+        panic!("expected Phase1 decided");
+    };
+    assert_eq!(d_comment.action, RuleAction::Policy("PROXY".to_owned()));
+}

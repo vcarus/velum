@@ -24,6 +24,9 @@ use crate::wire::{
 /// TTL advertised on static `[Host]` mappings.
 const STATIC_HOST_TTL: u32 = 60;
 
+/// Maximum `[Host]` alias (`CNAME`) chain hops followed before terminating to avoid alias cycles.
+const MAX_HOST_ALIAS_HOPS: usize = 8;
+
 /// Maximum UDP DNS payload buffer size accepted on the local port-53 listener (EDNS0-capable).
 const UDP_RECV_BUF_SIZE: usize = 4096;
 
@@ -41,6 +44,27 @@ const QTYPE_ANY: u16 = 255;
 /// Hook invoked before Fake-IP allocation to reject `pre-matching` `REJECT` domains with `REFUSED`.
 pub type PreMatchRejectFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Rich `[Host]` rule target evaluated before Fake-IP synthesis inside [`DnsEngine`] (V001).
+#[derive(Clone)]
+pub enum HostRuleTarget {
+    /// Static IPv4/IPv6 addresses returned directly without touching upstream resolvers.
+    Ips(Vec<IpAddr>),
+    /// Hostname alias (`CNAME`) followed up to 8 hops (cycle-safe) and resolved to real IPs.
+    Alias(String),
+    /// Dedicated upstream resolver (`server:<dns>` or `server:system`) bypassing Fake-IP.
+    Upstream(Arc<dyn DnsUpstream>),
+}
+
+impl std::fmt::Debug for HostRuleTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ips(ips) => f.debug_tuple("Ips").field(ips).finish(),
+            Self::Alias(target) => f.debug_tuple("Alias").field(target).finish(),
+            Self::Upstream(_) => f.write_str("Upstream(..)"),
+        }
+    }
+}
+
 /// Static configuration for [`DnsEngine`].
 #[derive(Clone)]
 pub struct DnsEngineConfig {
@@ -54,13 +78,18 @@ pub struct DnsEngineConfig {
     /// (`use-application-dns.net`), and Apple Private Relay canaries (`mask.icloud.com`,
     /// `mask-h2.icloud.com`) with `NXDOMAIN`. Defaults to `true`.
     pub suppress_canaries: bool,
+    /// Bypasses Fake-IP synthesis for single-label hostnames without dots
+    /// (`exclude-simple-hostnames`).
+    pub exclude_simple_hostnames: bool,
     /// Maximum domains retained in the shared Fake-IP LRU pool (default `65,536`).
     pub fake_ip_capacity: usize,
     /// Exact or wildcard (`*.apple.com`) domains bypassing Fake-IP and resolving real IPs via
     /// Tier-1 domestic/direct DNS.
     pub always_real_ip: Vec<String>,
-    /// Static `[Host]` mappings (exact or wildcard `*.example.com` -> IPv4/IPv6 addresses).
+    /// Static `[Host]` IP mappings (exact or wildcard `*.example.com` -> IPv4/IPv6 addresses).
     pub hosts: Vec<(String, Vec<IpAddr>)>,
+    /// Rich `[Host]` rules supporting static IPs, hostname aliases, and dedicated DNS upstreams.
+    pub host_rules: Vec<(String, HostRuleTarget)>,
     /// Optional `pre-matching` hook returning `true` for domains that must immediately answer
     /// `REFUSED` (`RCODE = 5`) at DNS query time.
     pub pre_match_reject: Option<PreMatchRejectFn>,
@@ -78,9 +107,11 @@ impl Default for DnsEngineConfig {
             ipv6: false,
             ipv6_vif: false,
             suppress_canaries: true,
+            exclude_simple_hostnames: false,
             fake_ip_capacity: DEFAULT_FAKE_IP_CAPACITY,
             always_real_ip: Vec::new(),
             hosts: Vec::new(),
+            host_rules: Vec::new(),
             pre_match_reject: None,
             tier1_upstream: None,
             tier2_upstream: None,
@@ -94,9 +125,11 @@ impl std::fmt::Debug for DnsEngineConfig {
             .field("ipv6", &self.ipv6)
             .field("ipv6_vif", &self.ipv6_vif)
             .field("suppress_canaries", &self.suppress_canaries)
+            .field("exclude_simple_hostnames", &self.exclude_simple_hostnames)
             .field("fake_ip_capacity", &self.fake_ip_capacity)
             .field("always_real_ip", &self.always_real_ip)
             .field("hosts_len", &self.hosts.len())
+            .field("host_rules_len", &self.host_rules.len())
             .field("has_pre_match_reject", &self.pre_match_reject.is_some())
             .field("has_tier1", &self.tier1_upstream.is_some())
             .field("has_tier2", &self.tier2_upstream.is_some())
@@ -133,7 +166,7 @@ impl PatternMatcher {
                 self.wildcards.push((format!(".{suffix}"), value_idx));
             }
         } else {
-            self.exact.insert(norm, value_idx);
+            self.exact.entry(norm).or_insert(value_idx);
         }
     }
 
@@ -156,10 +189,11 @@ pub struct DnsEngine {
     ipv6: bool,
     ipv6_vif: bool,
     suppress_canaries: bool,
+    exclude_simple_hostnames: bool,
     pool: FakeIpPool,
     always_real_ip: PatternMatcher,
     host_matcher: PatternMatcher,
-    host_values: Vec<Vec<IpAddr>>,
+    host_targets: Vec<HostRuleTarget>,
     pre_match_reject: Option<PreMatchRejectFn>,
     tier1_upstream: Option<Arc<dyn DnsUpstream>>,
     tier2_upstream: Option<Arc<dyn DnsUpstream>>,
@@ -171,6 +205,7 @@ impl std::fmt::Debug for DnsEngine {
             .field("ipv6", &self.ipv6)
             .field("ipv6_vif", &self.ipv6_vif)
             .field("suppress_canaries", &self.suppress_canaries)
+            .field("exclude_simple_hostnames", &self.exclude_simple_hostnames)
             .field("pool", &self.pool)
             .field("has_tier1", &self.tier1_upstream.is_some())
             .field("has_tier2", &self.tier2_upstream.is_some())
@@ -188,20 +223,28 @@ impl DnsEngine {
             always_real_ip.insert(pattern, idx);
         }
         let mut host_matcher = PatternMatcher::default();
-        let mut host_values = Vec::with_capacity(config.hosts.len());
+        let mut host_targets = Vec::with_capacity(config.host_rules.len() + config.hosts.len());
+        // Insert rich `[Host]` rules first so explicit profile `[Host]` mappings take precedence
+        // over plain `/etc/hosts` entries supplied via `config.hosts`.
+        for (pattern, target) in config.host_rules {
+            let idx = host_targets.len();
+            host_targets.push(target);
+            host_matcher.insert(&pattern, idx);
+        }
         for (pattern, ips) in config.hosts {
-            let idx = host_values.len();
-            host_values.push(ips);
+            let idx = host_targets.len();
+            host_targets.push(HostRuleTarget::Ips(ips));
             host_matcher.insert(&pattern, idx);
         }
         Self {
             ipv6: config.ipv6,
             ipv6_vif: config.ipv6_vif,
             suppress_canaries: config.suppress_canaries,
+            exclude_simple_hostnames: config.exclude_simple_hostnames,
             pool,
             always_real_ip,
             host_matcher,
-            host_values,
+            host_targets,
             pre_match_reject: config.pre_match_reject,
             tier1_upstream: config.tier1_upstream,
             tier2_upstream: config.tier2_upstream,
@@ -274,15 +317,12 @@ impl DnsEngine {
                 .encode();
         }
 
-        // 3. Static [Host] entries answer A/AAAA directly (honoring ipv6_vif) and synthesize
-        //    NODATA for HTTPS/SVCB/ANY or unsupported QTYPEs without leaking to upstream DNS.
-        if let Some(host_idx) = self.host_matcher.find(&domain) {
-            return self.answer_static_host(
-                &query,
-                &question.name,
-                qtype,
-                &self.host_values[host_idx],
-            );
+        // 3. Static `[Host]` and `/etc/hosts` entries (`Ips`, cycle-safe `Alias` up to 8 hops,
+        //    or dedicated `Upstream`) bypass Fake-IP while still suppressing HTTPS/SVCB/ANY.
+        if self.host_matcher.find(&domain).is_some() {
+            return self
+                .answer_host_rule(&query, packet, &question.name, &domain, qtype)
+                .await;
         }
 
         // 4. Always synthesize instant NOERROR NODATA for HTTPS (65), SVCB (64), and ANY (255),
@@ -295,9 +335,10 @@ impl DnsEngine {
                 .encode();
         }
 
-        // 5. always-real-ip domains resolve via Tier-1 direct DNS (with AAAA -> NODATA when
-        //    ipv6_vif is false).
-        if self.always_real_ip.find(&domain).is_some() {
+        // 5. always-real-ip domains (and single-label hostnames when exclude-simple-hostnames is
+        //    enabled) resolve via Tier-1 direct DNS (with AAAA -> NODATA when ipv6_vif is false).
+        let bypass_simple = self.exclude_simple_hostnames && !domain.contains('.');
+        if bypass_simple || self.always_real_ip.find(&domain).is_some() {
             if qtype == RecordType::Aaaa && !self.ipv6_vif {
                 return DnsMessage::build_response_for(&query, ResponseCode::NoError, Vec::new())
                     .encode();
@@ -356,19 +397,253 @@ impl DnsEngine {
         }
     }
 
-    fn answer_static_host(
+    async fn answer_host_rule(
         &self,
         query: &DnsMessage,
-        qname: &str,
+        raw_packet: &[u8],
+        orig_qname: &str,
+        initial_domain: &str,
+        qtype: RecordType,
+    ) -> Result<Vec<u8>, DnsWireError> {
+        if matches!(
+            qtype,
+            RecordType::Https | RecordType::Svcb | RecordType::Other(QTYPE_ANY)
+        ) {
+            return DnsMessage::build_response_for(query, ResponseCode::NoError, Vec::new())
+                .encode();
+        }
+
+        let mut current = initial_domain.to_owned();
+        let mut current_owner = orig_qname.to_owned();
+        let mut visited: Vec<String> = vec![current.clone()];
+        let mut cnames: Vec<DnsRecord> = Vec::new();
+
+        for _ in 0..=MAX_HOST_ALIAS_HOPS {
+            let Some(host_idx) = self.host_matcher.find(&current) else {
+                // Reached the end of an alias chain with no further `[Host]` rule: enforce canary
+                // suppression, `pre-matching` REJECT, and Fake-IP isolation so foreign alias
+                // targets never leak to Tier-1 domestic DNS (V001).
+                if self.suppress_canaries && is_canary_domain(&current) {
+                    debug!(domain = %current, "suppressed aliased DNS canary with NXDOMAIN");
+                    return DnsMessage::build_response_for(
+                        query,
+                        ResponseCode::NxDomain,
+                        Vec::new(),
+                    )
+                    .encode();
+                }
+                if let Some(hook) = &self.pre_match_reject
+                    && hook(&current)
+                {
+                    debug!(domain = %current, "rejected aliased pre-matching domain with REFUSED");
+                    return DnsMessage::build_response_for(
+                        query,
+                        ResponseCode::Refused,
+                        Vec::new(),
+                    )
+                    .encode();
+                }
+                let bypass_fake_ip = (self.exclude_simple_hostnames && !current.contains('.'))
+                    || self.always_real_ip.find(&current).is_some();
+                if bypass_fake_ip {
+                    return self
+                        .answer_aliased_via_upstream(
+                            query,
+                            &current,
+                            qtype,
+                            self.tier1_upstream.as_deref(),
+                            cnames,
+                            false,
+                        )
+                        .await;
+                }
+                return match qtype {
+                    RecordType::A => {
+                        let pair = self.pool.allocate(&current);
+                        let mut answers = cnames;
+                        answers.push(DnsRecord {
+                            name: current_owner.clone(),
+                            rtype: RecordType::A,
+                            rclass: CLASS_IN,
+                            ttl: FAKE_IP_TTL,
+                            rdata: DnsRdata::A(pair.v4),
+                        });
+                        DnsMessage::build_response_for(query, ResponseCode::NoError, answers)
+                            .encode()
+                    }
+                    RecordType::Aaaa => {
+                        if !self.ipv6_vif {
+                            return DnsMessage::build_response_for(
+                                query,
+                                ResponseCode::NoError,
+                                cnames,
+                            )
+                            .encode();
+                        }
+                        let pair = self.pool.allocate(&current);
+                        let mut answers = cnames;
+                        answers.push(DnsRecord {
+                            name: current_owner.clone(),
+                            rtype: RecordType::Aaaa,
+                            rclass: CLASS_IN,
+                            ttl: FAKE_IP_TTL,
+                            rdata: DnsRdata::Aaaa(pair.v6),
+                        });
+                        DnsMessage::build_response_for(query, ResponseCode::NoError, answers)
+                            .encode()
+                    }
+                    _ => {
+                        // Non-A/AAAA queries on aliased Fake-IP targets must never leak to Tier-1.
+                        if self.tier2_upstream.is_none() {
+                            return DnsMessage::build_response_for(
+                                query,
+                                ResponseCode::NoError,
+                                cnames,
+                            )
+                            .encode();
+                        }
+                        self.answer_aliased_via_upstream(
+                            query,
+                            &current,
+                            qtype,
+                            self.tier2_upstream.as_deref(),
+                            cnames,
+                            true,
+                        )
+                        .await
+                    }
+                };
+            };
+            match &self.host_targets[host_idx] {
+                HostRuleTarget::Ips(ips) => {
+                    let mut answers = cnames;
+                    answers.extend(self.build_static_ip_records(&current_owner, qtype, ips));
+                    return DnsMessage::build_response_for(query, ResponseCode::NoError, answers)
+                        .encode();
+                }
+                HostRuleTarget::Upstream(upstream) => {
+                    if qtype == RecordType::Aaaa && !self.ipv6_vif {
+                        return DnsMessage::build_response_for(
+                            query,
+                            ResponseCode::NoError,
+                            cnames,
+                        )
+                        .encode();
+                    }
+                    if cnames.is_empty() {
+                        return self
+                            .forward_to_upstream(
+                                query,
+                                raw_packet,
+                                Some(upstream.as_ref()),
+                                true,
+                                false,
+                            )
+                            .await;
+                    }
+                    return self
+                        .answer_aliased_via_upstream(
+                            query,
+                            &current,
+                            qtype,
+                            Some(upstream.as_ref()),
+                            cnames,
+                            false,
+                        )
+                        .await;
+                }
+                HostRuleTarget::Alias(target_raw) => {
+                    let next = normalize_domain_name(target_raw);
+                    if next.is_empty()
+                        || cnames.len() >= MAX_HOST_ALIAS_HOPS
+                        || visited.iter().any(|seen| seen == &next)
+                    {
+                        return DnsMessage::build_response_for(
+                            query,
+                            ResponseCode::ServFail,
+                            Vec::new(),
+                        )
+                        .encode();
+                    }
+                    cnames.push(DnsRecord {
+                        name: current_owner.clone(),
+                        rtype: RecordType::Cname,
+                        rclass: CLASS_IN,
+                        ttl: STATIC_HOST_TTL,
+                        rdata: DnsRdata::Cname(next.clone()),
+                    });
+                    if qtype == RecordType::Cname {
+                        return DnsMessage::build_response_for(
+                            query,
+                            ResponseCode::NoError,
+                            cnames,
+                        )
+                        .encode();
+                    }
+                    visited.push(next.clone());
+                    current_owner = next.clone();
+                    current = next;
+                }
+            }
+        }
+
+        DnsMessage::build_response_for(query, ResponseCode::ServFail, Vec::new()).encode()
+    }
+
+    async fn answer_aliased_via_upstream(
+        &self,
+        orig_query: &DnsMessage,
+        target_domain: &str,
+        qtype: RecordType,
+        upstream: Option<&dyn DnsUpstream>,
+        mut cnames: Vec<DnsRecord>,
+        strip_ip_records: bool,
+    ) -> Result<Vec<u8>, DnsWireError> {
+        if qtype == RecordType::Aaaa && !self.ipv6_vif {
+            return DnsMessage::build_response_for(orig_query, ResponseCode::NoError, cnames)
+                .encode();
+        }
+        let Some(upstream) = upstream else {
+            return DnsMessage::build_response_for(orig_query, ResponseCode::ServFail, Vec::new())
+                .encode();
+        };
+        let sub_query = DnsMessage::build_query(orig_query.header.id, target_domain, qtype)?;
+        let sub_wire = sub_query.encode()?;
+        match upstream.exchange(&sub_wire).await {
+            Ok(resp_wire) => {
+                let mut parsed = DnsMessage::parse(&resp_wire)?;
+                if !parsed.header.qr {
+                    return DnsMessage::build_response_for(
+                        orig_query,
+                        ResponseCode::ServFail,
+                        Vec::new(),
+                    )
+                    .encode();
+                }
+                sanitize_upstream_records(&mut parsed, self.ipv6_vif, strip_ip_records);
+                cnames.extend(parsed.answers);
+                DnsMessage::build_response_for(orig_query, parsed.header.rcode, cnames).encode()
+            }
+            Err(err) => {
+                warn!(error = %err, target = %target_domain, "aliased upstream DNS exchange failed");
+                DnsMessage::build_response_for(orig_query, ResponseCode::ServFail, Vec::new())
+                    .encode()
+            }
+        }
+    }
+
+    fn build_static_ip_records(
+        &self,
+        owner: &str,
         qtype: RecordType,
         ips: &[IpAddr],
-    ) -> Result<Vec<u8>, DnsWireError> {
-        let answers = match qtype {
+    ) -> Vec<DnsRecord> {
+        match qtype {
             RecordType::A => ips
                 .iter()
                 .filter_map(|ip| match ip {
                     IpAddr::V4(v4) => Some(DnsRecord {
-                        name: qname.to_owned(),
+                        name: owner.to_owned(),
                         rtype: RecordType::A,
                         rclass: CLASS_IN,
                         ttl: STATIC_HOST_TTL,
@@ -381,7 +656,7 @@ impl DnsEngine {
                 .iter()
                 .filter_map(|ip| match ip {
                     IpAddr::V6(v6) => Some(DnsRecord {
-                        name: qname.to_owned(),
+                        name: owner.to_owned(),
                         rtype: RecordType::Aaaa,
                         rclass: CLASS_IN,
                         ttl: STATIC_HOST_TTL,
@@ -390,10 +665,8 @@ impl DnsEngine {
                     IpAddr::V4(_) => None,
                 })
                 .collect(),
-            // HTTPS, SVCB, AAAA (with ipv6_vif = false), and other QTYPEs return NOERROR NODATA.
             _ => Vec::new(),
-        };
-        DnsMessage::build_response_for(query, ResponseCode::NoError, answers).encode()
+        }
     }
 
     async fn forward_to_upstream(
@@ -475,30 +748,63 @@ impl DnsResolver for DnsEngine {
                 return Err(DnsResolveError::Empty);
             }
 
-            if tier == DnsTier::DirectTier1
-                && let Some(host_idx) = self.host_matcher.find(&normalized)
-            {
-                let ips: Vec<IpAddr> = self.host_values[host_idx]
-                    .iter()
-                    .copied()
-                    .filter(|ip| self.ipv6 || ip.is_ipv4())
-                    .collect();
-                return if ips.is_empty() {
-                    Err(DnsResolveError::Empty)
-                } else {
-                    Ok(ips)
-                };
+            let mut query_domain = normalized;
+            let mut override_upstream: Option<Arc<dyn DnsUpstream>> = None;
+
+            if tier == DnsTier::DirectTier1 && self.host_matcher.find(&query_domain).is_some() {
+                let mut visited = vec![query_domain.clone()];
+                for _ in 0..=MAX_HOST_ALIAS_HOPS {
+                    let Some(host_idx) = self.host_matcher.find(&query_domain) else {
+                        break;
+                    };
+                    match &self.host_targets[host_idx] {
+                        HostRuleTarget::Ips(ips) => {
+                            let filtered: Vec<IpAddr> = ips
+                                .iter()
+                                .copied()
+                                .filter(|ip| self.ipv6 || ip.is_ipv4())
+                                .collect();
+                            return if filtered.is_empty() {
+                                Err(DnsResolveError::Empty)
+                            } else {
+                                Ok(filtered)
+                            };
+                        }
+                        HostRuleTarget::Upstream(up) => {
+                            override_upstream = Some(Arc::clone(up));
+                            break;
+                        }
+                        HostRuleTarget::Alias(target_raw) => {
+                            let next = normalize_domain_name(target_raw);
+                            if next.is_empty()
+                                || visited.len() > MAX_HOST_ALIAS_HOPS
+                                || visited.iter().any(|seen| seen == &next)
+                            {
+                                return Err(DnsResolveError::Transport(
+                                    "cyclic or overly deep [Host] alias chain".into(),
+                                ));
+                            }
+                            visited.push(next.clone());
+                            query_domain = next;
+                        }
+                    }
+                }
             }
 
             // Tier separation is absolute: RuleTier2 never falls back to DirectTier1 (V001).
-            let upstream = match tier {
-                DnsTier::DirectTier1 => self.tier1_upstream.as_deref(),
-                DnsTier::RuleTier2 => self.tier2_upstream.as_deref(),
-            }
-            .ok_or(DnsResolveError::Disabled)?;
+            let upstream: &dyn DnsUpstream = if let Some(ref up) = override_upstream {
+                up.as_ref()
+            } else {
+                match tier {
+                    DnsTier::DirectTier1 => self.tier1_upstream.as_deref(),
+                    DnsTier::RuleTier2 => self.tier2_upstream.as_deref(),
+                }
+                .ok_or(DnsResolveError::Disabled)?
+            };
 
             if !self.ipv6 {
-                let ips = Self::query_ips_on_upstream(upstream, &normalized, RecordType::A).await?;
+                let ips =
+                    Self::query_ips_on_upstream(upstream, &query_domain, RecordType::A).await?;
                 return if ips.is_empty() {
                     Err(DnsResolveError::Empty)
                 } else {
@@ -507,8 +813,8 @@ impl DnsResolver for DnsEngine {
             }
 
             let (v4_res, v6_res) = tokio::join!(
-                Self::query_ips_on_upstream(upstream, &normalized, RecordType::A),
-                Self::query_ips_on_upstream(upstream, &normalized, RecordType::Aaaa),
+                Self::query_ips_on_upstream(upstream, &query_domain, RecordType::A),
+                Self::query_ips_on_upstream(upstream, &query_domain, RecordType::Aaaa),
             );
             let mut ips = Vec::new();
             let mut first_err: Option<DnsResolveError> = None;

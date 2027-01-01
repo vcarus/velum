@@ -6,17 +6,20 @@
 //! control, Telegram MTProto `tg://proxy` deep-link generation, rule/DNS diagnostics, and
 //! fail-closed `vif-lockdown` emergency disarm / captive-portal bypass (V001).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use velum_config_surge::{
-    BuiltInPolicy, MtProtoSecret, ProfileDocument, ProxyConfig, VelumProfile,
-    import_surge_profile_with_raw_toml, tg_proxy_links,
+    BuiltInPolicy, MtProtoSecret, ProfileDocument, ProxyConfig, ProxyGroupConfig,
+    SurgeImportOptions, VelumProfile, expand_inline_group_members, expand_surge_includes,
+    import_surge_profile_with_raw_toml_and_options, parse_sgmodule_meta, proxy_underlying_name,
+    tg_proxy_links,
 };
 use velum_control::{
     ConnectionFilter, ControlClient, ControlRequest, ControlResponse, DEFAULT_CONTROL_SOCKET,
@@ -28,6 +31,9 @@ use velum_platform_apple::{
 
 /// Default Fake-TLS cover domain when regenerating an `ee` secret without `--cover-domain`.
 const DEFAULT_COVER_DOMAIN: &str = "www.cloudflare.com";
+
+/// Default Surge CLI binary path inspected when `--surge-active-modules` is requested.
+const DEFAULT_SURGE_CLI_PATH: &str = "/Applications/Surge.app/Contents/Applications/surge-cli";
 
 /// Monotonic sequence suffix for atomic file writes.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -67,6 +73,48 @@ enum LockdownAction {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ModeAction {
+    /// Query current mode state from `velumd`.
+    Status,
+    /// Enable mode via `velumd`.
+    On,
+    /// Disable mode via `velumd`.
+    Off,
+}
+
+#[derive(Debug, Subcommand)]
+enum ModuleCommand {
+    /// List all installed runtime `.sgmodule` overlays and their apply status.
+    List,
+    /// Install or update a runtime `.sgmodule` overlay from a local file path or HTTPS URL.
+    Add {
+        /// Local `.sgmodule` file path or remote `https://` URL.
+        source: String,
+        /// Optional explicit module identifier (derived from `#!name` or filename when omitted).
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Install the module in a disabled state.
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Enable an installed runtime `.sgmodule` overlay and hot-reload.
+    Enable {
+        /// Module identifier reported by `velumctl module list`.
+        id: String,
+    },
+    /// Disable an installed runtime `.sgmodule` overlay and hot-reload.
+    Disable {
+        /// Module identifier reported by `velumctl module list`.
+        id: String,
+    },
+    /// Remove an installed runtime `.sgmodule` overlay and hot-reload.
+    Remove {
+        /// Module identifier reported by `velumctl module list`.
+        id: String,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Show daemon overview, throughput, active flows, and lockdown status.
@@ -76,13 +124,31 @@ enum Command {
         /// Path to the `.conf` profile to validate.
         profile: PathBuf,
     },
-    /// Convert a Surge `.conf` (and optional companion `bauta.toml` files) into a Velum profile.
+    /// Convert a Surge `.conf` (and optional companion `bauta.toml` / `.sgmodule` files) into a
+    /// Velum profile.
     ImportSurge {
         /// Path to the source Surge `.conf` file.
         surge_conf: PathBuf,
         /// Companion `bauta.toml` mapping `<surge-config-arg>=<local-file-path>` (repeatable).
         #[arg(long = "bauta-toml", value_name = "CONFIG_PATH=FILE")]
         bauta_tomls: Vec<String>,
+        /// Local `.sgmodule` file to import alongside the profile (repeatable).
+        #[arg(long = "sgmodule", value_name = "PATH")]
+        sgmodules: Vec<PathBuf>,
+        /// Query active Surge modules via `surge-cli module list` and `surge-cli module show`.
+        #[arg(long = "surge-active-modules")]
+        surge_active_modules: bool,
+        /// Path to `surge-cli` used with `--surge-active-modules`.
+        #[arg(long = "surge-cli", value_name = "PATH", default_value = DEFAULT_SURGE_CLI_PATH)]
+        surge_cli: PathBuf,
+        /// State directory storing `modules.json` when installing runtime `.sgmodule` overlays
+        /// (defaults to `<out-dir>/.velum-state`, matching `velumd`).
+        #[arg(long = "state-dir", value_name = "DIR")]
+        state_dir: Option<PathBuf>,
+        /// Bake `.sgmodule` entries directly into the converted `.conf` instead of installing
+        /// separate runtime overlay files under `<out-dir>/modules/`.
+        #[arg(long = "bake-modules")]
+        bake_modules: bool,
         /// Write converted profile atomically to this output file instead of stdout.
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
@@ -204,6 +270,28 @@ enum Command {
         #[arg(long, default_value_t = MAX_CAPTIVE_BYPASS_SECS)]
         seconds: u16,
     },
+    /// Query, enable, or disable Enhanced Mode (`utun` + Fake-IP + `pf` `com.velum`).
+    EnhancedMode {
+        /// Mode action (`status`, `on`, or `off`).
+        action: ModeAction,
+    },
+    /// Query, enable, or disable macOS system HTTP/SOCKS5 proxy settings.
+    SystemProxy {
+        /// Mode action (`status`, `on`, or `off`).
+        action: ModeAction,
+    },
+    /// Refresh external `RULE-SET`, `DOMAIN-SET`, `policy-path`, and `Country.mmdb` resources.
+    UpdateResources {
+        /// Optional single resource name or URL to refresh (refreshes all when omitted).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+    },
+    /// Manage runtime `.sgmodule` overlays without modifying `default.conf`.
+    Module {
+        /// Module action (`list`, `add`, `enable`, `disable`, or `remove`).
+        #[command(subcommand)]
+        action: ModuleCommand,
+    },
 }
 
 #[tokio::main]
@@ -222,12 +310,22 @@ async fn run(cli: Cli) -> Result<()> {
         Command::ImportSurge {
             surge_conf,
             bauta_tomls,
+            sgmodules,
+            surge_active_modules,
+            surge_cli,
+            state_dir,
+            bake_modules,
             out,
             via_daemon,
         } => {
             cmd_import_surge(
                 &surge_conf,
                 &bauta_tomls,
+                &sgmodules,
+                surge_active_modules,
+                &surge_cli,
+                state_dir.as_deref(),
+                bake_modules,
                 out.as_deref(),
                 via_daemon.as_deref(),
                 &socket,
@@ -382,6 +480,33 @@ async fn run(cli: Cli) -> Result<()> {
         Command::CaptiveBypass { seconds } => {
             cmd_captive_bypass(seconds, &socket, &helper_admin, json).await
         }
+        Command::EnhancedMode { action } => match action {
+            ModeAction::Status => {
+                let resp = rpc_call(&socket, ControlRequest::GetOverview).await?;
+                print_response(&resp, json)
+            }
+            ModeAction::On | ModeAction::Off => {
+                let enabled = matches!(action, ModeAction::On);
+                let resp = rpc_call(&socket, ControlRequest::SetEnhancedMode { enabled }).await?;
+                print_response(&resp, json)
+            }
+        },
+        Command::SystemProxy { action } => match action {
+            ModeAction::Status => {
+                let resp = rpc_call(&socket, ControlRequest::GetOverview).await?;
+                print_response(&resp, json)
+            }
+            ModeAction::On | ModeAction::Off => {
+                let enabled = matches!(action, ModeAction::On);
+                let resp = rpc_call(&socket, ControlRequest::SetSystemProxy { enabled }).await?;
+                print_response(&resp, json)
+            }
+        },
+        Command::UpdateResources { name } => {
+            let resp = rpc_call(&socket, ControlRequest::RefreshExternalResources { name }).await?;
+            print_response(&resp, json)
+        }
+        Command::Module { action } => cmd_module(action, &socket, json).await,
     }
 }
 
@@ -434,128 +559,175 @@ fn validate_offline_chains_and_groups(profile: &VelumProfile) -> Result<()> {
         }
     }
 
-    // Check missing underlying-proxy, cycles, REJECT chaining, and QUIC-over-no-UDP.
-    for p in &profile.proxies {
-        let mut cursor = p.name.as_str();
-        let mut visited = HashSet::new();
-        visited.insert(cursor);
-        let requires_udp = matches!(p.config, ProxyConfig::Bauta(_) | ProxyConfig::Masque(_));
-        while let Some(up) = proxy_underlying(proxy_map[cursor]) {
-            if up.eq_ignore_ascii_case("DIRECT") && !proxy_map.contains_key(up) {
-                break;
-            }
-            let Some(&up_cfg) = proxy_map.get(up) else {
-                bail!(
-                    "proxy '{}' references unknown underlying-proxy '{up}'",
-                    p.name
-                );
-            };
-            if !visited.insert(up) {
-                bail!("underlying-proxy cycle detected involving '{up}'");
-            }
-            if matches!(
-                up_cfg,
-                ProxyConfig::BuiltIn(
-                    BuiltInPolicy::Reject
-                        | BuiltInPolicy::RejectTinygif
-                        | BuiltInPolicy::RejectDrop
-                )
-            ) {
-                bail!(
-                    "proxy '{}' cannot chain over terminal reject policy '{up}'",
-                    p.name
-                );
-            }
-            if requires_udp && matches!(up_cfg, ProxyConfig::Shadowsocks(ss) if !ss.udp_relay) {
-                bail!(
-                    "proxy '{}' requires UDP transport but underlying-proxy '{up}' has udp-relay=false",
-                    p.name
-                );
-            }
-            cursor = up;
-        }
-    }
-
-    // Validate group names, member references, and acyclicity.
-    let mut group_names = HashSet::new();
+    let mut group_map: HashMap<&str, (&ProxyGroupConfig, Vec<String>)> = HashMap::new();
     for g in &profile.proxy_groups {
-        if proxy_map.contains_key(g.name.as_str()) || !group_names.insert(g.name.as_str()) {
+        if proxy_map.contains_key(g.name.as_str()) || group_map.contains_key(g.name.as_str()) {
             bail!("duplicate policy or group name '{}'", g.name);
         }
+        group_map.insert(
+            g.name.as_str(),
+            (g, expand_inline_group_members(g, &profile.proxies)),
+        );
     }
+
     let builtins = ["DIRECT", "REJECT", "REJECT-TINYGIF", "REJECT-DROP"];
-    for g in &profile.proxy_groups {
+    for (g_name, (g, members)) in &group_map {
         for inc in &g.include_other_groups {
-            if !group_names.contains(inc.as_str()) {
-                bail!("group '{}' includes unknown group '{inc}'", g.name);
+            if !group_map.contains_key(inc.as_str()) {
+                bail!("group '{g_name}' includes unknown group '{inc}'");
             }
         }
-        for m in &g.members {
+        for m in members {
             let known = builtins.iter().any(|b| m.eq_ignore_ascii_case(b))
                 || proxy_map.contains_key(m.as_str())
-                || group_names.contains(m.as_str());
+                || group_map.contains_key(m.as_str());
             if !known {
-                bail!("group '{}' references unknown member '{m}'", g.name);
+                bail!("group '{g_name}' references unknown member '{m}'");
             }
         }
     }
 
-    // Cycle check across groups.
-    let group_map: HashMap<&str, &velum_config_surge::ProxyGroupConfig> = profile
-        .proxy_groups
-        .iter()
-        .map(|g| (g.name.as_str(), g))
-        .collect();
+    // Unified 3-color DFS across `(Proxies U ProxyGroups)` checking missing targets, cycles,
+    // terminal REJECT chaining, and QUIC-over-UDP capability.
     let mut color: HashMap<&str, u8> = HashMap::new();
-    for g in &profile.proxy_groups {
-        dfs_group_cycle(g.name.as_str(), &group_map, &mut color)?;
-    }
+    let mut udp_cap: HashMap<&str, bool> = HashMap::new();
 
-    Ok(())
-}
-
-fn dfs_group_cycle<'a>(
-    name: &'a str,
-    groups: &HashMap<&'a str, &'a velum_config_surge::ProxyGroupConfig>,
-    color: &mut HashMap<&'a str, u8>,
-) -> Result<()> {
-    match color.get(name).copied().unwrap_or(0) {
-        2 => return Ok(()),
-        1 => bail!("policy group cycle detected involving '{name}'"),
-        _ => {}
-    }
-    color.insert(name, 1);
-    if let Some(grp) = groups.get(name) {
-        for dep in grp.members.iter().chain(grp.include_other_groups.iter()) {
-            if let Some((&dep_key, _)) = groups.get_key_value(dep.as_str()) {
-                dfs_group_cycle(dep_key, groups, color)?;
-            }
+    fn visit_node<'a>(
+        name: &'a str,
+        proxy_map: &HashMap<&'a str, &'a ProxyConfig>,
+        group_map: &'a HashMap<&'a str, (&'a ProxyGroupConfig, Vec<String>)>,
+        color: &mut HashMap<&'a str, u8>,
+        udp_cap: &mut HashMap<&'a str, bool>,
+    ) -> Result<bool> {
+        if name.eq_ignore_ascii_case("DIRECT") && !proxy_map.contains_key(name) {
+            return Ok(true);
         }
+        if (name.eq_ignore_ascii_case("REJECT")
+            || name.eq_ignore_ascii_case("REJECT-TINYGIF")
+            || name.eq_ignore_ascii_case("REJECT-DROP"))
+            && !proxy_map.contains_key(name)
+        {
+            return Ok(false);
+        }
+        if let Some(&cap) = udp_cap.get(name) {
+            return Ok(cap);
+        }
+        match color.get(name).copied().unwrap_or(0) {
+            2 => return Ok(udp_cap.get(name).copied().unwrap_or(false)),
+            1 => bail!("policy/underlying-proxy cycle detected involving '{name}'"),
+            _ => {}
+        }
+        color.insert(name, 1);
+
+        let supports_udp = if let Some((&p_key, &cfg)) = proxy_map.get_key_value(name) {
+            let requires_udp = matches!(cfg, ProxyConfig::Bauta(_) | ProxyConfig::Masque(_));
+            let own_udp = match cfg {
+                ProxyConfig::BuiltIn(BuiltInPolicy::Direct)
+                | ProxyConfig::Bauta(_)
+                | ProxyConfig::Masque(_) => true,
+                ProxyConfig::BuiltIn(_) => false,
+                ProxyConfig::Shadowsocks(ss) => ss.udp_relay,
+            };
+            let outer_udp = match proxy_underlying_name(cfg) {
+                None => true,
+                Some(up) if up.eq_ignore_ascii_case("DIRECT") && !proxy_map.contains_key(up) => {
+                    true
+                }
+                Some(up) => {
+                    if let Some(&up_cfg) = proxy_map.get(up) {
+                        if matches!(
+                            up_cfg,
+                            ProxyConfig::BuiltIn(
+                                BuiltInPolicy::Reject
+                                    | BuiltInPolicy::RejectTinygif
+                                    | BuiltInPolicy::RejectDrop
+                            )
+                        ) {
+                            bail!(
+                                "proxy '{p_key}' cannot chain over terminal reject policy '{up}'"
+                            );
+                        }
+                        let (&up_key, _) = proxy_map.get_key_value(up).expect("checked");
+                        visit_node(up_key, proxy_map, group_map, color, udp_cap)?
+                    } else if let Some((&g_key, _)) = group_map.get_key_value(up) {
+                        visit_node(g_key, proxy_map, group_map, color, udp_cap)?
+                    } else {
+                        bail!("proxy '{p_key}' references unknown underlying-proxy '{up}'");
+                    }
+                }
+            };
+            if requires_udp && !outer_udp {
+                let up = proxy_underlying_name(cfg).unwrap_or_default();
+                bail!(
+                    "proxy '{p_key}' requires UDP transport but underlying-proxy '{up}' does not support UDP"
+                );
+            }
+            own_udp && outer_udp
+        } else if let Some((&g_key, (grp, members))) = group_map.get_key_value(name) {
+            let mut any_child = false;
+            let mut any_udp = false;
+            for dep in members.iter().chain(grp.include_other_groups.iter()) {
+                any_child = true;
+                let dep_udp = if let Some((&pk, _)) = proxy_map.get_key_value(dep.as_str()) {
+                    visit_node(pk, proxy_map, group_map, color, udp_cap)?
+                } else if let Some((&gk, _)) = group_map.get_key_value(dep.as_str()) {
+                    visit_node(gk, proxy_map, group_map, color, udp_cap)?
+                } else {
+                    dep.eq_ignore_ascii_case("DIRECT")
+                };
+                if dep_udp {
+                    any_udp = true;
+                }
+            }
+            if !any_child && !grp.policy_paths.is_empty() {
+                true
+            } else {
+                let _ = g_key;
+                any_udp
+            }
+        } else {
+            bail!("unknown policy or group '{name}'");
+        };
+
+        color.insert(name, 2);
+        udp_cap.insert(name, supports_udp);
+        Ok(supports_udp)
     }
-    color.insert(name, 2);
+
+    for &p_name in proxy_map.keys() {
+        let _ = visit_node(p_name, &proxy_map, &group_map, &mut color, &mut udp_cap)?;
+    }
+    for &g_name in group_map.keys() {
+        let _ = visit_node(g_name, &proxy_map, &group_map, &mut color, &mut udp_cap)?;
+    }
+
     Ok(())
 }
 
-fn proxy_underlying(cfg: &ProxyConfig) -> Option<&str> {
-    match cfg {
-        ProxyConfig::BuiltIn(_) => None,
-        ProxyConfig::Bauta(b) => b.underlying_proxy.as_deref(),
-        ProxyConfig::Masque(m) => m.underlying_proxy.as_deref(),
-        ProxyConfig::Shadowsocks(s) => s.underlying_proxy.as_deref(),
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn cmd_import_surge(
     surge_conf_path: &Path,
     bauta_tomls: &[String],
+    sgmodules: &[PathBuf],
+    surge_active_modules: bool,
+    surge_cli: &Path,
+    state_dir_opt: Option<&Path>,
+    bake_modules: bool,
     out_path: Option<&Path>,
     via_daemon: Option<&str>,
     socket: &Path,
     json: bool,
 ) -> Result<()> {
-    let surge_conf = std::fs::read_to_string(surge_conf_path).with_context(|| {
+    let raw_surge_conf = std::fs::read_to_string(surge_conf_path).with_context(|| {
         format!(
             "failed to read Surge profile '{}'",
+            surge_conf_path.display()
+        )
+    })?;
+    let base_dir = surge_conf_path.parent().unwrap_or_else(|| Path::new("."));
+    let surge_conf = expand_surge_includes(&raw_surge_conf, base_dir).map_err(|err| {
+        anyhow!(
+            "failed to expand #!include directives in '{}': {err}",
             surge_conf_path.display()
         )
     })?;
@@ -572,7 +744,41 @@ async fn cmd_import_surge(
         toml_map.insert(config_key.to_owned(), toml_text);
     }
 
+    let mut module_sources: Vec<(String, String)> = Vec::new();
+    for path in sgmodules {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read .sgmodule '{}'", path.display()))?;
+        let label = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("module")
+            .to_owned();
+        module_sources.push((label, raw));
+    }
+    if surge_active_modules {
+        let active = load_active_surge_modules(surge_cli)?;
+        module_sources.extend(active);
+    }
+
     if let Some(profile_name) = via_daemon {
+        if bake_modules && !module_sources.is_empty() {
+            let options = SurgeImportOptions { module_sources };
+            let (doc, _report) =
+                import_surge_profile_with_raw_toml_and_options(&surge_conf, &toml_map, &options)
+                    .map_err(|err| anyhow!("Surge import failed: {err}"))?;
+            let resp = rpc_call(
+                socket,
+                ControlRequest::ApplySurgeImport {
+                    profile_name: profile_name.to_owned(),
+                    surge_conf: doc.to_string(),
+                    bauta_tomls: BTreeMap::new(),
+                },
+            )
+            .await?;
+            return print_response(&resp, json);
+        }
+
         let resp = rpc_call(
             socket,
             ControlRequest::ApplySurgeImport {
@@ -582,38 +788,338 @@ async fn cmd_import_surge(
             },
         )
         .await?;
+        for (label, content) in module_sources {
+            let id = slugify_module_id(&label);
+            let _ = rpc_call(
+                socket,
+                ControlRequest::InstallModule {
+                    id: Some(id),
+                    content: Some(content),
+                    url: None,
+                    enabled: true,
+                },
+            )
+            .await?;
+        }
         return print_response(&resp, json);
     }
 
-    let (doc, report) = import_surge_profile_with_raw_toml(&surge_conf, &toml_map)
-        .map_err(|err| anyhow!("Surge import failed: {err}"))?;
+    let import_options = if bake_modules {
+        SurgeImportOptions {
+            module_sources: module_sources.clone(),
+        }
+    } else {
+        SurgeImportOptions::default()
+    };
+
+    let (doc, report) =
+        import_surge_profile_with_raw_toml_and_options(&surge_conf, &toml_map, &import_options)
+            .map_err(|err| anyhow!("Surge import failed: {err}"))?;
     let converted_conf = doc.to_string();
 
+    let mut installed_modules: Vec<String> = Vec::new();
     if let Some(dest) = out_path {
         atomic_write_file(dest, converted_conf.as_bytes())?;
+        if !bake_modules && !module_sources.is_empty() {
+            let out_profile_dir = dest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let state_dir = state_dir_opt
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| out_profile_dir.join(".velum-state"));
+            installed_modules =
+                install_runtime_modules_offline(out_profile_dir, &state_dir, &module_sources)?;
+        }
     }
 
     if json {
         let payload = serde_json::json!({
             "converted_conf": converted_conf,
             "report": report,
+            "installed_modules": installed_modules,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
     } else {
         for warning in &report.warnings {
             eprintln!("warning: {warning}");
         }
+        for note in &report.notes {
+            eprintln!("note: {note}");
+        }
         if let Some(dest) = out_path {
             println!(
-                "imported Surge profile to {} ({} bauta proxies converted)",
+                "imported Surge profile to {} ({} bauta proxies converted, {} runtime modules installed)",
                 dest.display(),
-                report.converted_proxies.len()
+                report.converted_proxies.len(),
+                installed_modules.len()
             );
         } else {
             print!("{converted_conf}");
         }
     }
     Ok(())
+}
+
+async fn cmd_module(action: ModuleCommand, socket: &Path, json: bool) -> Result<()> {
+    match action {
+        ModuleCommand::List => {
+            let resp = rpc_call(socket, ControlRequest::ListModules).await?;
+            print_response(&resp, json)
+        }
+        ModuleCommand::Add {
+            source,
+            id,
+            disabled,
+        } => {
+            let is_url = source.len() >= 8
+                && (source[..8].eq_ignore_ascii_case("https://")
+                    || source[..7].eq_ignore_ascii_case("http://"));
+            let (derived_id, content, url) = if is_url {
+                (id, None, Some(source))
+            } else {
+                let path = Path::new(&source);
+                let raw = std::fs::read_to_string(path)
+                    .with_context(|| format!("failed to read .sgmodule '{}'", path.display()))?;
+                let fallback_id = id.or_else(|| {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(slugify_module_id)
+                });
+                (fallback_id, Some(raw), None)
+            };
+            let resp = rpc_call(
+                socket,
+                ControlRequest::InstallModule {
+                    id: derived_id,
+                    content,
+                    url,
+                    enabled: !disabled,
+                },
+            )
+            .await?;
+            print_response(&resp, json)
+        }
+        ModuleCommand::Enable { id } => {
+            let resp = rpc_call(
+                socket,
+                ControlRequest::SetModuleEnabled { id, enabled: true },
+            )
+            .await?;
+            print_response(&resp, json)
+        }
+        ModuleCommand::Disable { id } => {
+            let resp = rpc_call(
+                socket,
+                ControlRequest::SetModuleEnabled { id, enabled: false },
+            )
+            .await?;
+            print_response(&resp, json)
+        }
+        ModuleCommand::Remove { id } => {
+            let resp = rpc_call(socket, ControlRequest::RemoveModule { id }).await?;
+            print_response(&resp, json)
+        }
+    }
+}
+
+fn load_active_surge_modules(surge_cli: &Path) -> Result<Vec<(String, String)>> {
+    let list_out = std::process::Command::new(surge_cli)
+        .args(["module", "list"])
+        .output()
+        .with_context(|| format!("failed to execute '{} module list'", surge_cli.display()))?;
+    if !list_out.status.success() {
+        let stderr = String::from_utf8_lossy(&list_out.stderr);
+        bail!(
+            "'{} module list' exited with {}: {}",
+            surge_cli.display(),
+            list_out.status,
+            stderr.trim()
+        );
+    }
+    let list_text = String::from_utf8_lossy(&list_out.stdout);
+    let enabled_names = parse_surge_cli_module_list(&list_text);
+    let mut modules = Vec::with_capacity(enabled_names.len());
+    for mod_name in enabled_names {
+        let show_out = std::process::Command::new(surge_cli)
+            .args(["module", "show", &mod_name])
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to execute '{} module show {}'",
+                    surge_cli.display(),
+                    mod_name
+                )
+            })?;
+        if !show_out.status.success() {
+            let stderr = String::from_utf8_lossy(&show_out.stderr);
+            eprintln!(
+                "warning: '{} module show {}' failed: {}",
+                surge_cli.display(),
+                mod_name,
+                stderr.trim()
+            );
+            continue;
+        }
+        let show_text = String::from_utf8_lossy(&show_out.stdout);
+        if let Some(raw_module) = extract_sgmodule_from_surge_cli_show(&show_text) {
+            modules.push((mod_name, raw_module));
+        }
+    }
+    Ok(modules)
+}
+
+/// Parses enabled module names (`[on] <module_name>`) from `surge-cli module list` stdout.
+fn parse_surge_cli_module_list(output: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.len() > 4 && trimmed[..4].eq_ignore_ascii_case("[on]") {
+            let name = trimmed[4..].trim();
+            if !name.is_empty() {
+                out.push(name.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Extracts raw `.sgmodule` content from `surge-cli module show <name>` stdout, skipping the
+/// human-readable preamble (`Module:`, `Enabled:`, `Header:`, etc.) and starting at the first
+/// `#!` directive or `[Section]` header.
+fn extract_sgmodule_from_surge_cli_show(output: &str) -> Option<String> {
+    let lines: Vec<&str> = output.lines().collect();
+    let start_idx = lines.iter().position(|line| {
+        let t = line.trim();
+        t.starts_with("#!") || (t.starts_with('[') && t.ends_with(']') && t.len() > 2)
+    })?;
+    let mut body = lines[start_idx..].join("\n");
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    Some(body)
+}
+
+fn slugify_ascii_only(raw: &str) -> Option<String> {
+    let mut slug = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_' || ch == '.') && !slug.is_empty() && !prev_dash {
+            slug.push(if ch == '_' { '_' } else { '-' });
+            prev_dash = true;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches(['-', '_', '.']);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(96).collect())
+    }
+}
+
+fn fnv1a32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn slugify_module_id(raw: &str) -> String {
+    if let Some(slug) = slugify_ascii_only(raw) {
+        return slug;
+    }
+    if raw.trim().is_empty() {
+        return "module".to_owned();
+    }
+    format!("module-{:08x}", fnv1a32(raw.as_bytes()))
+}
+
+fn derive_module_id(meta_name: Option<&str>, fallback_label: &str) -> String {
+    if let Some(name) = meta_name
+        && let Some(slug) = slugify_ascii_only(name)
+    {
+        return slug;
+    }
+    let stem = Path::new(fallback_label)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(fallback_label);
+    if let Some(slug) = slugify_ascii_only(stem) {
+        return slug;
+    }
+    slugify_module_id(meta_name.unwrap_or(fallback_label))
+}
+
+fn install_runtime_modules_offline(
+    profile_dir: &Path,
+    state_dir: &Path,
+    module_sources: &[(String, String)],
+) -> Result<Vec<String>> {
+    let modules_dir = profile_dir.join("modules");
+    let reg_path = state_dir.join("modules.json");
+    let mut records: Vec<serde_json::Value> = std::fs::read(&reg_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|v| {
+            v.get("modules")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default();
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut installed = Vec::with_capacity(module_sources.len());
+    let mut used_in_batch = std::collections::HashSet::new();
+
+    for (label, content) in module_sources {
+        let meta = parse_sgmodule_meta(content);
+        let candidate = derive_module_id(meta.name.as_deref(), label);
+        let mut slug = candidate.clone();
+        let mut suffix = 2usize;
+        while !used_in_batch.insert(slug.clone()) {
+            slug = format!("{candidate}-{suffix}");
+            suffix += 1;
+        }
+        let mod_path = modules_dir.join(format!("{slug}.sgmodule"));
+        atomic_write_file(&mod_path, content.as_bytes())?;
+
+        let display_name = meta.name.unwrap_or_else(|| label.clone());
+        let entry = serde_json::json!({
+            "id": slug,
+            "name": display_name,
+            "description": meta.description,
+            "enabled": true,
+            "source_url": serde_json::Value::Null,
+            "arguments": {},
+            "updated_unix_secs": now,
+        });
+        if let Some(existing) = records.iter_mut().find(|item| {
+            item.get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| id == slug)
+        }) {
+            *existing = entry;
+        } else {
+            records.push(entry);
+        }
+        installed.push(slug);
+    }
+
+    let payload = serde_json::json!({ "modules": records });
+    let bytes = serde_json::to_vec_pretty(&payload)?;
+    atomic_write_file(&reg_path, &bytes)?;
+    Ok(installed)
 }
 
 fn cmd_tg_link_offline(
@@ -954,6 +1460,25 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
                 );
             }
         }
+        ControlResponse::Modules { modules } => {
+            for m in modules {
+                let state = if m.enabled {
+                    if m.applied { "on" } else { "skipped" }
+                } else {
+                    "off"
+                };
+                println!(
+                    "[{state}] {} ({}) | general={} hosts={} rules={}",
+                    m.id, m.name, m.general_keys_applied, m.hosts_added, m.rules_added
+                );
+            }
+        }
+        ControlResponse::ModuleInstalled { module } => {
+            println!(
+                "installed module '{}' ({}, enabled={}, applied={})",
+                module.id, module.name, module.enabled, module.applied
+            );
+        }
         ControlResponse::DryRunRule(res) => {
             println!(
                 "action={} | rule={} (line {}) | chain=[{}] | eval={}us",
@@ -1062,4 +1587,84 @@ fn atomic_write_file(dest: &Path, contents: &[u8]) -> Result<()> {
         return Err(err).with_context(|| format!("failed to write '{}'", dest.display()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_surge_cli_module_list_extracts_only_enabled_modules() {
+        let out = "\
+[on] DNS Booster
+[off] Disabled Script
+  [ON]   AdBlock Rules
+not a module line
+[on]
+";
+        assert_eq!(
+            parse_surge_cli_module_list(out),
+            vec!["DNS Booster".to_owned(), "AdBlock Rules".to_owned()]
+        );
+    }
+
+    #[test]
+    fn extract_sgmodule_from_surge_cli_show_skips_human_preamble() {
+        let show_with_meta = "\
+Module: DNS Booster
+Enabled: true
+Header:
+  name: DNS Booster
+#!name=DNS Booster
+#!system=mac
+[General]
+skip-proxy = %APPEND% *.corp.local
+[Rule]
+DOMAIN,ads.example.com,REJECT
+";
+        let extracted =
+            extract_sgmodule_from_surge_cli_show(show_with_meta).expect("extracted meta");
+        assert!(extracted.starts_with("#!name=DNS Booster\n"));
+        assert!(extracted.contains("DOMAIN,ads.example.com,REJECT"));
+        assert!(!extracted.contains("Enabled: true"));
+
+        let show_section_only = "\
+Module: Plain Host
+Enabled: true
+[Host]
+app.local = 127.0.0.1
+";
+        let extracted2 =
+            extract_sgmodule_from_surge_cli_show(show_section_only).expect("extracted section");
+        assert!(extracted2.starts_with("[Host]\n"));
+        assert!(extract_sgmodule_from_surge_cli_show("Module: Empty\nEnabled: true\n").is_none());
+    }
+
+    #[test]
+    fn offline_runtime_module_install_writes_sgmodule_and_registry() {
+        let dir = std::env::temp_dir().join(format!(
+            "velumctl-mod-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let profile_dir = dir.join("profiles");
+        let state_dir = dir.join("state");
+        let installed = install_runtime_modules_offline(
+            &profile_dir,
+            &state_dir,
+            &[(
+                "My Mod".to_owned(),
+                "#!name=My Overlay\n#!desc=Sample\n[Rule]\nDOMAIN,a.example.com,REJECT\n"
+                    .to_owned(),
+            )],
+        )
+        .expect("install offline");
+        assert_eq!(installed, vec!["my-overlay".to_owned()]);
+        assert!(profile_dir.join("modules/my-overlay.sgmodule").is_file());
+        let reg_text =
+            std::fs::read_to_string(state_dir.join("modules.json")).expect("read modules.json");
+        assert!(reg_text.contains("\"id\": \"my-overlay\""));
+        assert!(reg_text.contains("\"enabled\": true"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

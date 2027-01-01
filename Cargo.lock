@@ -2661,7 +2661,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "base64",
  "clap",
+ "rustix",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -2680,6 +2683,7 @@ dependencies = [
  "velum-rule-engine",
  "velum-sniff",
  "velum-utun-ffi",
+ "zeroize",
 ]
 
 [[package]]

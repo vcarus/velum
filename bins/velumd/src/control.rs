@@ -11,27 +11,34 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use velum_config_surge::{
     BuiltInPolicy, MtProtoSecret, ProfileDocument, ProxyConfig, ProxyGroupKind, VelumProfile,
-    import_surge_profile_with_raw_toml, tg_proxy_links,
+    import_surge_profile_with_raw_toml, parse_sgmodule_meta, tg_proxy_links,
 };
 use velum_control::{
-    ConnectionFilter, ConnectionSnapshot, ControlErrorCode, ControlHandler, ControlRequest,
-    ControlResponse, DiagnosticsBundle, DryRunRuleResult, GroupMemberStatus, LatencyProbeResult,
-    LockdownState, LogLevel, OverviewSnapshot, PoliciesSnapshot, PolicyCard, ProfileInfo,
-    ProfileView, ProxyGroupCard, SurgeImportPreview, TelegramLinksResponse, TrafficTotals,
-    apply_config_mutations,
+    ConfigMutation, ConnectionFilter, ConnectionSnapshot, ControlErrorCode, ControlHandler,
+    ControlRequest, ControlResponse, DiagnosticsBundle, DryRunRuleResult, GroupMemberStatus,
+    LatencyProbeResult, LockdownState, LogLevel, OverviewSnapshot, PoliciesSnapshot, PolicyCard,
+    ProfileInfo, ProfileView, ProxyGroupCard, SurgeImportPreview, TelegramLinksResponse,
+    TrafficTotals, apply_config_mutations,
 };
 use velum_core_types::{
     BoxFuture, DomainSource, InboundSource, SessionMeta, TargetAddr, TargetHost,
 };
+use velum_fetch::RefreshOutcome;
 use velum_inbound::FlowSnapshot;
-use velum_policy_group::{GroupKind, ProbeTarget, probe_tcp_http, probe_udp_dns};
+use velum_policy_group::{GroupKind, ProbeTarget, probe_tcp_http, probe_udp_dns_domain};
 
 use crate::dns_builder::run_dns_probe;
 use crate::engine::{
     CaptiveBypassError, DEFAULT_PROBE_HTTP_URL, DEFAULT_PROBE_UDP_TARGET, DaemonState,
-    atomic_write_private_file, parse_udp_probe_target, validate_profile_text,
+    atomic_write_private_file, parse_udp_probe_spec, validate_profile_text,
     validated_default_utun_mtu,
 };
+use crate::modules::{
+    ModuleRecord, build_module_views, derive_module_id, is_safe_module_id, load_module_registry,
+    now_unix_secs as module_now_unix_secs, remove_module_file, save_module_registry,
+    write_module_file,
+};
+use crate::resources::{cache_key_for, is_http_url};
 use crate::tun_bridge::EnhancedModeError;
 
 /// Default Fake-TLS cover domain used when regenerating an `ee` secret without an explicit
@@ -143,6 +150,17 @@ impl DaemonControlHandler {
                     Err(err) => error_resp(ControlErrorCode::Internal, err.to_string()),
                 }
             }
+            ControlRequest::ListModules => self.handle_list_modules(),
+            ControlRequest::SetModuleEnabled { id, enabled } => {
+                self.handle_set_module_enabled(&id, enabled).await
+            }
+            ControlRequest::InstallModule {
+                id,
+                content,
+                url,
+                enabled,
+            } => self.handle_install_module(id, content, url, enabled).await,
+            ControlRequest::RemoveModule { id } => self.handle_remove_module(&id).await,
             ControlRequest::DryRunRule {
                 host,
                 port,
@@ -455,9 +473,11 @@ impl DaemonControlHandler {
                 format!("policy '{policy}' not found"),
             );
         };
-        let (http_url, udp_target, timeout) = self.probe_settings();
+        let (http_url, udp_target, udp_domain, timeout) = self.probe_settings();
         let outcome = if udp {
-            match probe_udp_dns(dialer.as_ref(), &udp_target, timeout).await {
+            match probe_udp_dns_domain(dialer.as_ref(), &udp_target, udp_domain.as_deref(), timeout)
+                .await
+            {
                 Ok(dur) => {
                     let ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
                     self.state
@@ -510,9 +530,12 @@ impl DaemonControlHandler {
 
     async fn handle_test_group(&self, group: &str, udp: bool) -> ControlResponse {
         let snap = self.state.policy_lookup.load();
-        let (http_url, udp_target, timeout) = self.probe_settings();
+        let (http_url, udp_target, udp_domain, timeout) = self.probe_settings();
         let target = if udp {
-            ProbeTarget::UdpDns { target: udp_target }
+            ProbeTarget::UdpDns {
+                target: udp_target,
+                query_domain: udp_domain,
+            }
         } else {
             snap.registry
                 .default_probe_target(group)
@@ -551,7 +574,7 @@ impl DaemonControlHandler {
         }
     }
 
-    fn probe_settings(&self) -> (String, TargetAddr, Duration) {
+    fn probe_settings(&self) -> (String, TargetAddr, Option<String>, Duration) {
         let guard = self
             .state
             .active_profile
@@ -563,17 +586,17 @@ impl DaemonControlHandler {
             .proxy_test_url
             .clone()
             .unwrap_or_else(|| DEFAULT_PROBE_HTTP_URL.to_owned());
-        let udp_target = guard
+        let (udp_target, udp_domain) = guard
             .profile
             .general
             .proxy_test_udp
             .as_deref()
-            .and_then(parse_udp_probe_target)
+            .and_then(parse_udp_probe_spec)
             .unwrap_or_else(|| {
-                parse_udp_probe_target(DEFAULT_PROBE_UDP_TARGET).expect("valid default udp target")
+                parse_udp_probe_spec(DEFAULT_PROBE_UDP_TARGET).expect("valid default udp target")
             });
         let timeout = Duration::from_secs(guard.profile.general.test_timeout_secs.max(1));
-        (http_url, udp_target, timeout)
+        (http_url, udp_target, udp_domain, timeout)
     }
 
     fn list_connections(&self, filter: &ConnectionFilter) -> Vec<ConnectionSnapshot> {
@@ -732,10 +755,7 @@ impl DaemonControlHandler {
         }
     }
 
-    async fn handle_apply_mutations(
-        &self,
-        mutations: &[velum_control::ConfigMutation],
-    ) -> ControlResponse {
+    async fn handle_apply_mutations(&self, mutations: &[ConfigMutation]) -> ControlResponse {
         let (name, path, mut working_doc) = {
             let guard = self
                 .state
@@ -744,6 +764,44 @@ impl DaemonControlHandler {
                 .unwrap_or_else(|p| p.into_inner());
             (guard.name.clone(), guard.path.clone(), guard.doc.clone())
         };
+        // Guard CST rule mutations against runtime `.sgmodule` overlay rules (`cst_index ==
+        // MODULE_OVERLAY_CST_INDEX` or any index beyond editable CST rules, V003).
+        let base_rule_count = working_doc.rule_count();
+        for mutation in mutations {
+            match mutation {
+                ConfigMutation::InsertRule { index, .. } if *index > base_rule_count => {
+                    return error_resp(
+                        ControlErrorCode::InvalidRequest,
+                        format!(
+                            "insert rule index {index} is outside editable profile CST rules (0..={base_rule_count})"
+                        ),
+                    );
+                }
+                ConfigMutation::UpdateRule { index, .. }
+                | ConfigMutation::RemoveRule { index }
+                | ConfigMutation::SetRuleEnabled { index, .. }
+                    if *index >= base_rule_count =>
+                {
+                    return error_resp(
+                        ControlErrorCode::InvalidRequest,
+                        format!(
+                            "rule index {index} is outside editable profile CST rules (0..{base_rule_count}); edit or disable the owning .sgmodule instead"
+                        ),
+                    );
+                }
+                ConfigMutation::ReorderRules { permutation }
+                    if permutation.iter().any(|&idx| idx >= base_rule_count) =>
+                {
+                    return error_resp(
+                        ControlErrorCode::InvalidRequest,
+                        format!(
+                            "rule reorder permutation references index outside editable profile CST rules (0..{base_rule_count})"
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
         if let Err(err) = apply_config_mutations(&mut working_doc, mutations) {
             return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
         }
@@ -758,6 +816,231 @@ impl DaemonControlHandler {
             Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
             Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
         }
+    }
+
+    fn handle_list_modules(&self) -> ControlResponse {
+        let registry = load_module_registry(&self.state.state_dir);
+        let reports = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .module_reports
+            .clone();
+        ControlResponse::Modules {
+            modules: build_module_views(&registry.modules, &reports),
+        }
+    }
+
+    async fn handle_set_module_enabled(&self, id: &str, enabled: bool) -> ControlResponse {
+        if !is_safe_module_id(id) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid module id '{id}'"),
+            );
+        }
+        {
+            let _mod_guard = self.state.module_lock.lock().await;
+            let mut registry = load_module_registry(&self.state.state_dir);
+            let Some(rec) = registry.modules.iter_mut().find(|m| m.id == id) else {
+                return error_resp(
+                    ControlErrorCode::NotFound,
+                    format!("module '{id}' not found"),
+                );
+            };
+            rec.enabled = enabled;
+            if let Err(err) = save_module_registry(&self.state.state_dir, &registry) {
+                return error_resp(ControlErrorCode::Internal, err.to_string());
+            }
+        }
+        match self.reload_active_profile_from_memory().await {
+            Ok(()) => ControlResponse::Ok,
+            Err(err) => error_resp(ControlErrorCode::Internal, err),
+        }
+    }
+
+    async fn handle_install_module(
+        &self,
+        id: Option<String>,
+        content: Option<String>,
+        url: Option<String>,
+        enabled: bool,
+    ) -> ControlResponse {
+        let raw_content = match (content, url.as_deref()) {
+            (Some(text), _) => text,
+            (None, Some(remote_url)) => {
+                if !is_http_url(remote_url) {
+                    return error_resp(
+                        ControlErrorCode::InvalidRequest,
+                        "remote module url must use https:// (or loopback http:// in tests)".into(),
+                    );
+                }
+                let profile = self
+                    .state
+                    .active_profile
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .profile
+                    .clone();
+                let dialer = self.state.make_failover_fetch_dialer(profile);
+                let key = cache_key_for("sgmodule", remote_url);
+                match self
+                    .state
+                    .cache
+                    .refresh(&key, remote_url, &self.state.fetcher, &dialer)
+                    .await
+                {
+                    Ok(RefreshOutcome::Updated(cached)) => {
+                        String::from_utf8_lossy(&cached.body).into_owned()
+                    }
+                    Ok(RefreshOutcome::NotModified(_)) => {
+                        match self.state.cache.read_cached(&key).await {
+                            Ok(Some(cached)) => String::from_utf8_lossy(&cached.body).into_owned(),
+                            _ => {
+                                return error_resp(
+                                    ControlErrorCode::Internal,
+                                    "cached module payload missing after 304 Not Modified".into(),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return error_resp(
+                            ControlErrorCode::Internal,
+                            format!("failed to fetch remote module: {err}"),
+                        );
+                    }
+                }
+            }
+            (None, None) => {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    "install_module requires either content or url".into(),
+                );
+            }
+        };
+
+        let meta = parse_sgmodule_meta(&raw_content);
+        let derived_id = match id {
+            Some(explicit) => explicit,
+            None => {
+                let url_stem = url.as_deref().and_then(|u| {
+                    u.rsplit('/')
+                        .next()
+                        .map(|s| s.split(['?', '#']).next().unwrap_or(s))
+                        .map(|s| s.trim_end_matches(".sgmodule"))
+                        .filter(|s| !s.is_empty())
+                });
+                derive_module_id(meta.name.as_deref(), url_stem)
+            }
+        };
+        if !is_safe_module_id(&derived_id) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid module id '{derived_id}'"),
+            );
+        }
+
+        let updated_modules = {
+            let _mod_guard = self.state.module_lock.lock().await;
+            if let Err(err) = write_module_file(&self.state.profile_dir, &derived_id, &raw_content)
+            {
+                return error_resp(ControlErrorCode::Internal, err.to_string());
+            }
+
+            let mut registry = load_module_registry(&self.state.state_dir);
+            let display_name = meta.name.unwrap_or_else(|| derived_id.clone());
+            let record = ModuleRecord {
+                id: derived_id.clone(),
+                name: display_name,
+                description: meta.description,
+                enabled,
+                source_url: url,
+                arguments: BTreeMap::new(),
+                updated_unix_secs: Some(module_now_unix_secs()),
+            };
+            if let Some(existing) = registry.modules.iter_mut().find(|m| m.id == derived_id) {
+                let prev_args = existing.arguments.clone();
+                *existing = record;
+                existing.arguments = prev_args;
+            } else {
+                registry.modules.push(record);
+            }
+            if let Err(err) = save_module_registry(&self.state.state_dir, &registry) {
+                return error_resp(ControlErrorCode::Internal, err.to_string());
+            }
+            registry.modules
+        };
+
+        if let Err(err) = self.reload_active_profile_from_memory().await {
+            return error_resp(ControlErrorCode::Internal, err);
+        }
+        let reports = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .module_reports
+            .clone();
+        let views = build_module_views(&updated_modules, &reports);
+        match views.into_iter().find(|v| v.id == derived_id) {
+            Some(module) => ControlResponse::ModuleInstalled { module },
+            None => error_resp(
+                ControlErrorCode::Internal,
+                "installed module missing from registry view".into(),
+            ),
+        }
+    }
+
+    async fn handle_remove_module(&self, id: &str) -> ControlResponse {
+        if !is_safe_module_id(id) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid module id '{id}'"),
+            );
+        }
+        {
+            let _mod_guard = self.state.module_lock.lock().await;
+            let mut registry = load_module_registry(&self.state.state_dir);
+            let before = registry.modules.len();
+            registry.modules.retain(|m| m.id != id);
+            if registry.modules.len() == before {
+                return error_resp(
+                    ControlErrorCode::NotFound,
+                    format!("module '{id}' not found"),
+                );
+            }
+            if let Err(err) = remove_module_file(&self.state.profile_dir, id) {
+                return error_resp(ControlErrorCode::Internal, err.to_string());
+            }
+            if let Err(err) = save_module_registry(&self.state.state_dir, &registry) {
+                return error_resp(ControlErrorCode::Internal, err.to_string());
+            }
+        }
+        match self.reload_active_profile_from_memory().await {
+            Ok(()) => ControlResponse::Ok,
+            Err(err) => error_resp(ControlErrorCode::Internal, err),
+        }
+    }
+
+    async fn reload_active_profile_from_memory(&self) -> Result<(), String> {
+        let (name, path, raw_text) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                guard.name.clone(),
+                guard.path.clone(),
+                guard.raw_text.clone(),
+            )
+        };
+        self.state
+            .apply_profile(name, path, raw_text)
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     async fn handle_telegram_links(
@@ -1112,7 +1395,7 @@ fn f64_ms_to_u64(val: f64) -> Option<u64> {
         return None;
     }
     let rounded = val.round();
-    // Safe integer formatting parse avoids `as` narrowing (workspace clippy::as_conversions = deny).
+    // Safe integer formatting parse avoids `as` narrowing (`clippy::as_conversions = deny`).
     format!("{rounded:.0}").parse::<u64>().ok()
 }
 

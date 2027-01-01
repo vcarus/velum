@@ -189,10 +189,10 @@ pub fn redact_url_token(url: &str) -> String {
     let scheme = &trimmed[..scheme_pos + 3];
     let after_scheme = &trimmed[scheme_pos + 3..];
 
-    // Strip any `user:pass@` userinfo before the authority host.
+    // Strip any `user:pass@` userinfo and any path/query/fragment (`/` `?` `#`) from authority.
     let authority_and_rest = after_scheme
-        .split_once('/')
-        .map_or(after_scheme, |(auth, _)| auth);
+        .find(['/', '?', '#'])
+        .map_or(after_scheme, |idx| &after_scheme[..idx]);
     let host_part = authority_and_rest
         .rsplit_once('@')
         .map_or(authority_and_rest, |(_, host)| host);

@@ -9,6 +9,55 @@ use crate::{
     ProtocolPredicate, RuleAction, RuleParseError, RuleSetEntry,
 };
 
+/// Built-in Surge `RULE-SET,LAN` entries covering loopback, RFC 1918, RFC 6598 CGNAT, link-local,
+/// multicast, and `.local` / `home.arpa` hostnames (excluding `198.18.0.0/15` Fake-IPs).
+const BUILTIN_RULESET_LAN: &str = "\
+DOMAIN,localhost
+DOMAIN-SUFFIX,local
+DOMAIN-SUFFIX,home.arpa
+IP-CIDR,127.0.0.0/8,no-resolve
+IP-CIDR,10.0.0.0/8,no-resolve
+IP-CIDR,100.64.0.0/10,no-resolve
+IP-CIDR,169.254.0.0/16,no-resolve
+IP-CIDR,172.16.0.0/12,no-resolve
+IP-CIDR,192.168.0.0/16,no-resolve
+IP-CIDR,224.0.0.0/4,no-resolve
+IP-CIDR,255.255.255.255/32,no-resolve
+IP-CIDR6,::1/128,no-resolve
+IP-CIDR6,fc00::/7,no-resolve
+IP-CIDR6,fe80::/10,no-resolve
+IP-CIDR6,ff00::/8,no-resolve
+";
+
+/// Built-in Surge `RULE-SET,SYSTEM` entries covering macOS network/time/push/captive daemons.
+const BUILTIN_RULESET_SYSTEM: &str = "\
+PROCESS-NAME,mDNSResponder
+PROCESS-NAME,apsd
+PROCESS-NAME,netbiosd
+PROCESS-NAME,timed
+PROCESS-NAME,configd
+PROCESS-NAME,SystemUIServer
+PROCESS-NAME,sharingd
+PROCESS-NAME,rapportd
+PROCESS-NAME,WiFiAgent
+PROCESS-NAME,airportd
+DOMAIN,captive.apple.com
+DOMAIN,time.apple.com
+DOMAIN-SUFFIX,push.apple.com
+";
+
+/// Returns the static payload for Surge's built-in `LAN` and `SYSTEM` `RULE-SET` keywords.
+#[must_use]
+pub fn builtin_rule_set_text(name: &str) -> Option<&'static str> {
+    if name.trim().eq_ignore_ascii_case("LAN") {
+        Some(BUILTIN_RULESET_LAN)
+    } else if name.trim().eq_ignore_ascii_case("SYSTEM") {
+        Some(BUILTIN_RULESET_SYSTEM)
+    } else {
+        None
+    }
+}
+
 /// Maximum logical combinator (`AND`/`OR`/`NOT`) nesting depth allowed during parsing to prevent
 /// stack overflow on crafted or untrusted remote `RULE-SET` payloads.
 pub const MAX_RULE_NESTING_DEPTH: usize = 32;
@@ -114,7 +163,10 @@ pub fn parse_rule_set(
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-        let line = strip_inline_comment(raw_line).trim();
+        let Some(cleaned) = filter_and_strip_platform_tag(raw_line) else {
+            continue;
+        };
+        let line = strip_inline_comment(&cleaned).trim();
         if line.is_empty() {
             continue;
         }
@@ -133,7 +185,10 @@ pub fn parse_rule_line(
     source_line: u32,
     resources: &RuleResources,
 ) -> Result<ParsedRuleLine, RuleParseError> {
-    let line = strip_inline_comment(raw_line).trim();
+    let Some(cleaned) = filter_and_strip_platform_tag(raw_line) else {
+        return Ok(ParsedRuleLine::Skip);
+    };
+    let line = strip_inline_comment(&cleaned).trim();
     if line.is_empty() {
         return Ok(ParsedRuleLine::Skip);
     }
@@ -192,7 +247,12 @@ pub fn parse_rule_line(
 
     if rule_type == "RULE-SET" {
         let mut warnings = Vec::new();
-        let rules = if let Some(body) = resources.rule_sets.get(operand) {
+        let rules = if let Some(body) = resources
+            .rule_sets
+            .get(operand)
+            .map(String::as_str)
+            .or_else(|| builtin_rule_set_text(operand))
+        {
             let (entries, mut set_warnings) = parse_rule_set(operand, body, no_resolve);
             warnings.append(&mut set_warnings);
             entries
@@ -406,6 +466,16 @@ fn parse_condition(
             }
             Condition::DomainKeyword(clean)
         }
+        "DOMAIN-WILDCARD" => {
+            let clean = trim_domain(operand).to_ascii_lowercase();
+            if clean.is_empty() {
+                return Err(RuleParseError::new(
+                    source_line,
+                    "empty DOMAIN-WILDCARD operand",
+                ));
+            }
+            Condition::DomainWildcard(clean)
+        }
         "DOMAIN-SET" => {
             if operand.is_empty() {
                 return Err(RuleParseError::new(source_line, "empty DOMAIN-SET operand"));
@@ -418,6 +488,24 @@ fn parse_condition(
                 name: Arc::from(operand),
                 matcher,
             }
+        }
+        "RULE-SET" => {
+            if operand.is_empty() {
+                return Err(RuleParseError::new(source_line, "empty RULE-SET operand"));
+            }
+            let sub_conds = match resources
+                .rule_sets
+                .get(operand)
+                .map(String::as_str)
+                .or_else(|| builtin_rule_set_text(operand))
+            {
+                Some(body) => {
+                    let (entries, _warnings) = parse_rule_set(operand, body, no_resolve);
+                    entries.into_iter().map(|e| e.condition).collect()
+                }
+                None => Vec::new(),
+            };
+            Condition::Or(sub_conds)
         }
         "IP-CIDR" | "IP-CIDR6" => {
             let net = IpCidrNet::parse(operand)
@@ -631,6 +719,95 @@ fn split_top_level_commas(input: &str) -> Result<Vec<&str>, String> {
     }
     parts.push(&input[start..]);
     Ok(parts)
+}
+
+/// Strips Surge platform tags (`#!macos-only`, `#!ios-only`, `#!tvos-only`), whether separated by
+/// whitespace or directly attached to an option (`pre-matching#!macos-only`). Returns `None` when
+/// the tag targets a different OS so callers skip compiling the rule on this platform.
+fn filter_and_strip_platform_tag(raw_line: &str) -> Option<String> {
+    let trimmed = raw_line.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(';')
+    {
+        return Some(raw_line.to_owned());
+    }
+
+    let bytes = raw_line.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut prev_ws = false;
+    let mut seen_non_ws = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            prev_ws = false;
+            seen_non_ws = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            prev_ws = false;
+            seen_non_ws = true;
+            i += 1;
+            continue;
+        }
+        if b == b'#' && bytes.get(i + 1) == Some(&b'!') {
+            let rest = &raw_line[i..];
+            let token_end = rest
+                .find(|c: char| c.is_ascii_whitespace() || c == ',')
+                .unwrap_or(rest.len());
+            let token = &rest[..token_end];
+            let target_matches = if token.eq_ignore_ascii_case("#!macos-only") {
+                Some(cfg!(target_os = "macos"))
+            } else if token.eq_ignore_ascii_case("#!ios-only") {
+                Some(cfg!(target_os = "ios"))
+            } else if token.eq_ignore_ascii_case("#!tvos-only") {
+                Some(cfg!(target_os = "tvos"))
+            } else {
+                None
+            };
+            if let Some(matches_os) = target_matches {
+                if !matches_os {
+                    return None;
+                }
+                let before = raw_line[..i].trim_end();
+                let after = &raw_line[i + token_end..];
+                let mut combined = String::with_capacity(before.len() + after.len());
+                combined.push_str(before);
+                combined.push_str(after);
+                return Some(combined);
+            }
+        }
+        // Stop before any earlier unquoted inline comment (` # `, ` ; `, or ` // `) so tags inside
+        // human comments are ignored.
+        if seen_non_ws
+            && prev_ws
+            && (b == b'#' || b == b';' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')))
+        {
+            break;
+        }
+        if b.is_ascii_whitespace() {
+            prev_ws = true;
+        } else {
+            prev_ws = false;
+            seen_non_ws = true;
+        }
+        i += 1;
+    }
+
+    Some(raw_line.to_owned())
 }
 
 fn strip_inline_comment(line: &str) -> &str {

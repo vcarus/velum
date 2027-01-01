@@ -13,13 +13,13 @@ mod smart;
 mod tests;
 
 pub use error::{GroupError, ProbeError};
-pub use probe::{probe_tcp_http, probe_udp_dns};
+pub use probe::{DEFAULT_UDP_PROBE_DOMAIN, probe_tcp_http, probe_udp_dns, probe_udp_dns_domain};
 pub use registry::{
     GroupProbeReport, GroupSnapshot, GroupSpec, MemberProbeOutcome, MemberScoreSnapshot,
     PolicyNode, PolicyRegistry, ProbeTarget,
 };
 pub use select::{SelectGroup, SelectionPersistence};
-pub use smart::{MemberStats, SmartConfig, SmartGroup};
+pub use smart::{MemberStats, SmartConfig, SmartGroup, SmartGroupState, SmartMemberState};
 
 /// Policy group selection mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

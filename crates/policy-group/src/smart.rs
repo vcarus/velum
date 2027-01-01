@@ -139,6 +139,33 @@ impl MemberTelemetry {
     }
 }
 
+/// Exported per-member telemetry snapshot preserved across `SmartGroup` hot reloads.
+#[derive(Debug, Clone)]
+pub struct SmartMemberState {
+    /// Exponentially weighted moving average RTT in milliseconds, if measured.
+    pub ewma_rtt_ms: Option<f64>,
+    /// Most recently observed RTT in milliseconds, if measured.
+    pub last_rtt_ms: Option<u64>,
+    /// Consecutive failures recorded since the last success.
+    pub consecutive_failures: u32,
+    /// Active failure cooldown deadline, if cooling down.
+    pub cooldown_until: Option<Instant>,
+    /// Total successful dials and probes recorded.
+    pub total_successes: u64,
+    /// Total failed dials and probes recorded.
+    pub total_failures: u64,
+}
+
+/// Exported incumbency and member telemetry snapshot of a [`SmartGroup`] used to preserve learned
+/// EWMA scores and cooldowns across `PolicyRegistry` hot reloads (V001).
+#[derive(Debug, Clone, Default)]
+pub struct SmartGroupState {
+    /// Sticky incumbent member name, if set.
+    pub incumbent: Option<Arc<str>>,
+    /// Saved member telemetry keyed by member policy name.
+    pub members: HashMap<String, SmartMemberState>,
+}
+
 struct SmartState {
     incumbent: Option<Arc<str>>,
     telemetry: HashMap<Arc<str>, MemberTelemetry>,
@@ -245,6 +272,54 @@ impl SmartGroup {
         drop(state);
         self.members.store(Arc::new(new_members));
         Ok(())
+    }
+
+    /// Exports current incumbency and per-member EWMA/cooldown telemetry so a rebuilt
+    /// [`SmartGroup`] after a profile hot reload preserves learned scores for surviving members.
+    #[must_use]
+    pub fn export_state(&self) -> SmartGroupState {
+        let state = self.lock_state();
+        let members = state
+            .telemetry
+            .iter()
+            .map(|(name, tel)| {
+                (
+                    name.to_string(),
+                    SmartMemberState {
+                        ewma_rtt_ms: tel.ewma_rtt_ms,
+                        last_rtt_ms: tel.last_rtt_ms,
+                        consecutive_failures: tel.consecutive_failures,
+                        cooldown_until: tel.cooldown_until,
+                        total_successes: tel.total_successes,
+                        total_failures: tel.total_failures,
+                    },
+                )
+            })
+            .collect();
+        SmartGroupState {
+            incumbent: state.incumbent.clone(),
+            members,
+        }
+    }
+
+    /// Restores previously exported EWMA/cooldown telemetry and incumbency for surviving members.
+    pub fn import_state(&self, saved: &SmartGroupState) {
+        let mut state = self.lock_state();
+        for (name, tel) in &mut state.telemetry {
+            if let Some(prev) = saved.members.get(name.as_ref()) {
+                tel.ewma_rtt_ms = prev.ewma_rtt_ms;
+                tel.last_rtt_ms = prev.last_rtt_ms;
+                tel.consecutive_failures = prev.consecutive_failures;
+                tel.cooldown_until = prev.cooldown_until;
+                tel.total_successes = prev.total_successes;
+                tel.total_failures = prev.total_failures;
+            }
+        }
+        if let Some(prev_inc) = &saved.incumbent
+            && state.telemetry.contains_key(prev_inc)
+        {
+            state.incumbent = Some(Arc::clone(prev_inc));
+        }
     }
 
     /// Records a measured handshake or probe RTT for `member_name` and clears any active failure

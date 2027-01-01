@@ -1232,59 +1232,72 @@ private struct RulesAndResourcesTab: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
+                    let editableIndices = rules.indices.filter { !rules[$0].isModuleRule }
                     Text("[Rule] Entries (\(rules.count))")
                         .font(.headline)
 
-                    ForEach(Array(rules.enumerated()), id: \.offset) { idx, rule in
+                    ForEach(Array(rules.enumerated()), id: \.element.id) { idx, rule in
                         HStack(spacing: 8) {
-                            Toggle(
-                                "",
-                                isOn: Binding(
-                                    get: { rule.enabled },
-                                    set: { enabled in
-                                        Task {
-                                            await store.setRuleEnabled(rule, enabled: enabled)
+                            if let modName = rule.sourceModule {
+                                CapabilityChip("Module: \(modName)", tint: .indigo)
+
+                                Text(rule.renderedRuleLine)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+
+                                Spacer()
+                            } else {
+                                let editablePos = editableIndices.firstIndex(of: idx)
+                                Toggle(
+                                    "",
+                                    isOn: Binding(
+                                        get: { rule.enabled },
+                                        set: { enabled in
+                                            Task {
+                                                await store.setRuleEnabled(rule, enabled: enabled)
+                                            }
                                         }
-                                    }
+                                    )
                                 )
-                            )
-                            .labelsHidden()
+                                .labelsHidden()
 
-                            Text("#\(rule.cstIndex)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .frame(width: 32, alignment: .trailing)
+                                Text("#\(rule.cstIndex)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 32, alignment: .trailing)
 
-                            Text(rule.renderedRuleLine)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(rule.enabled ? .primary : .secondary)
-                                .strikethrough(!rule.enabled)
-                                .lineLimit(1)
+                                Text(rule.renderedRuleLine)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(rule.enabled ? .primary : .secondary)
+                                    .strikethrough(!rule.enabled)
+                                    .lineLimit(1)
 
-                            Spacer()
+                                Spacer()
 
-                            Button {
-                                reorderRule(rules: rules, index: idx, delta: -1)
-                            } label: {
-                                Image(systemName: "arrow.up")
+                                Button {
+                                    reorderRule(index: idx, delta: -1)
+                                } label: {
+                                    Image(systemName: "arrow.up")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled((editablePos ?? 0) == 0)
+
+                                Button {
+                                    reorderRule(index: idx, delta: 1)
+                                } label: {
+                                    Image(systemName: "arrow.down")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled((editablePos ?? editableIndices.count) >= editableIndices.count - 1)
+
+                                Button(role: .destructive) {
+                                    Task { await store.removeRule(rule) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
                             }
-                            .buttonStyle(.borderless)
-                            .disabled(idx == 0)
-
-                            Button {
-                                reorderRule(rules: rules, index: idx, delta: 1)
-                            } label: {
-                                Image(systemName: "arrow.down")
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(idx >= rules.count - 1)
-
-                            Button(role: .destructive) {
-                                Task { await store.removeRule(rule) }
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
@@ -1384,8 +1397,7 @@ private struct RulesAndResourcesTab: View {
         }
     }
 
-    private func reorderRule(rules: [ParsedRuleLine], index: Int, delta: Int) {
-        guard rules.indices.contains(index), rules.indices.contains(index + delta) else { return }
+    private func reorderRule(index: Int, delta: Int) {
         Task {
             await store.reorderCompiledRule(at: index, delta: delta)
         }

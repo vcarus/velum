@@ -712,6 +712,7 @@ async fn policy_registry_resolves_dag_detects_cycles_and_probes_group() {
                 hidden: false,
                 test_url: None,
                 test_udp: None,
+                test_udp_domain: None,
             },
             GroupSpec {
                 name: "G2".into(),
@@ -722,6 +723,7 @@ async fn policy_registry_resolves_dag_detects_cycles_and_probes_group() {
                 hidden: false,
                 test_url: None,
                 test_udp: None,
+                test_udp_domain: None,
             },
         ],
         &BTreeMap::new(),
@@ -747,6 +749,7 @@ async fn policy_registry_resolves_dag_detects_cycles_and_probes_group() {
                 hidden: false,
                 test_url: Some("http://example.com/generate_204".into()),
                 test_udp: None,
+                test_udp_domain: None,
             },
             GroupSpec {
                 name: "AllNodes".into(),
@@ -757,6 +760,7 @@ async fn policy_registry_resolves_dag_detects_cycles_and_probes_group() {
                 hidden: true,
                 test_url: None,
                 test_udp: None,
+                test_udp_domain: None,
             },
             GroupSpec {
                 name: "Main".into(),
@@ -767,6 +771,7 @@ async fn policy_registry_resolves_dag_detects_cycles_and_probes_group() {
                 hidden: false,
                 test_url: None,
                 test_udp: None,
+                test_udp_domain: None,
             },
         ],
         &persisted,
@@ -1245,4 +1250,100 @@ async fn model_check_smart_group_preconnect_failover_vs_postconnect_non_replay()
     let stats = cool_group.stats();
     assert_eq!(stats[1].consecutive_failures, 0);
     assert!(!stats[1].in_cooldown);
+}
+
+#[tokio::test]
+async fn probe_udp_dns_domain_sends_custom_qname_and_smart_state_persists_across_reload() {
+    let custom_wire = crate::probe::build_udp_dns_query(0x1234, Some("probe.custom.test."));
+    assert!(
+        custom_wire
+            .windows(b"\x05probe\x06custom\x04test\x00".len())
+            .any(|w| w == b"\x05probe\x06custom\x04test\x00")
+    );
+    let fallback_wire = crate::probe::build_udp_dns_query(0x1234, Some("bad..domain"));
+    assert!(
+        fallback_wire
+            .windows(b"\x07example\x03com\x00".len())
+            .any(|w| w == b"\x07example\x03com\x00")
+    );
+
+    // Export and import SmartGroup telemetry across rebuilt PolicyRegistry instances.
+    let fast = MockDialer::new(
+        "Fast",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+    let slow = MockDialer::new(
+        "Slow",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+    let added = MockDialer::new(
+        "Added",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+
+    let reg1 = PolicyRegistry::build(
+        dialers(&[&fast, &slow]),
+        vec![GroupSpec {
+            name: "SMART".into(),
+            kind: GroupKind::Smart,
+            members: vec!["Slow".into(), "Fast".into()],
+            include_other_groups: Vec::new(),
+            smart_config: Some(SmartConfig::default()),
+            hidden: false,
+            test_url: None,
+            test_udp: None,
+            test_udp_domain: None,
+        }],
+        &BTreeMap::new(),
+    )
+    .expect("reg1");
+
+    let smart1 = reg1.get_smart("SMART").expect("smart1");
+    smart1.record_probe_rtt("Fast", Duration::from_millis(25));
+    smart1.record_probe_rtt("Slow", Duration::from_millis(250));
+    smart1.record_failure("Slow");
+    let exported = reg1.export_smart_states();
+
+    let reg2 = PolicyRegistry::build(
+        dialers(&[&fast, &slow, &added]),
+        vec![GroupSpec {
+            name: "SMART".into(),
+            kind: GroupKind::Smart,
+            members: vec!["Slow".into(), "Fast".into(), "Added".into()],
+            include_other_groups: Vec::new(),
+            smart_config: Some(SmartConfig::default()),
+            hidden: false,
+            test_url: None,
+            test_udp: None,
+            test_udp_domain: None,
+        }],
+        &BTreeMap::new(),
+    )
+    .expect("reg2");
+    reg2.import_smart_states(&exported);
+
+    let snap2 = reg2.group_snapshot("SMART").expect("snap2");
+    assert_eq!(snap2.selected.as_ref(), "Fast");
+    let fast_stat = snap2
+        .members
+        .iter()
+        .find(|m| m.name.as_ref() == "Fast")
+        .expect("Fast stat");
+    assert_eq!(fast_stat.last_rtt_ms, Some(25));
+    let slow_stat = snap2
+        .members
+        .iter()
+        .find(|m| m.name.as_ref() == "Slow")
+        .expect("Slow stat");
+    assert_eq!(slow_stat.consecutive_failures, 1);
+    assert!(slow_stat.in_cooldown);
 }

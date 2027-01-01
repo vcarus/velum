@@ -11,6 +11,7 @@ use velum_helper::{HelperCli, HelperDaemon, MacOsSystemBackend};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    raise_nofile_rlimit(16_384);
     let cli = HelperCli::parse();
     let _ = tracing_subscriber::fmt()
         .with_target(true)
@@ -31,4 +32,19 @@ async fn main() -> Result<()> {
     let backend = Arc::new(MacOsSystemBackend::new());
     let daemon = HelperDaemon::start(config, backend).await?;
     daemon.run_until_signal().await
+}
+
+fn raise_nofile_rlimit(desired: u64) {
+    let current = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    let target = match current.maximum {
+        Some(max) => desired.min(max),
+        None => desired,
+    };
+    if current.current.is_none_or(|cur| cur < target) {
+        let updated = rustix::process::Rlimit {
+            current: Some(target),
+            maximum: current.maximum,
+        };
+        let _ = rustix::process::setrlimit(rustix::process::Resource::Nofile, updated);
+    }
 }

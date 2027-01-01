@@ -8,6 +8,7 @@ pub mod cli;
 pub mod control;
 pub mod dns_builder;
 pub mod engine;
+pub mod modules;
 pub mod resources;
 pub mod tun_bridge;
 

@@ -17,8 +17,8 @@ mod tests;
 pub use engine::{Phase1Result, RouterEngine, RouterSnapshot};
 pub use mmdb::{EmptyGeoAsn, GeoAsnLookup, MaxMindGeoAsn, MmdbReader, StaticGeoAsnMap};
 pub use parser::{
-    MAX_RULE_NESTING_DEPTH, ParsedRuleLine, RuleResources, parse_domain_set, parse_rule_line,
-    parse_rule_set, parse_rules_text,
+    MAX_RULE_NESTING_DEPTH, ParsedRuleLine, RuleResources, builtin_rule_set_text, parse_domain_set,
+    parse_rule_line, parse_rule_set, parse_rules_text,
 };
 pub use rule::{CompiledRule, CompiledRuleKind, Condition, RuleSetEntry};
 pub use trie::DomainTrie;

@@ -410,6 +410,10 @@ pub enum ProtocolPredicate {
     Https,
     /// QUIC traffic (UDP detected via `SniffQuicSni` or UDP targeting port 443).
     Quic,
+    /// Local Telegram MTProto proxy inbound (`InboundSource::MtProto`).
+    MtProto,
+    /// Local SOCKS5 proxy inbound (`InboundSource::Socks5`).
+    Socks5,
 }
 
 impl ProtocolPredicate {
@@ -421,6 +425,8 @@ impl ProtocolPredicate {
             "HTTP" => Ok(Self::Http),
             "HTTPS" => Ok(Self::Https),
             "QUIC" => Ok(Self::Quic),
+            "MTPROTO" => Ok(Self::MtProto),
+            "SOCKS5" | "SOCKS" => Ok(Self::Socks5),
             other => Err(RuleParseError::new(
                 0,
                 format!("unsupported PROTOCOL value '{other}'"),
@@ -449,6 +455,8 @@ impl ProtocolPredicate {
                     && (meta.domain_source == Some(DomainSource::SniffQuicSni)
                         || meta.target.port == 443)
             }
+            Self::MtProto => matches!(meta.inbound, InboundSource::MtProto { .. }),
+            Self::Socks5 => meta.inbound == InboundSource::Socks5,
         }
     }
 }

@@ -736,3 +736,73 @@ async fn http11_framing_hardening_rejects_smuggling_signed_cl_unknown_te_and_ove
 
     let _ = shutdown.send(());
 }
+
+#[tokio::test]
+async fn resource_fetcher_sends_surge_user_agent_and_validates_override() {
+    let seen_ua = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_ua_srv = Arc::clone(&seen_ua);
+    let (addr, shutdown) = spawn_http_server(move |req| {
+        if let Some(ua) = req.headers.get("user-agent") {
+            seen_ua_srv.lock().expect("lock").push(ua.clone());
+        }
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
+    })
+    .await;
+
+    let dialer = LoopbackDialer::direct();
+    let default_fetcher = ResourceFetcher::new()
+        .expect("default fetcher")
+        .with_allow_loopback_http(true);
+    let url = format!("http://127.0.0.1:{}/sub", addr.port());
+    let _ = default_fetcher
+        .fetch(&url, None, &dialer)
+        .await
+        .expect("default fetch ok");
+
+    let custom_fetcher = default_fetcher
+        .clone()
+        .with_user_agent("CustomAgent/2.0")
+        .expect("valid ua");
+    let _ = custom_fetcher
+        .fetch(&url, None, &dialer)
+        .await
+        .expect("custom fetch ok");
+
+    assert!(
+        default_fetcher
+            .clone()
+            .with_user_agent("Bad\r\nInjected: 1")
+            .is_err()
+    );
+    assert!(default_fetcher.with_user_agent("   ").is_err());
+
+    let recorded = seen_ua.lock().expect("lock").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            crate::DEFAULT_USER_AGENT.to_owned(),
+            "CustomAgent/2.0".to_owned(),
+        ]
+    );
+    let _ = shutdown.send(());
+
+    // [H2] Error messages redact query/path tokens including slashless `?token=secret`.
+    let bad_scheme = crate::ParsedUrl::parse("ftp://sub.example.com?token=topsecret123")
+        .expect_err("ftp rejected")
+        .to_string();
+    assert!(!bad_scheme.contains("topsecret123"), "leaked: {bad_scheme}");
+    assert!(bad_scheme.contains("ftp://sub.example.com/[REDACTED]"));
+
+    let https_url =
+        crate::ParsedUrl::parse("https://sub.example.com?token=topsecret123").expect("parse");
+    let downgrade_err = https_url
+        .resolve_redirect("http://sub.example.com?token=redirectsecret456")
+        .expect_err("downgrade rejected")
+        .to_string();
+    assert!(
+        !downgrade_err.contains("topsecret123") && !downgrade_err.contains("redirectsecret456"),
+        "leaked: {downgrade_err}"
+    );
+    assert!(downgrade_err.contains("https://sub.example.com/[REDACTED]"));
+    assert!(downgrade_err.contains("http://sub.example.com/[REDACTED]"));
+}

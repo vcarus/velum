@@ -215,6 +215,31 @@ impl ControlHandler for MockControlHandler {
                         etag: Some("\"v1\"".to_owned()),
                     }])
                 }
+                ControlRequest::ListModules => ControlResponse::Modules {
+                    modules: Vec::new(),
+                },
+                ControlRequest::SetModuleEnabled { .. } | ControlRequest::RemoveModule { .. } => {
+                    ControlResponse::Ok
+                }
+                ControlRequest::InstallModule { id, enabled, .. } => {
+                    ControlResponse::ModuleInstalled {
+                        module: crate::ModuleView {
+                            id: id.unwrap_or_else(|| "mod".to_owned()),
+                            name: "Test Module".to_owned(),
+                            description: None,
+                            enabled,
+                            url_redacted: None,
+                            arguments: BTreeMap::new(),
+                            updated_unix_secs: Some(1_700_000_000),
+                            applied: enabled,
+                            skipped_reason: None,
+                            general_keys_applied: 0,
+                            hosts_added: 0,
+                            rules_added: 0,
+                            ignored_sections: Vec::new(),
+                        },
+                    }
+                }
                 ControlRequest::DryRunRule { host, .. } => {
                     ControlResponse::DryRunRule(DryRunRuleResult {
                         action: "SMART".to_owned(),
@@ -658,6 +683,34 @@ fn redacted_log_buffer_scrubs_secrets_and_enforces_2048_cap() {
     assert_eq!(
         redact_url_token("https://user:pass@example.net:8443/sub?token=abc"),
         "https://example.net:8443/[REDACTED]"
+    );
+    assert_eq!(
+        redact_url_token("https://sub.example.com?token=secret"),
+        "https://sub.example.com/[REDACTED]"
+    );
+    assert_eq!(
+        redact_url_token("https://sub.example.com#frag-secret"),
+        "https://sub.example.com/[REDACTED]"
+    );
+
+    // Multi-address http-listen / socks5-listen are joined cleanly in GeneralView.
+    let multi_conf = "\
+[General]
+http-listen = 127.0.0.1:6152, 127.0.0.1:6153
+socks5-listen = 127.0.0.1:1080, 127.0.0.1:1089
+";
+    let multi_compiled = ProfileDocument::parse(multi_conf)
+        .expect("parse multi")
+        .compile()
+        .expect("compile multi");
+    let multi_view = ProfileView::from_profile(&multi_compiled);
+    assert_eq!(
+        multi_view.general.http_listen.as_deref(),
+        Some("127.0.0.1:6152, 127.0.0.1:6153")
+    );
+    assert_eq!(
+        multi_view.general.socks5_listen.as_deref(),
+        Some("127.0.0.1:1080, 127.0.0.1:1089")
     );
 
     let buf = RedactedLogBuffer::new();

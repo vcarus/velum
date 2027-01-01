@@ -26,8 +26,9 @@ pub use mtproto::{
     handle_mtproto_stream, serve_mtproto_listener, verify_fake_tls_client_hello,
 };
 pub use pipeline::{
-    BlockQuicMode, EstablishedTcpFlow, EstablishedUdpFlow, InboundRouter, PolicyLookup,
-    ProcessLookupFn, RouteError, RouterConfig, is_peer_allowed, relay_bidirectional,
+    BlockQuicMode, EstablishedTcpFlow, EstablishedUdpFlow, InboundRouter, LocalHostOverrides,
+    PolicyLookup, ProcessLookupFn, ProxyHostTarget, RouteError, RouterConfig, is_peer_allowed,
+    relay_bidirectional,
 };
 pub use socks5::{
     MAX_SOCKS5_UDP_FLOWS, decode_socks5_udp_frame, encode_socks5_udp_header, handle_socks5_io,
