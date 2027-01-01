@@ -1137,9 +1137,14 @@ async fn cmd_module(action: ModuleCommand, socket: &Path, json: bool) -> Result<
             id,
             disabled,
         } => {
-            let is_url = source.len() >= 8
-                && (source[..8].eq_ignore_ascii_case("https://")
-                    || source[..7].eq_ignore_ascii_case("http://"));
+            let is_url = (source.len() > 8
+                && source
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+                || (source.len() > 7
+                    && source
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("http://")));
             let (derived_id, content, url) = if is_url {
                 (id, None, Some(source))
             } else {
@@ -1530,7 +1535,10 @@ fn parse_surge_cli_module_list(output: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw_line in output.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.len() > 4 && trimmed[..4].eq_ignore_ascii_case("[on]") {
+        if trimmed.len() > 4
+            && let Some(prefix) = trimmed.get(..4)
+            && prefix.eq_ignore_ascii_case("[on]")
+        {
             let name = trimmed[4..].trim();
             if !name.is_empty() {
                 out.push(name.to_owned());

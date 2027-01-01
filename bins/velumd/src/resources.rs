@@ -456,7 +456,10 @@ pub fn parse_subscription_proxies(
             continue;
         }
 
-        let parsed = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("ss://") {
+        let parsed = if trimmed
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ss://"))
+        {
             parse_ss_uri_line(trimmed, line_no)
         } else {
             match compile_proxy_line(trimmed) {
@@ -510,7 +513,7 @@ fn maybe_decode_base64_subscription(raw: &str) -> Option<String> {
             continue;
         }
         if (l.starts_with('[') && l.ends_with(']'))
-            || (l.len() >= 5 && l[..5].eq_ignore_ascii_case("ss://"))
+            || l.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ss://"))
         {
             return None;
         }
@@ -536,7 +539,7 @@ fn maybe_decode_base64_subscription(raw: &str) -> Option<String> {
     let text = String::from_utf8(decoded).ok()?;
     let looks_like_subscription = text.lines().any(|line| {
         let l = line.trim();
-        (l.len() >= 5 && l[..5].eq_ignore_ascii_case("ss://"))
+        l.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ss://"))
             || (l.starts_with('[') && l.ends_with(']'))
             || l.split_once('=').is_some_and(|(_, rhs)| rhs.contains(','))
     });
@@ -726,9 +729,14 @@ fn collect_expr_resources(
 #[must_use]
 pub fn is_http_url(locator: &str) -> bool {
     let trimmed = locator.trim();
-    trimmed.len() >= 8
-        && (trimmed[..7].eq_ignore_ascii_case("http://")
-            || trimmed[..8].eq_ignore_ascii_case("https://"))
+    (trimmed.len() > 7
+        && trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://")))
+        || (trimmed.len() > 8
+            && trimmed
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://")))
 }
 
 fn resolve_local_resource_path(locator: &str, profile_dir: &Path) -> PathBuf {
@@ -849,5 +857,16 @@ JP-01 = ss, 198.51.100.4, 443, encrypt-method=chacha20-ietf-poly1305, password=p
         let edge_parsed = parse_subscription_proxies(&edge_list, None);
         assert_eq!(edge_parsed.len(), 1);
         assert_eq!(edge_parsed[0].name, "PctEncoded");
+
+        // Multi-byte UTF-8 flag emojis at byte offsets 4..8 must never panic char-boundary checks.
+        let emoji_payload = "\
+🇭🇰 HK01 Alpha = ss, 198.51.100.40, 443, encrypt-method=aes-256-gcm, password=pw1, udp-relay=true
+🇹🇼 TW01 Beta = ss, 198.51.100.41, 443, encrypt-method=aes-256-gcm, password=pw2, udp-relay=true
+";
+        let emoji_parsed = parse_subscription_proxies(emoji_payload, Some("HK"));
+        assert_eq!(emoji_parsed.len(), 1);
+        assert_eq!(emoji_parsed[0].name, "🇭🇰 HK01 Alpha");
+        assert!(!is_http_url("🇭🇰/local-ruleset.conf"));
+        assert!(is_http_url("https://example.com/list.conf"));
     }
 }

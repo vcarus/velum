@@ -460,11 +460,9 @@ fn is_hop_by_hop_header(name: &str, connection_tokens: &[String]) -> bool {
 }
 
 fn strip_http_scheme_prefix(s: &str) -> Option<&str> {
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://") {
-        Some(&s[7..])
-    } else {
-        None
-    }
+    s.get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("http://"))
+        .map(|_| &s[7..])
 }
 
 fn is_valid_authority_host(host: &str) -> bool {
