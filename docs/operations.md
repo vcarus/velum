@@ -100,6 +100,7 @@ Administrators can always recover networking even when `velumd` is stopped by ru
 | `captive-bypass` | `[--seconds <1..=300>]` | Suspends `pf` rule 7 for `1..=300` seconds (default `300`) so captive-portal login pages can complete before automatic rearming. |
 | `enhanced-mode` | `<status \| on \| off>` | Queries, enables, or disables Enhanced Mode (`utun` + Fake-IP + `pf` `com.velum`), persisting desired state across `launchd` restarts. |
 | `system-proxy` | `<status \| on \| off>` | Queries, enables, or disables macOS system HTTP/SOCKS5 proxy settings via `velumd`. |
+| `mode` | `[rule \| global \| direct]` `[--policy <NAME>]` | Queries or switches the global outbound routing mode (`rule`, `global`, or `direct`) and optional global target policy. |
 | `update-resources` | `[--name <NAME>]` | Refreshes external `RULE-SET`, `DOMAIN-SET`, `policy-path` subscriptions, remote `.sgmodule` files, and `Country.mmdb` in `ETag` disk cache. |
 | `module` | `<list \| add <PATH\|URL> \| enable <ID> \| disable <ID> \| remove <ID>>` | Manages runtime `.sgmodule` overlays stored outside `default.conf` without modifying base CST rule slots. |
 | `rule` | `<temp {list\|add\|remove\|clear} \| explain <HOST> <PORT> \| stats [--reset]>` | Manages ephemeral in-memory override rules, explains rule evaluation with skipped near-misses, and inspects per-rule hit counters. |

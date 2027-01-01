@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use arc_swap::{ArcSwap, Guard};
-use velum_core_types::{DnsResolveError, DnsResolver, DnsTier, SessionMeta, TargetHost};
+use velum_core_types::{
+    DnsResolveError, DnsResolver, DnsTier, OutboundMode, SessionMeta, TargetHost,
+};
 
 use crate::rule::{CondEval, EvalCtx};
 use crate::{
@@ -858,18 +860,63 @@ fn elapsed_micros(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
+/// Atomic routing mode state stored inside [`RouterEngine`] so mode switches apply immediately
+/// without recompiling the rule snapshot (V001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoutingModeState {
+    mode: OutboundMode,
+    global_policy: Arc<str>,
+}
+
+/// Returns `true` when `host` targets loopback (`127.0.0.0/8`, `::1`, `localhost`) or link-local
+/// space (`169.254.0.0/16`, `fe80::/10`) so `OutboundMode::Global` never loops local IPC.
+fn is_loopback_or_link_local(host: &TargetHost) -> bool {
+    match host {
+        TargetHost::Ip(ip) => match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xffc0) == 0xfe80,
+        },
+        TargetHost::Domain(domain) => domain
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("localhost"),
+    }
+}
+
 /// Lock-free hot-reloadable router wrapping [`RouterSnapshot`] inside [`ArcSwap`] (V001).
 pub struct RouterEngine {
     current: ArcSwap<RouterSnapshot>,
+    mode_state: ArcSwap<RoutingModeState>,
 }
 
 impl RouterEngine {
-    /// Creates a new [`RouterEngine`] initialized with `snapshot`.
+    /// Creates a new [`RouterEngine`] initialized with `snapshot` in [`OutboundMode::Rule`].
     #[must_use]
     pub fn new(snapshot: Arc<RouterSnapshot>) -> Self {
         Self {
             current: ArcSwap::from(snapshot),
+            mode_state: ArcSwap::from_pointee(RoutingModeState {
+                mode: OutboundMode::Rule,
+                global_policy: Arc::from("DIRECT"),
+            }),
         }
+    }
+
+    /// Atomically updates the active [`OutboundMode`] and optionally replaces the target policy
+    /// used when `mode` is [`OutboundMode::Global`].
+    pub fn set_routing_mode(&self, mode: OutboundMode, global_policy: Option<Arc<str>>) {
+        let next_policy =
+            global_policy.unwrap_or_else(|| Arc::clone(&self.mode_state.load().global_policy));
+        self.mode_state.store(Arc::new(RoutingModeState {
+            mode,
+            global_policy: next_policy,
+        }));
+    }
+
+    /// Returns the currently active [`OutboundMode`] and configured `global_policy` target name.
+    #[must_use]
+    pub fn routing_mode(&self) -> (OutboundMode, Arc<str>) {
+        let state = self.mode_state.load();
+        (state.mode, Arc::clone(&state.global_policy))
     }
 
     /// Loads a lock-free guard to the currently active [`RouterSnapshot`].
@@ -889,19 +936,26 @@ impl RouterEngine {
         self.current.swap(new_snapshot)
     }
 
-    /// Evaluates DNS-time `pre-matching` `REJECT` rules against the active snapshot.
+    /// Evaluates DNS-time `pre-matching` `REJECT` rules against the active snapshot when in
+    /// [`OutboundMode::Rule`]; returns `None` in `Direct` and `Global` modes.
     #[must_use]
     pub fn evaluate_dns_pre_match(&self, domain: &str) -> Option<RuleDecision> {
+        if self.mode_state.load().mode != OutboundMode::Rule {
+            return None;
+        }
         self.load().evaluate_dns_pre_match(domain)
     }
 
-    /// Runs Phase 1 evaluation against the active snapshot.
+    /// Runs Phase 1 evaluation against the active routing mode and snapshot.
     #[must_use]
     pub fn evaluate_phase1(&self, meta: &SessionMeta, inbound_port: Option<u16>) -> Phase1Result {
+        if let Some(decision) = self.override_decision(meta, Instant::now()) {
+            return Phase1Result::Decided(decision);
+        }
         self.load().evaluate_phase1(meta, inbound_port)
     }
 
-    /// Runs Phase 2 evaluation against the active snapshot.
+    /// Runs Phase 2 evaluation against the active routing mode and snapshot.
     #[must_use]
     pub fn evaluate_phase2(
         &self,
@@ -910,6 +964,9 @@ impl RouterEngine {
         resume_index: usize,
         dns_result: Result<&[IpAddr], &DnsResolveError>,
     ) -> RuleDecision {
+        if let Some(decision) = self.override_decision(meta, Instant::now()) {
+            return decision;
+        }
         self.load()
             .evaluate_phase2(meta, inbound_port, resume_index, dns_result)
     }
@@ -921,6 +978,9 @@ impl RouterEngine {
         inbound_port: Option<u16>,
         dns: &dyn DnsResolver,
     ) -> RuleDecision {
+        if let Some(decision) = self.override_decision(meta, Instant::now()) {
+            return decision;
+        }
         // Pin one Arc<RouterSnapshot> across the async await so hot reloads never shift indices.
         let snapshot = self.load_full();
         snapshot.evaluate(meta, inbound_port, dns).await
@@ -933,7 +993,48 @@ impl RouterEngine {
         inbound_port: Option<u16>,
         dns: &dyn DnsResolver,
     ) -> RuleDecision {
+        if let Some(decision) = self.override_decision(meta, Instant::now()) {
+            return decision;
+        }
         let snapshot = self.load_full();
         snapshot.evaluate_readonly(meta, inbound_port, dns).await
+    }
+
+    fn override_decision(&self, meta: &SessionMeta, started: Instant) -> Option<RuleDecision> {
+        let state = self.mode_state.load();
+        match state.mode {
+            OutboundMode::Rule => None,
+            OutboundMode::Direct => Some(RuleDecision {
+                action: RuleAction::Direct,
+                attribution: RuleAttribution {
+                    rule_index: usize::MAX,
+                    source_line: 0,
+                    rule_summary: Arc::from("OUTBOUND-MODE,DIRECT"),
+                    rule_set_name: None,
+                    rule_set_line: None,
+                    eval_micros: elapsed_micros(started),
+                },
+                resolved_ip: meta.target.host.as_ip(),
+            }),
+            OutboundMode::Global => {
+                let action = if is_loopback_or_link_local(&meta.target.host) {
+                    RuleAction::Direct
+                } else {
+                    RuleAction::from_policy_name(&state.global_policy)
+                };
+                Some(RuleDecision {
+                    action,
+                    attribution: RuleAttribution {
+                        rule_index: usize::MAX,
+                        source_line: 0,
+                        rule_summary: Arc::from("OUTBOUND-MODE,GLOBAL"),
+                        rule_set_name: None,
+                        rule_set_line: None,
+                        eval_micros: elapsed_micros(started),
+                    },
+                    resolved_ip: meta.target.host.as_ip(),
+                })
+            }
+        }
     }
 }

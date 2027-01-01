@@ -31,3 +31,4 @@ pub use types::{
     CompileWarning, IpCidrNet, PortRange, PortSpec, ProtocolPredicate, RuleAction, RuleAttribution,
     RuleDecision, RuleParseError,
 };
+pub use velum_core_types::OutboundMode;

@@ -615,6 +615,7 @@ pub(crate) struct DaemonState {
     pub selection_persistence: SelectionPersistence,
     pub iface_monitor: Arc<PhysicalInterfaceMonitor>,
     pub router_engine: Arc<RouterEngine>,
+    pub explicit_global_policy: RwLock<Option<String>>,
     pub dns_resolver: Arc<SwappableDnsResolver>,
     pub tier1_upstream: RwLock<Option<Arc<dyn DnsUpstream>>>,
     pub tier2_upstream: RwLock<Option<Arc<dyn DnsUpstream>>>,
@@ -767,6 +768,26 @@ impl DaemonState {
         // Swap RouterEngine and PolicyLookup atomically.
         self.router_engine.swap(Arc::new(new_rule_snapshot));
         self.policy_lookup.swap(policy_snapshot);
+
+        // Preserve any explicit global target that still exists in the reloaded profile; otherwise
+        // pick a smart default so Global mode routes immediately without manual setup.
+        let (cur_mode, _) = self.router_engine.routing_mode();
+        let next_global_policy = {
+            let mut explicit = self
+                .explicit_global_policy
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(chosen) = explicit.as_deref()
+                && policy_registry.get(chosen).is_some()
+            {
+                chosen.to_owned()
+            } else {
+                *explicit = None;
+                pick_default_global_policy(&profile)
+            }
+        };
+        self.router_engine
+            .set_routing_mode(cur_mode, Some(Arc::from(next_global_policy)));
 
         // Close any replaced or removed bauta and masque outbounds so old QUIC endpoints do not
         // leak across reloads.
@@ -2241,6 +2262,7 @@ impl VelumRuntime {
             selection_persistence,
             iface_monitor,
             router_engine,
+            explicit_global_policy: RwLock::new(None),
             dns_resolver,
             tier1_upstream: RwLock::new(None),
             tier2_upstream: RwLock::new(None),
@@ -4081,6 +4103,49 @@ fn pick_tier2_dns_policy(profile: &VelumProfile) -> Option<String> {
     None
 }
 
+/// Picks the default target policy used when `OutboundMode::Global` is activated without an
+/// explicit user override: prefer a group named `"Proxy"`/`"PROXY"` (case-insensitive), else the
+/// `FINAL` rule's named policy, else the first `[Proxy Group]`, else the first `[Proxy]`, else
+/// `"DIRECT"`.
+pub(crate) fn pick_default_global_policy(profile: &VelumProfile) -> String {
+    if let Some(grp) = profile
+        .proxy_groups
+        .iter()
+        .find(|g| g.name.eq_ignore_ascii_case("proxy"))
+    {
+        return grp.name.clone();
+    }
+    for rule in &profile.rules {
+        if rule.enabled
+            && matches!(
+                rule.expr,
+                velum_config_surge::RuleExpr::Leaf {
+                    kind: velum_config_surge::RuleKind::Final,
+                    ..
+                }
+            )
+            && !rule.policy.eq_ignore_ascii_case("DIRECT")
+            && !rule.policy.eq_ignore_ascii_case("REJECT")
+            && (profile.proxy_group(&rule.policy).is_some()
+                || profile.proxy(&rule.policy).is_some())
+        {
+            return rule.policy.clone();
+        }
+    }
+    if let Some(grp) = profile.proxy_groups.first() {
+        return grp.name.clone();
+    }
+    if let Some(proxy) = profile
+        .proxies
+        .iter()
+        .find(|p| !matches!(p.config, ProxyConfig::BuiltIn(_)))
+        .or_else(|| profile.proxies.first())
+    {
+        return proxy.name.clone();
+    }
+    "DIRECT".to_owned()
+}
+
 fn effective_underlay_ip_pref(pref: CfgIpVersionPref, general_ipv6: bool) -> OutIpVersionPref {
     match pref {
         CfgIpVersionPref::Dual => {
@@ -4283,5 +4348,51 @@ mod tests {
         let bad_underlying = "[Proxy]\n\
             Edge = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret, underlying-proxy=MissingRelay\n";
         assert!(validate_profile_text(bad_underlying).is_err());
+    }
+
+    #[test]
+    fn pick_default_global_policy_follows_priority_order() {
+        let with_proxy_group = "[Proxy]\n\
+            Edge = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret\n\
+            [Proxy Group]\n\
+            Auto = smart, Edge\n\
+            PROXY = select, Auto, Edge\n\
+            [Rule]\n\
+            FINAL,Auto\n";
+        let p1 = ProfileDocument::parse(with_proxy_group)
+            .expect("parse")
+            .compile()
+            .expect("compile");
+        assert_eq!(pick_default_global_policy(&p1), "PROXY");
+
+        let with_final_named = "[Proxy]\n\
+            Edge = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret\n\
+            [Proxy Group]\n\
+            FirstGrp = select, Edge\n\
+            FallbackGrp = smart, Edge\n\
+            [Rule]\n\
+            FINAL,FallbackGrp\n";
+        let p2 = ProfileDocument::parse(with_final_named)
+            .expect("parse")
+            .compile()
+            .expect("compile");
+        assert_eq!(pick_default_global_policy(&p2), "FallbackGrp");
+
+        let with_only_proxy = "[Proxy]\n\
+            Edge = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret\n\
+            [Rule]\n\
+            FINAL,DIRECT\n";
+        let p3 = ProfileDocument::parse(with_only_proxy)
+            .expect("parse")
+            .compile()
+            .expect("compile");
+        assert_eq!(pick_default_global_policy(&p3), "Edge");
+
+        let empty = "[Rule]\nFINAL,DIRECT\n";
+        let p4 = ProfileDocument::parse(empty)
+            .expect("parse")
+            .compile()
+            .expect("compile");
+        assert_eq!(pick_default_global_policy(&p4), "DIRECT");
     }
 }

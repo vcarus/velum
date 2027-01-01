@@ -1,56 +1,148 @@
 #if os(macOS)
+import AppKit
 import SharedUI
 import SwiftUI
 import VelumMac
 
-/// Entry point for `Velum.app` on macOS wiring `MenuBarExtra` and the 6-page `Velum Dashboard`
-/// window (`Cmd+D`) to a shared `@MainActor VelumStore` (V001).
-@main
-struct VelumMacApplication: App {
-    @State private var store: VelumStore
-    @Environment(\.openWindow) private var openWindow
+/// Shared application runtime bridging `VelumAppDelegate` (`NSStatusItem` + `NSMenu`) and the
+/// SwiftUI `Window("Velum", id: "main")` scene (V001).
+@MainActor
+final class VelumAppRuntime {
+    static let shared = VelumAppRuntime()
 
-    init() {
-        // Start polling at launch so boot-time LockdownHold updates the menu bar shield before
-        // the user ever opens the popover (V001).
-        let initialStore = VelumStore()
-        _store = State(initialValue: initialStore)
-        Task { @MainActor in
-            initialStore.startPolling()
-        }
+    let store: VelumStore
+    let navigation: VelumNavigationState
+    var openMainWindowAction: (() -> Void)?
+    private var fallbackWindow: NSWindow?
+
+    private init() {
+        self.store = VelumStore()
+        self.navigation = VelumNavigationState(selectedSection: .activity)
     }
 
-    var body: some Scene {
-        MenuBarExtra("Velum", systemImage: menuBarSymbolName) {
-            MenuBarPopoverView(store: store) {
-                openWindow(id: "dashboard")
-                NSApp.activate(ignoringOtherApps: true)
+    func showMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let existing = NSApp.windows.first(where: {
+            ($0.identifier?.rawValue == "main" || $0.title == "Velum")
+                && ($0.isVisible || $0.isMiniaturized)
+        }) {
+            if existing.isMiniaturized {
+                existing.deminiaturize(nil)
             }
+            existing.makeKeyAndOrderFront(nil)
+            return
         }
-        .menuBarExtraStyle(.window)
+        if let openMainWindowAction {
+            openMainWindowAction()
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if let fallbackWindow {
+            if fallbackWindow.isMiniaturized {
+                fallbackWindow.deminiaturize(nil)
+            }
+            fallbackWindow.makeKeyAndOrderFront(nil)
+            return
+        }
+        let hosting = NSHostingController(
+            rootView: VelumDashboardView(store: store, navigation: navigation)
+        )
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Velum"
+        window.identifier = NSUserInterfaceItemIdentifier("main")
+        window.setContentSize(NSSize(width: 1120, height: 720))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        self.fallbackWindow = window
+    }
 
-        Window("Velum Dashboard", id: "dashboard") {
-            VelumDashboardView(store: store)
+    func openRequestsInspector() {
+        navigation.openRequests(client: nil)
+        showMainWindow()
+    }
+
+    func openProcess(_ name: String) {
+        navigation.openProcess(name)
+        showMainWindow()
+    }
+
+    func openModulesManager() {
+        navigation.openMore(.module)
+        showMainWindow()
+    }
+}
+
+/// AppKit application delegate hosting the native `NSStatusItem` + `NSMenu` `StatusBarController`
+/// and starting daemon polling on launch so boot-time `LockdownHold` updates the status icon
+/// immediately (V001).
+@MainActor
+final class VelumAppDelegate: NSObject, NSApplicationDelegate {
+    private var statusBarController: StatusBarController?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let runtime = VelumAppRuntime.shared
+        runtime.store.startPolling()
+        statusBarController = StatusBarController(
+            store: runtime.store,
+            onShowMainWindow: { runtime.showMainWindow() },
+            onOpenRequests: { runtime.openRequestsInspector() },
+            onOpenProcess: { name in runtime.openProcess(name) },
+            onOpenModules: { runtime.openModulesManager() }
+        )
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            VelumAppRuntime.shared.showMainWindow()
+        }
+        return true
+    }
+}
+
+/// SwiftUI view wrapper capturing `@Environment(\.openWindow)` so menu bar actions can reopen the
+/// main `Window("Velum", id: "main")` scene reliably even after the user closes it.
+private struct MainWindowRootView: View {
+    @Environment(\.openWindow) private var openWindow
+    let runtime: VelumAppRuntime
+
+    var body: some View {
+        VelumDashboardView(store: runtime.store, navigation: runtime.navigation)
+            .onAppear {
+                runtime.openMainWindowAction = {
+                    openWindow(id: "main")
+                }
+            }
+    }
+}
+
+/// Entry point for `Velum.app` on macOS wiring native AppKit `StatusBarController` (`NSStatusItem`
+/// + `NSMenu`) and the 7-section `Velum` main window (`Cmd+M` / `Cmd+D`) to one shared
+/// `@MainActor VelumStore` (V001).
+@main
+struct VelumMacApplication: App {
+    @NSApplicationDelegateAdaptor(VelumAppDelegate.self) private var appDelegate
+
+    var body: some Scene {
+        Window("Velum", id: "main") {
+            MainWindowRootView(runtime: VelumAppRuntime.shared)
         }
         .defaultSize(width: 1120, height: 720)
         .commands {
             CommandGroup(after: .windowList) {
-                Button("Open Velum Dashboard") {
-                    openWindow(id: "dashboard")
-                    NSApp.activate(ignoringOtherApps: true)
+                Button("Show Main Window") {
+                    VelumAppRuntime.shared.showMainWindow()
+                }
+                .keyboardShortcut("m", modifiers: .command)
+
+                Button("Requests Inspector...") {
+                    VelumAppRuntime.shared.openRequestsInspector()
                 }
                 .keyboardShortcut("d", modifiers: .command)
             }
-        }
-    }
-
-    private var menuBarSymbolName: String {
-        switch store.effectiveLockdownState {
-        case .disarmed: return "shield"
-        case .armedLockdown: return "lock.shield.fill"
-        case .lockdownHold: return "exclamationmark.shield.fill"
-        case .armedFailOpen: return "shield.lefthalf.filled"
-        case .captivePortalBypass: return "wifi.exclamationmark"
         }
     }
 }

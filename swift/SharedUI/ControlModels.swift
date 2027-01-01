@@ -54,6 +54,29 @@ public enum TransportProtocol: String, Codable, Sendable, Equatable, Hashable, C
     }
 }
 
+/// Global outbound routing mode matching `velum_core_types::OutboundMode` (V001).
+public enum OutboundMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case direct = "direct"
+    case global = "global"
+    case rule = "rule"
+
+    public var displayName: String {
+        switch self {
+        case .direct: return "Direct Outbound"
+        case .global: return "Global Proxy"
+        case .rule: return "Rule-Based Proxy"
+        }
+    }
+
+    public var shortTag: String {
+        switch self {
+        case .direct: return "[D]"
+        case .global: return "[G]"
+        case .rule: return "[R]"
+        }
+    }
+}
+
 /// Domain recovery mechanism matching `velum_core_types::DomainSource`.
 public enum DomainSource: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case fakeIp = "FakeIp"
@@ -1084,6 +1107,10 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
     public var pfAnchorActive: Bool
     public var clockSkewWarning: String?
     public var lastReloadError: String?
+    public var outboundMode: OutboundMode
+    public var globalPolicy: String?
+    public var httpListen: String?
+    public var socks5Listen: String?
 
     public init(
         daemonVersion: String,
@@ -1106,7 +1133,11 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
         tier2DnsRttMs: UInt64? = nil,
         pfAnchorActive: Bool = false,
         clockSkewWarning: String? = nil,
-        lastReloadError: String? = nil
+        lastReloadError: String? = nil,
+        outboundMode: OutboundMode = .rule,
+        globalPolicy: String? = nil,
+        httpListen: String? = nil,
+        socks5Listen: String? = nil
     ) {
         self.daemonVersion = daemonVersion
         self.uptimeSecs = uptimeSecs
@@ -1129,6 +1160,10 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
         self.pfAnchorActive = pfAnchorActive
         self.clockSkewWarning = clockSkewWarning
         self.lastReloadError = lastReloadError
+        self.outboundMode = outboundMode
+        self.globalPolicy = globalPolicy
+        self.httpListen = httpListen
+        self.socks5Listen = socks5Listen
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1153,6 +1188,39 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
         case pfAnchorActive = "pf_anchor_active"
         case clockSkewWarning = "clock_skew_warning"
         case lastReloadError = "last_reload_error"
+        case outboundMode = "outbound_mode"
+        case globalPolicy = "global_policy"
+        case httpListen = "http_listen"
+        case socks5Listen = "socks5_listen"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.daemonVersion = try c.decode(String.self, forKey: .daemonVersion)
+        self.uptimeSecs = try c.decode(UInt64.self, forKey: .uptimeSecs)
+        self.activeProfile = try c.decode(String.self, forKey: .activeProfile)
+        self.systemProxyEnabled = try c.decode(Bool.self, forKey: .systemProxyEnabled)
+        self.enhancedModeEnabled = try c.decode(Bool.self, forKey: .enhancedModeEnabled)
+        self.lockdownState = try c.decode(LockdownState.self, forKey: .lockdownState)
+        self.primaryInterface = try c.decodeIfPresent(String.self, forKey: .primaryInterface)
+        self.utunInterface = try c.decodeIfPresent(String.self, forKey: .utunInterface)
+        self.utunMtu = try c.decodeIfPresent(UInt16.self, forKey: .utunMtu)
+        self.uploadBps = try c.decode(UInt64.self, forKey: .uploadBps)
+        self.downloadBps = try c.decode(UInt64.self, forKey: .downloadBps)
+        self.sparklineUpBps = try c.decode([UInt64].self, forKey: .sparklineUpBps)
+        self.sparklineDownBps = try c.decode([UInt64].self, forKey: .sparklineDownBps)
+        self.activeTcpFlows = try c.decode(Int.self, forKey: .activeTcpFlows)
+        self.activeUdpFlows = try c.decode(Int.self, forKey: .activeUdpFlows)
+        self.trafficTotals = try c.decode(TrafficTotals.self, forKey: .trafficTotals)
+        self.tier1DnsRttMs = try c.decodeIfPresent(UInt64.self, forKey: .tier1DnsRttMs)
+        self.tier2DnsRttMs = try c.decodeIfPresent(UInt64.self, forKey: .tier2DnsRttMs)
+        self.pfAnchorActive = try c.decode(Bool.self, forKey: .pfAnchorActive)
+        self.clockSkewWarning = try c.decodeIfPresent(String.self, forKey: .clockSkewWarning)
+        self.lastReloadError = try c.decodeIfPresent(String.self, forKey: .lastReloadError)
+        self.outboundMode = try c.decodeIfPresent(OutboundMode.self, forKey: .outboundMode) ?? .rule
+        self.globalPolicy = try c.decodeIfPresent(String.self, forKey: .globalPolicy)
+        self.httpListen = try c.decodeIfPresent(String.self, forKey: .httpListen)
+        self.socks5Listen = try c.decodeIfPresent(String.self, forKey: .socks5Listen)
     }
 }
 
@@ -2489,6 +2557,7 @@ public enum ControlRequest: Sendable, Equatable {
     case getOverview
     case setSystemProxy(enabled: Bool)
     case setEnhancedMode(enabled: Bool)
+    case setOutboundMode(mode: OutboundMode, globalPolicy: String?)
     case setLockdown(enabled: Bool)
     case triggerCaptiveBypass(durationSecs: UInt16)
     case listPolicies
@@ -2550,6 +2619,14 @@ extension ControlRequest: Codable {
     }
 
     private struct EnabledParams: Codable { let enabled: Bool }
+    private struct SetOutboundModeParams: Codable {
+        let mode: OutboundMode
+        let globalPolicy: String?
+        private enum CodingKeys: String, CodingKey {
+            case mode
+            case globalPolicy = "global_policy"
+        }
+    }
     private struct BypassParams: Codable {
         let durationSecs: UInt16
         private enum CodingKeys: String, CodingKey { case durationSecs = "duration_secs" }
@@ -2656,6 +2733,9 @@ extension ControlRequest: Codable {
         case "set_enhanced_mode":
             let p = try container.decode(EnabledParams.self, forKey: .params)
             self = .setEnhancedMode(enabled: p.enabled)
+        case "set_outbound_mode":
+            let p = try container.decode(SetOutboundModeParams.self, forKey: .params)
+            self = .setOutboundMode(mode: p.mode, globalPolicy: p.globalPolicy)
         case "set_lockdown":
             let p = try container.decode(EnabledParams.self, forKey: .params)
             self = .setLockdown(enabled: p.enabled)
@@ -2796,6 +2876,12 @@ extension ControlRequest: Codable {
         case let .setEnhancedMode(enabled):
             try container.encode("set_enhanced_mode", forKey: .method)
             try container.encode(EnabledParams(enabled: enabled), forKey: .params)
+        case let .setOutboundMode(mode, globalPolicy):
+            try container.encode("set_outbound_mode", forKey: .method)
+            try container.encode(
+                SetOutboundModeParams(mode: mode, globalPolicy: globalPolicy),
+                forKey: .params
+            )
         case let .setLockdown(enabled):
             try container.encode("set_lockdown", forKey: .method)
             try container.encode(EnabledParams(enabled: enabled), forKey: .params)
@@ -2963,6 +3049,7 @@ public enum ControlResponse: Sendable, Equatable {
     case ok
     case pong(daemonVersion: String)
     case overview(OverviewSnapshot)
+    case outboundModeUpdated(mode: OutboundMode, globalPolicy: String?)
     case policies(PoliciesSnapshot)
     case latencyResults([LatencyProbeResult])
     case connections([ConnectionSnapshot])
@@ -2999,6 +3086,14 @@ extension ControlResponse: Codable {
     private struct PongData: Codable {
         let daemonVersion: String
         private enum CodingKeys: String, CodingKey { case daemonVersion = "daemon_version" }
+    }
+    private struct OutboundModeUpdatedData: Codable {
+        let mode: OutboundMode
+        let globalPolicy: String?
+        private enum CodingKeys: String, CodingKey {
+            case mode
+            case globalPolicy = "global_policy"
+        }
     }
     private struct KilledData: Codable { let count: Int }
     private struct RawProfileData: Codable { let name: String; let content: String }
@@ -3037,6 +3132,9 @@ extension ControlResponse: Codable {
             self = .pong(daemonVersion: d.daemonVersion)
         case "overview":
             self = .overview(try container.decode(OverviewSnapshot.self, forKey: .data))
+        case "outbound_mode_updated":
+            let d = try container.decode(OutboundModeUpdatedData.self, forKey: .data)
+            self = .outboundModeUpdated(mode: d.mode, globalPolicy: d.globalPolicy)
         case "policies":
             self = .policies(try container.decode(PoliciesSnapshot.self, forKey: .data))
         case "latency_results":
@@ -3123,6 +3221,12 @@ extension ControlResponse: Codable {
         case let .overview(snapshot):
             try container.encode("overview", forKey: .status)
             try container.encode(snapshot, forKey: .data)
+        case let .outboundModeUpdated(mode, globalPolicy):
+            try container.encode("outbound_mode_updated", forKey: .status)
+            try container.encode(
+                OutboundModeUpdatedData(mode: mode, globalPolicy: globalPolicy),
+                forKey: .data
+            )
         case let .policies(snapshot):
             try container.encode("policies", forKey: .status)
             try container.encode(snapshot, forKey: .data)

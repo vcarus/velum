@@ -303,6 +303,20 @@ public struct VelumControlClient: VelumControlTransport, Sendable {
         try expectOk(try await send(.setEnhancedMode(enabled: enabled)))
     }
 
+    public func setOutboundMode(
+        mode: OutboundMode,
+        globalPolicy: String? = nil
+    ) async throws -> (mode: OutboundMode, globalPolicy: String?) {
+        switch try await send(.setOutboundMode(mode: mode, globalPolicy: globalPolicy)) {
+        case let .outboundModeUpdated(updatedMode, updatedPolicy):
+            return (updatedMode, updatedPolicy)
+        case let .error(code, message):
+            throw VelumTransportError.remoteControlError(code: code, message: message)
+        case let other:
+            throw VelumTransportError.unexpectedResponse("\(other)")
+        }
+    }
+
     public func setLockdown(enabled: Bool) async throws {
         try expectOk(try await send(.setLockdown(enabled: enabled)))
     }

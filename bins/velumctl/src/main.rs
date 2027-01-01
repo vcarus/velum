@@ -24,7 +24,7 @@ use velum_config_surge::{
 };
 use velum_control::{
     ConfigMutation, ConnectionFilter, ControlClient, ControlRequest, ControlResponse,
-    DEFAULT_CONTROL_SOCKET, ProfileView,
+    DEFAULT_CONTROL_SOCKET, OutboundMode, ProfileView,
 };
 use velum_core_types::TransportProtocol;
 use velum_platform_apple::{
@@ -83,6 +83,26 @@ enum ModeAction {
     On,
     /// Disable mode via `velumd`.
     Off,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutboundModeArg {
+    /// Evaluate `[Rule]` entries normally.
+    Rule,
+    /// Route all non-loopback traffic through the configured global target policy.
+    Global,
+    /// Route all traffic directly out the primary interface.
+    Direct,
+}
+
+impl From<OutboundModeArg> for OutboundMode {
+    fn from(value: OutboundModeArg) -> Self {
+        match value {
+            OutboundModeArg::Rule => Self::Rule,
+            OutboundModeArg::Global => Self::Global,
+            OutboundModeArg::Direct => Self::Direct,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -449,6 +469,15 @@ enum Command {
         #[arg(long, default_value_t = MAX_CAPTIVE_BYPASS_SECS)]
         seconds: u16,
     },
+    /// Query or switch the global outbound routing mode (`rule`, `global`, or `direct`).
+    Mode {
+        /// Desired outbound mode (`rule`, `global`, or `direct`); omit to query current mode.
+        #[arg(value_enum)]
+        mode: Option<OutboundModeArg>,
+        /// Optional target policy or group name used when `global` mode is active.
+        #[arg(long, value_name = "NAME")]
+        policy: Option<String>,
+    },
     /// Query, enable, or disable Enhanced Mode (`utun` + Fake-IP + `pf` `com.velum`).
     EnhancedMode {
         /// Mode action (`status`, `on`, or `off`).
@@ -695,6 +724,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::CaptiveBypass { seconds } => {
             cmd_captive_bypass(seconds, &socket, &helper_admin, json).await
         }
+        Command::Mode { mode, policy } => cmd_mode(mode, policy, &socket, json).await,
         Command::EnhancedMode { action } => match action {
             ModeAction::Status => {
                 let resp = rpc_call(&socket, ControlRequest::GetOverview).await?;
@@ -1150,6 +1180,49 @@ async fn cmd_import_surge(
         }
     }
     Ok(())
+}
+
+async fn cmd_mode(
+    mode: Option<OutboundModeArg>,
+    policy: Option<String>,
+    socket: &Path,
+    json: bool,
+) -> Result<()> {
+    match mode {
+        Some(target) => {
+            let resp = rpc_call(
+                socket,
+                ControlRequest::SetOutboundMode {
+                    mode: target.into(),
+                    global_policy: policy,
+                },
+            )
+            .await?;
+            print_response(&resp, json)
+        }
+        None => {
+            let overview = match rpc_call(socket, ControlRequest::GetOverview).await? {
+                ControlResponse::Overview(ov) => ov,
+                other => bail!("unexpected response: {other:?}"),
+            };
+            if let Some(next_policy) = policy {
+                let resp = rpc_call(
+                    socket,
+                    ControlRequest::SetOutboundMode {
+                        mode: overview.outbound_mode,
+                        global_policy: Some(next_policy),
+                    },
+                )
+                .await?;
+                return print_response(&resp, json);
+            }
+            let summary = ControlResponse::OutboundModeUpdated {
+                mode: overview.outbound_mode,
+                global_policy: overview.global_policy,
+            };
+            print_response(&summary, json)
+        }
+    }
 }
 
 async fn cmd_module(action: ModuleCommand, socket: &Path, json: bool) -> Result<()> {
@@ -2073,9 +2146,11 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
         ControlResponse::Pong { daemon_version } => println!("pong (velumd {daemon_version})"),
         ControlResponse::Overview(ov) => {
             println!(
-                "velumd {} | profile={} | uptime={}s | up={} B/s | down={} B/s | flows=TCP:{} UDP:{} | lockdown={:?}",
+                "velumd {} | profile={} | mode={} (global={}) | uptime={}s | up={} B/s | down={} B/s | flows=TCP:{} UDP:{} | lockdown={:?}",
                 ov.daemon_version,
                 ov.active_profile,
+                ov.outbound_mode,
+                ov.global_policy.as_deref().unwrap_or("-"),
                 ov.uptime_secs,
                 ov.upload_bps,
                 ov.download_bps,
@@ -2086,6 +2161,16 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
             if let Some(err) = &ov.last_reload_error {
                 println!("[WARN] Last reload error (running previous valid profile): {err}");
             }
+        }
+        ControlResponse::OutboundModeUpdated {
+            mode,
+            global_policy,
+        } => {
+            println!(
+                "outbound_mode={} | global_policy={}",
+                mode,
+                global_policy.as_deref().unwrap_or("-")
+            );
         }
         ControlResponse::Policies(pol) => {
             for grp in &pol.groups {

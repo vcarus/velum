@@ -31,6 +31,7 @@ pub use schema::{
 pub use server::serve_control_stream;
 #[cfg(unix)]
 pub use server::{MAX_CONTROL_CONNS, PeerVerifier, serve_unix_socket};
+pub use velum_core_types::OutboundMode;
 
 /// Default Unix domain socket path served by `velumd` inside its `_velum`-owned runtime directory.
 pub const DEFAULT_CONTROL_SOCKET: &str = "/var/run/velum/daemon/velumd.sock";

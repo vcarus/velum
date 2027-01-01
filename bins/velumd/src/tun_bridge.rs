@@ -202,13 +202,17 @@ impl TunFlowDispatcher for DaemonTunDispatcher {
             process_pid: None,
         };
 
-        let snapshot = self.router_engine.load();
-        // Always evaluate rules in full source order via `evaluate_phase1` rather than bypassing
-        // earlier `DEST-PORT`, `SRC-IP`, `PROTOCOL`, or `PROCESS-NAME` allow rules with a domain
-        // pre-match shortcut (V001).
-        if let Phase1Result::Decided(decision) = snapshot.evaluate_phase1(&meta, None)
+        // Always evaluate via RouterEngine so OutboundMode overrides and full source-order rules
+        // are respected rather than bypassing earlier allow rules with a domain pre-match shortcut
+        // (V001).
+        if let Phase1Result::Decided(decision) = self.router_engine.evaluate_phase1(&meta, None)
             && decision.action == RuleAction::Reject
         {
+            if decision.attribution.rule_index == usize::MAX {
+                self.record_precheck_reject(&meta, &decision);
+                return SynVerdict::RejectRst;
+            }
+            let snapshot = self.router_engine.load();
             let rules = snapshot.rules();
             let check_len = decision
                 .attribution

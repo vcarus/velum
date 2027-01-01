@@ -344,6 +344,111 @@ fn velumd_and_velumctl_blackbox_cli_rpc_fakeip_and_hot_reload() {
     assert!(rule_out.status.success());
     assert!(String::from_utf8_lossy(&rule_out.stdout).contains("action=REJECT"));
 
+    // Verify `velumctl mode` query, Direct/Global/Rule overrides, unknown policy rejection, and
+    // listen address fields in OverviewSnapshot.
+    let status_json_out = Command::new(&velumctl_bin)
+        .args([
+            "--json",
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "status",
+        ])
+        .output()
+        .expect("run velumctl --json status");
+    assert!(status_json_out.status.success());
+    let status_json = String::from_utf8_lossy(&status_json_out.stdout);
+    assert!(status_json.contains("\"outbound_mode\": \"rule\""));
+    assert!(status_json.contains("\"http_listen\":"));
+    assert!(status_json.contains("\"socks5_listen\":"));
+
+    let mode_direct = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "mode",
+            "direct",
+        ])
+        .output()
+        .expect("run velumctl mode direct");
+    assert!(mode_direct.status.success());
+    assert!(String::from_utf8_lossy(&mode_direct.stdout).contains("outbound_mode=direct"));
+
+    let direct_rule = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "test-rule",
+            "hot.example.net",
+            "443",
+        ])
+        .output()
+        .expect("run velumctl test-rule under direct");
+    assert!(direct_rule.status.success());
+    assert!(String::from_utf8_lossy(&direct_rule.stdout).contains("action=DIRECT"));
+
+    let mode_global = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "mode",
+            "global",
+            "--policy",
+            "DirectB",
+        ])
+        .output()
+        .expect("run velumctl mode global");
+    assert!(mode_global.status.success());
+    assert!(String::from_utf8_lossy(&mode_global.stdout).contains("global_policy=DirectB"));
+
+    let global_rule = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "test-rule",
+            "hot.example.net",
+            "443",
+        ])
+        .output()
+        .expect("run velumctl test-rule under global");
+    assert!(global_rule.status.success());
+    assert!(String::from_utf8_lossy(&global_rule.stdout).contains("action=DirectB"));
+
+    let bad_policy = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "mode",
+            "global",
+            "--policy",
+            "MissingPolicyName",
+        ])
+        .output()
+        .expect("run velumctl mode with invalid policy");
+    assert!(!bad_policy.status.success());
+
+    let mode_rule = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "mode",
+            "rule",
+        ])
+        .output()
+        .expect("run velumctl mode rule");
+    assert!(mode_rule.status.success());
+    let restored_rule = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "test-rule",
+            "hot.example.net",
+            "443",
+        ])
+        .output()
+        .expect("run velumctl test-rule after restoring rule mode");
+    assert!(restored_rule.status.success());
+    assert!(String::from_utf8_lossy(&restored_rule.stdout).contains("action=REJECT"));
+
     // Verify original comment preserved in profile CST on disk.
     let saved = std::fs::read_to_string(&conf_path).expect("read saved conf");
     assert!(saved.contains("# Root black-box test profile"));

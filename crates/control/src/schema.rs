@@ -10,7 +10,7 @@ use velum_config_surge::{
     MlDsaAlgorithm, MtProtoSecretMode, ParsedRuleLine, ProfileDocument, ProfileWarning,
     ProxyConfig, ProxyGroupKind, ShadowsocksCipher, UdpUnsupportedBehaviour, VelumProfile,
 };
-use velum_core_types::{DomainSource, InboundSource, TransportProtocol};
+use velum_core_types::{DomainSource, InboundSource, OutboundMode, TransportProtocol};
 
 use crate::logs::{LogEntry, redact_url_token};
 
@@ -107,6 +107,18 @@ pub struct OverviewSnapshot {
     /// while the daemon continues serving the previous valid profile (cleared on next success).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reload_error: Option<String>,
+    /// Active global outbound routing mode (`rule`, `direct`, or `global`).
+    #[serde(default)]
+    pub outbound_mode: OutboundMode,
+    /// Target policy or group used when `outbound_mode` is `global`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_policy: Option<String>,
+    /// Primary local HTTP proxy listen socket (for example `"127.0.0.1:6152"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_listen: Option<String>,
+    /// Primary local SOCKS5 proxy listen socket (for example `"127.0.0.1:6153"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks5_listen: Option<String>,
 }
 
 /// Visual summary card for a standalone `[Proxy]` outbound.
@@ -1055,6 +1067,15 @@ pub enum ControlRequest {
         /// Desired Enhanced Mode state.
         enabled: bool,
     },
+    /// Switch the global outbound routing mode (`rule`, `direct`, or `global`) and optionally
+    /// update the target policy used by `global` mode.
+    SetOutboundMode {
+        /// Desired outbound routing mode.
+        mode: OutboundMode,
+        /// Optional target policy or group name for `global` mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        global_policy: Option<String>,
+    },
     /// Arm or disarm fail-closed `pf` `com.velum` `vif-lockdown`.
     SetLockdown {
         /// Desired lockdown state.
@@ -1284,6 +1305,14 @@ pub enum ControlResponse {
     },
     /// Response to [`ControlRequest::GetOverview`].
     Overview(OverviewSnapshot),
+    /// Response to [`ControlRequest::SetOutboundMode`].
+    OutboundModeUpdated {
+        /// Active outbound routing mode after the update.
+        mode: OutboundMode,
+        /// Active target policy name for `global` mode.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        global_policy: Option<String>,
+    },
     /// Response to [`ControlRequest::ListPolicies`].
     Policies(PoliciesSnapshot),
     /// Response to [`ControlRequest::TestPolicyLatency`] or [`ControlRequest::TestGroupLatency`].

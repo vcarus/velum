@@ -22,9 +22,13 @@ public final class VelumStore {
     public var rawProfileDirty: Bool = false
     public var externalResources: [ExternalResourceStatus] = []
     public var modules: [ModuleView] = []
+    public var ruleStats: [RuleHitStatView] = []
+    public var tempRules: [String] = []
+    public var fakeIpEntries: [FakeIpEntry] = []
     public var telegramLinks: TelegramLinksResponse?
     public var surgeImportPreview: SurgeImportPreview?
     public var dryRunResult: DryRunRuleResult?
+    public var ruleExplainResult: RuleExplainReport?
     public var dnsProbeResult: DnsProbeResult?
     public var logs: [LogEntry] = []
     public var daemonReachable: Bool = false
@@ -103,6 +107,52 @@ public final class VelumStore {
         return rawProfileName
     }
 
+    /// Active global outbound routing mode (`rule`, `global`, or `direct`).
+    public var activeOutboundMode: OutboundMode {
+        overview?.outboundMode ?? .rule
+    }
+
+    /// Active target policy name used when `activeOutboundMode == .global`.
+    public var activeGlobalPolicy: String? {
+        overview?.globalPolicy
+    }
+
+    /// Primary local HTTP proxy endpoint (`host:port`) from `overview` or compiled profile.
+    public var primaryHttpListen: String {
+        let raw = overview?.httpListen ?? compiledProfile?.general.httpListen ?? "127.0.0.1:23333"
+        return raw.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? "127.0.0.1:23333"
+    }
+
+    /// Primary local SOCKS5 proxy endpoint (`host:port`) from `overview` or compiled profile.
+    public var primarySocks5Listen: String {
+        let raw = overview?.socks5Listen ?? compiledProfile?.general.socks5Listen ?? "127.0.0.1:1080"
+        return raw.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? "127.0.0.1:1080"
+    }
+
+    /// Ready-to-paste POSIX shell export command pointing at Velum's local HTTP and SOCKS5 ports.
+    public var shellExportCommand: String {
+        let http = primaryHttpListen
+        let socks5 = primarySocks5Listen
+        return "export https_proxy=http://\(http) http_proxy=http://\(http) all_proxy=socks5://\(socks5)"
+    }
+
+    /// Ordered candidate targets for `OutboundMode.global` selection (visible groups, standalone
+    /// proxies, and built-in `DIRECT`).
+    public var globalPolicyCandidates: [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        for group in policies.groups where seen.insert(group.name).inserted {
+            result.append(group.name)
+        }
+        for proxy in policies.proxies where seen.insert(proxy.name).inserted {
+            result.append(proxy.name)
+        }
+        if seen.insert("DIRECT").inserted {
+            result.append("DIRECT")
+        }
+        return result
+    }
+
     // MARK: - Periodic Polling
 
     public func startPolling(interval: Duration = .seconds(1)) {
@@ -115,6 +165,10 @@ public final class VelumStore {
                 await self.refreshOverview()
                 if tick % 3 == 0 {
                     await self.refreshPolicies()
+                    await self.pollConnectionsSilently()
+                }
+                if tick == 0 || tick % 10 == 0 {
+                    await self.pollModulesSilently()
                 }
                 if tick == 0 {
                     await self.refreshProfiles()
@@ -190,6 +244,34 @@ public final class VelumStore {
         overviewGeneration &+= 1
         await performControlMutation(.setEnhancedMode(enabled: enabled))
         await refreshOverview()
+    }
+
+    public func setOutboundMode(_ mode: OutboundMode, globalPolicy: String? = nil) async {
+        overviewGeneration &+= 1
+        do {
+            let response = try await controlTransport.send(
+                .setOutboundMode(mode: mode, globalPolicy: globalPolicy)
+            )
+            switch response {
+            case let .outboundModeUpdated(updatedMode, updatedPolicy):
+                if var current = overview {
+                    current.outboundMode = updatedMode
+                    current.globalPolicy = updatedPolicy
+                    overview = current
+                }
+                lastError = nil
+                await refreshOverview()
+            case let .error(code, message):
+                lastError = "Failed to change outbound mode (\(code.rawValue)): \(message)"
+            default:
+                lastError = "Unexpected response to set_outbound_mode"
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+            lastError = error.localizedDescription
+        }
     }
 
     /// Arms or disarms fail-closed `vif-lockdown`.
@@ -559,6 +641,221 @@ public final class VelumStore {
         await refreshCompiledProfile()
         await refreshPolicies()
         await refreshOverview()
+    }
+
+    @discardableResult
+    public func installModule(
+        id: String?,
+        content: String?,
+        url: String?,
+        enabled: Bool = true
+    ) async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(
+                .installModule(id: id, content: content, url: url, enabled: enabled)
+            )
+            switch response {
+            case .moduleInstalled:
+                lastError = nil
+                await refreshModules()
+                await refreshCompiledProfile()
+                await refreshPolicies()
+                await refreshOverview()
+                return true
+            case let .error(code, message):
+                lastError = "Install module failed (\(code.rawValue)): \(message)"
+                return false
+            default:
+                lastError = "Unexpected response to install_module"
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    public func removeModule(id: String) async {
+        isBusy = true
+        defer { isBusy = false }
+        await performControlMutation(.removeModule(id: id))
+        await refreshModules()
+        await refreshCompiledProfile()
+        await refreshPolicies()
+        await refreshOverview()
+    }
+
+    // MARK: - Rule Hit Counters, Ephemeral Temp Rules, & Fake-IP Diagnostics
+
+    public func refreshRuleStats(reset: Bool = false) async {
+        do {
+            let response = try await controlTransport.send(.ruleStats(reset: reset))
+            switch response {
+            case let .ruleStats(items):
+                ruleStats = items
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Failed to load rule stats (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func refreshTempRules() async {
+        do {
+            let response = try await controlTransport.send(.listTempRules)
+            switch response {
+            case let .tempRules(items):
+                tempRules = items
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Failed to load temporary rules (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func addTempRule(_ ruleLine: String) async -> Bool {
+        let trimmed = ruleLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        do {
+            let response = try await controlTransport.send(.addTempRule(ruleLine: trimmed))
+            switch response {
+            case let .tempRules(items):
+                tempRules = items
+                lastError = nil
+                await refreshRuleStats(reset: false)
+                return true
+            case let .error(code, message):
+                lastError = "Failed to add temporary rule (\(code.rawValue)): \(message)"
+                return false
+            default:
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    public func removeTempRule(_ target: String) async {
+        do {
+            let response = try await controlTransport.send(.removeTempRule(target: target))
+            switch response {
+            case let .tempRules(items):
+                tempRules = items
+                lastError = nil
+                await refreshRuleStats(reset: false)
+            case let .error(code, message):
+                lastError = "Failed to remove temporary rule (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func clearTempRules() async {
+        do {
+            let response = try await controlTransport.send(.clearTempRules)
+            switch response {
+            case let .tempRules(items):
+                tempRules = items
+                lastError = nil
+                await refreshRuleStats(reset: false)
+            case let .error(code, message):
+                lastError = "Failed to clear temporary rules (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func refreshFakeIp(query: String? = nil, limit: Int = 200) async {
+        let trimmed = query?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveQuery = (trimmed?.isEmpty == true) ? nil : trimmed
+        do {
+            let response = try await controlTransport.send(
+                .queryFakeIp(query: effectiveQuery, limit: limit)
+            )
+            switch response {
+            case let .fakeIpEntries(items):
+                fakeIpEntries = items
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Failed to query Fake-IP table (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func flushDns() async -> Int? {
+        do {
+            let response = try await controlTransport.send(.flushDns)
+            switch response {
+            case let .dnsFlushed(cleared):
+                lastError = nil
+                await refreshFakeIp(query: nil, limit: 200)
+                return cleared
+            case let .error(code, message):
+                lastError = "DNS flush failed (\(code.rawValue)): \(message)"
+                return nil
+            default:
+                return nil
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func runExplainRule(
+        host: String,
+        port: UInt16,
+        protocolKind: TransportProtocol,
+        processName: String?,
+        inboundPort: UInt16?
+    ) async {
+        let trimmedProcess = processName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let proc = (trimmedProcess?.isEmpty == true) ? nil : trimmedProcess
+        do {
+            let response = try await controlTransport.send(
+                .explainRule(
+                    host: host.trimmingCharacters(in: .whitespacesAndNewlines),
+                    port: port,
+                    protocolKind: protocolKind,
+                    processName: proc,
+                    inboundPort: inboundPort
+                )
+            )
+            switch response {
+            case let .ruleExplain(report):
+                ruleExplainResult = report
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Rule explain failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
     }
 
     public func refreshCompiledProfile() async {
@@ -950,6 +1247,40 @@ public final class VelumStore {
     }
 
     // MARK: - Private Helpers
+
+    /// Background poll helper for connections so menu bar Top Clients, Activity, and Process
+    /// stay warm without clobbering user-visible `lastError` when the daemon is offline.
+    private func pollConnectionsSilently() async {
+        do {
+            let response = try await controlTransport.send(
+                .listConnections(filter: ConnectionFilter(activeOnly: false))
+            )
+            if case let .connections(rows) = response {
+                connections = rows
+                if let selectedFlowId, !rows.contains(where: { $0.flowId == selectedFlowId }) {
+                    self.selectedFlowId = nil
+                }
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+        }
+    }
+
+    /// Background poll helper for runtime modules so the menu bar Modules submenu stays warm.
+    private func pollModulesSilently() async {
+        do {
+            let response = try await controlTransport.send(.listModules)
+            if case let .modules(list) = response {
+                modules = list
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+        }
+    }
 
     /// Returns `true` only for hard socket disconnects (`connectFailed`, `unexpectedEOF`, or
     /// `EPIPE`/`ECONNRESET`), preventing slow-RPC read timeouts from marking `velumd` offline.

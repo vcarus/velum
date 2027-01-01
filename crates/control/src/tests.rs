@@ -52,6 +52,13 @@ impl ControlHandler for MockControlHandler {
                     daemon_version: "0.1.0-test".to_owned(),
                 },
                 ControlRequest::GetOverview => ControlResponse::Overview(sample_overview()),
+                ControlRequest::SetOutboundMode {
+                    mode,
+                    global_policy,
+                } => ControlResponse::OutboundModeUpdated {
+                    mode,
+                    global_policy: Some(global_policy.unwrap_or_else(|| "SMART".to_owned())),
+                },
                 ControlRequest::SetSystemProxy { .. }
                 | ControlRequest::SetEnhancedMode { .. }
                 | ControlRequest::SetLockdown { .. }
@@ -384,6 +391,10 @@ fn sample_overview() -> OverviewSnapshot {
         pf_anchor_active: true,
         clock_skew_warning: None,
         last_reload_error: None,
+        outbound_mode: crate::OutboundMode::Rule,
+        global_policy: Some("SMART".to_owned()),
+        http_listen: Some("127.0.0.1:6152".to_owned()),
+        socks5_listen: Some("127.0.0.1:6153".to_owned()),
     }
 }
 
@@ -445,7 +456,30 @@ async fn unix_socket_rpc_round_trip_and_peer_verifier() {
         .request(ControlRequest::GetOverview)
         .await
         .expect("overview");
-    assert!(matches!(overview, ControlResponse::Overview(o) if o.pf_anchor_active));
+    assert!(matches!(
+        overview,
+        ControlResponse::Overview(o)
+            if o.pf_anchor_active
+                && o.outbound_mode == crate::OutboundMode::Rule
+                && o.global_policy.as_deref() == Some("SMART")
+                && o.http_listen.as_deref() == Some("127.0.0.1:6152")
+                && o.socks5_listen.as_deref() == Some("127.0.0.1:6153")
+    ));
+
+    let mode_resp = client
+        .request(ControlRequest::SetOutboundMode {
+            mode: crate::OutboundMode::Global,
+            global_policy: Some("EdgeBauta".to_owned()),
+        })
+        .await
+        .expect("set outbound mode");
+    assert_eq!(
+        mode_resp,
+        ControlResponse::OutboundModeUpdated {
+            mode: crate::OutboundMode::Global,
+            global_policy: Some("EdgeBauta".to_owned()),
+        }
+    );
 
     let policies = client
         .request(ControlRequest::ListPolicies)

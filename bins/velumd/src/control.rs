@@ -17,10 +17,10 @@ use velum_control::{
     ConfigDiffOverlayItem, ConfigDiffReport, ConfigMutation, ConnectionFilter, ConnectionSnapshot,
     ControlErrorCode, ControlHandler, ControlRequest, ControlResponse, DiagnosticsBundle,
     DryRunRuleResult, FakeIpEntry, GroupMemberStatus, HttpProbeReport, LatencyProbeResult,
-    LockdownState, LogLevel, OverviewSnapshot, PoliciesSnapshot, PolicyCard, ProfileInfo,
-    ProfileView, ProxyGroupCard, RuleExplainReport, RuleExplainStepView, RuleHitStatView,
-    SurgeImportPreview, TelegramLinksResponse, TrafficTotals, apply_config_mutations,
-    redact_url_token,
+    LockdownState, LogLevel, OutboundMode, OverviewSnapshot, PoliciesSnapshot, PolicyCard,
+    ProfileInfo, ProfileView, ProxyGroupCard, RuleExplainReport, RuleExplainStepView,
+    RuleHitStatView, SurgeImportPreview, TelegramLinksResponse, TrafficTotals,
+    apply_config_mutations, redact_url_token,
 };
 use velum_core_types::{
     BoxFuture, DnsResolver, DnsTier, DomainSource, InboundSource, SessionMeta, TargetAddr,
@@ -71,6 +71,10 @@ impl DaemonControlHandler {
             ControlRequest::SetEnhancedMode { enabled } => {
                 self.handle_set_enhanced_mode(enabled).await
             }
+            ControlRequest::SetOutboundMode {
+                mode,
+                global_policy,
+            } => self.handle_set_outbound_mode(mode, global_policy),
             ControlRequest::SetLockdown { enabled } => self.handle_set_lockdown(enabled).await,
             ControlRequest::TriggerCaptiveBypass { duration_secs } => {
                 self.handle_captive_bypass(duration_secs).await
@@ -260,13 +264,28 @@ impl DaemonControlHandler {
     }
 
     fn build_overview(&self) -> OverviewSnapshot {
-        let active_profile = self
-            .state
-            .active_profile
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .name
-            .clone();
+        let (active_profile, http_listen, socks5_listen) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let g = &guard.profile.general;
+            let http = g
+                .http_listen_addrs
+                .first()
+                .copied()
+                .or(g.http_listen)
+                .map(|a| a.to_string());
+            let socks5 = g
+                .socks5_listen_addrs
+                .first()
+                .copied()
+                .or(g.socks5_listen)
+                .map(|a| a.to_string());
+            (guard.name.clone(), http, socks5)
+        };
+        let (outbound_mode, global_policy) = self.state.router_engine.routing_mode();
         let telemetry = self
             .state
             .telemetry
@@ -327,6 +346,61 @@ impl DaemonControlHandler {
             pf_anchor_active: telemetry.pf_anchor_active,
             clock_skew_warning: None,
             last_reload_error: telemetry.last_reload_error,
+            outbound_mode,
+            global_policy: Some(global_policy.to_string()),
+            http_listen,
+            socks5_listen,
+        }
+    }
+
+    fn handle_set_outbound_mode(
+        &self,
+        mode: OutboundMode,
+        global_policy: Option<String>,
+    ) -> ControlResponse {
+        let validated_policy = if let Some(raw) = global_policy {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    "global_policy must not be empty".to_owned(),
+                );
+            }
+            if trimmed.eq_ignore_ascii_case("DIRECT") {
+                Some("DIRECT".to_owned())
+            } else if trimmed.eq_ignore_ascii_case("REJECT") {
+                Some("REJECT".to_owned())
+            } else {
+                let snap = self.state.policy_lookup.load();
+                if snap.registry.get(trimmed).is_none() {
+                    return error_resp(
+                        ControlErrorCode::NotFound,
+                        format!("policy or group '{trimmed}' not found in active profile"),
+                    );
+                }
+                Some(trimmed.to_owned())
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref policy) = validated_policy {
+            *self
+                .state
+                .explicit_global_policy
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = Some(policy.clone());
+            self.state
+                .router_engine
+                .set_routing_mode(mode, Some(Arc::from(policy.as_str())));
+        } else {
+            self.state.router_engine.set_routing_mode(mode, None);
+        }
+
+        let (active_mode, active_policy) = self.state.router_engine.routing_mode();
+        ControlResponse::OutboundModeUpdated {
+            mode: active_mode,
+            global_policy: Some(active_policy.to_string()),
         }
     }
 
@@ -1498,6 +1572,36 @@ impl DaemonControlHandler {
             process_name: process_name.map(Arc::<str>::from),
             process_pid: None,
         };
+        let (active_mode, _) = self.state.router_engine.routing_mode();
+        if active_mode != OutboundMode::Rule {
+            let decision = self
+                .state
+                .router_engine
+                .evaluate_readonly(&meta, inbound_port, self.state.dns_resolver.as_ref())
+                .await;
+            let outbound_chain = self
+                .state
+                .policy_lookup
+                .load()
+                .resolve_with_chain(&decision.action)
+                .map(|(_, chain, _)| chain)
+                .unwrap_or_else(|| vec![decision.action.to_string()]);
+            return ControlResponse::RuleExplain(RuleExplainReport {
+                host: trimmed.to_owned(),
+                port,
+                protocol,
+                tier2_dns_ran: false,
+                resolved_ips: Vec::new(),
+                winning_source: format!("mode:{active_mode}"),
+                winning_index: decision.attribution.rule_index,
+                winning_line: decision.attribution.source_line,
+                winning_summary: decision.attribution.rule_summary.to_string(),
+                winning_action: decision.action.to_string(),
+                outbound_chain,
+                eval_micros: decision.attribution.eval_micros,
+                skipped: Vec::new(),
+            });
+        }
         let snapshot = self.state.router_engine.load_full();
         let mut tier2_dns_ran = false;
         let mut resolved_ips_opt: Option<Vec<IpAddr>> = None;

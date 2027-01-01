@@ -222,8 +222,48 @@ final class VelumAppleTests: XCTestCase {
 
         var ovWithErr = Self.sampleOverview()
         ovWithErr.lastReloadError = "profile compile failed: invalid line"
+        ovWithErr.outboundMode = .global
+        ovWithErr.globalPolicy = "SMART"
+        ovWithErr.httpListen = "127.0.0.1:6152"
+        ovWithErr.socks5Listen = "127.0.0.1:6153"
         let ovDecoded = try decoder.decode(OverviewSnapshot.self, from: try encoder.encode(ovWithErr))
         XCTAssertEqual(ovDecoded.lastReloadError, "profile compile failed: invalid line")
+        XCTAssertEqual(ovDecoded.outboundMode, .global)
+        XCTAssertEqual(ovDecoded.globalPolicy, "SMART")
+        XCTAssertEqual(ovDecoded.httpListen, "127.0.0.1:6152")
+        XCTAssertEqual(ovDecoded.socks5Listen, "127.0.0.1:6153")
+
+        // OutboundMode SetOutboundMode / OutboundModeUpdated wire format parity with Rust serde.
+        for mode in OutboundMode.allCases {
+            let setModeReq = ControlRequest.setOutboundMode(mode: mode, globalPolicy: "Proxy")
+            let data = try encoder.encode(setModeReq)
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(obj["method"] as? String, "set_outbound_mode")
+            let params = try XCTUnwrap(obj["params"] as? [String: Any])
+            XCTAssertEqual(params["mode"] as? String, mode.rawValue)
+            XCTAssertEqual(params["global_policy"] as? String, "Proxy")
+            XCTAssertEqual(try decoder.decode(ControlRequest.self, from: data), setModeReq)
+
+            let updatedResp = ControlResponse.outboundModeUpdated(mode: mode, globalPolicy: "Proxy")
+            let respData = try encoder.encode(updatedResp)
+            let respObj = try XCTUnwrap(JSONSerialization.jsonObject(with: respData) as? [String: Any])
+            XCTAssertEqual(respObj["status"] as? String, "outbound_mode_updated")
+            let respInner = try XCTUnwrap(respObj["data"] as? [String: Any])
+            XCTAssertEqual(respInner["mode"] as? String, mode.rawValue)
+            XCTAssertEqual(respInner["global_policy"] as? String, "Proxy")
+            XCTAssertEqual(try decoder.decode(ControlResponse.self, from: respData), updatedResp)
+        }
+
+        // Decoding Rust JSON without optional outbound_mode defaults cleanly to .rule.
+        let legacyOverviewJson = Data(
+            #"{"daemon_version":"0.1.0","uptime_secs":1,"active_profile":"default","system_proxy_enabled":false,"enhanced_mode_enabled":false,"lockdown_state":{"state":"disarmed"},"upload_bps":0,"download_bps":0,"sparkline_up_bps":[],"sparkline_down_bps":[],"active_tcp_flows":0,"active_udp_flows":0,"traffic_totals":{"direct_tx":0,"direct_rx":0,"proxy_tx":0,"proxy_rx":0,"rejected_flows":0,"tcp_tx":0,"tcp_rx":0,"udp_tx":0,"udp_rx":0,"dns_queries":0},"pf_anchor_active":false}"#
+                .utf8
+        )
+        let legacyOverview = try decoder.decode(OverviewSnapshot.self, from: legacyOverviewJson)
+        XCTAssertEqual(legacyOverview.outboundMode, .rule)
+        XCTAssertNil(legacyOverview.globalPolicy)
+        XCTAssertNil(legacyOverview.httpListen)
+        XCTAssertNil(legacyOverview.socks5Listen)
 
         // All five Surge 6.13.1 BlockQuicMode cases round-trip cleanly.
         for mode in BlockQuicMode.allCases {
@@ -377,6 +417,8 @@ final class VelumAppleTests: XCTestCase {
                 resp = .pong(daemonVersion: "0.3.0-swift-test")
             case .getOverview:
                 resp = .overview(Self.sampleOverview())
+            case let .setOutboundMode(mode, globalPolicy):
+                resp = .outboundModeUpdated(mode: mode, globalPolicy: globalPolicy ?? "SMART")
             case .selectGroupMember:
                 resp = .ok
             case let .dryRunRule(host, _, _, _, _):
@@ -397,7 +439,7 @@ final class VelumAppleTests: XCTestCase {
             return try JSONEncoder().encode(resp)
         }
         defer { controlServer.stop() }
-        controlServer.start(maxConnections: 5)
+        controlServer.start(maxConnections: 6)
 
         let controlClient = VelumControlClient(socketPath: controlSockPath, timeoutSeconds: 5.0)
         let version = try await controlClient.ping()
@@ -407,6 +449,10 @@ final class VelumAppleTests: XCTestCase {
         XCTAssertEqual(overview.activeProfile, "default")
         XCTAssertEqual(overview.lockdownState, .armedLockdown)
         XCTAssertTrue(overview.pfAnchorActive)
+
+        let modeUpdated = try await controlClient.setOutboundMode(mode: .global, globalPolicy: "SMART")
+        XCTAssertEqual(modeUpdated.mode, .global)
+        XCTAssertEqual(modeUpdated.globalPolicy, "SMART")
 
         try await controlClient.selectGroupMember(group: "SMART", member: "edge-bauta")
 
@@ -530,6 +576,16 @@ final class VelumAppleTests: XCTestCase {
         let saved = await store.saveRawProfile()
         XCTAssertTrue(saved)
         XCTAssertFalse(store.rawProfileDirty)
+
+        // Switching OutboundMode updates store.activeOutboundMode and shellExportCommand.
+        await store.setOutboundMode(.global, globalPolicy: "Proxy")
+        XCTAssertEqual(store.activeOutboundMode, .global)
+        XCTAssertEqual(store.activeGlobalPolicy, "Proxy")
+        XCTAssertTrue(store.shellExportCommand.contains("http_proxy=http://127.0.0.1:7890"))
+        XCTAssertTrue(store.shellExportCommand.contains("all_proxy=socks5://127.0.0.1:6153"))
+        await store.setOutboundMode(.direct)
+        XCTAssertEqual(store.activeOutboundMode, .direct)
+        XCTAssertEqual(store.activeGlobalPolicy, "Proxy")
 
         // Incremental log tailing advances after_seq without duplicating entries.
         await store.refreshLogs(reset: true, limit: 100)
@@ -1185,6 +1241,8 @@ private final class RawPosixTestServer: @unchecked Sendable {
 private actor MockControlTransport: VelumControlTransport {
     private let failWithOffline: Bool
     private var activeProfileName: String = "default"
+    private var outboundMode: OutboundMode = .rule
+    private var globalPolicy: String? = "SMART"
     private var httpListenByProfile: [String: String] = [
         "default": "127.0.0.1:6152",
         "profile-b": "127.0.0.1:7002",
@@ -1260,9 +1318,17 @@ private actor MockControlTransport: VelumControlTransport {
                     systemProxyEnabled: true,
                     enhancedModeEnabled: true,
                     lockdownState: .armedLockdown,
-                    pfAnchorActive: true
+                    pfAnchorActive: true,
+                    outboundMode: outboundMode,
+                    globalPolicy: globalPolicy,
+                    httpListen: httpListenByProfile[activeProfileName],
+                    socks5Listen: "127.0.0.1:6153"
                 )
             )
+        case let .setOutboundMode(mode, target):
+            outboundMode = mode
+            if let target { globalPolicy = target }
+            return .outboundModeUpdated(mode: outboundMode, globalPolicy: globalPolicy)
         case .listPolicies:
             return .policies(PoliciesSnapshot())
         case .listProfiles:

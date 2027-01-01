@@ -1,8 +1,8 @@
 #if canImport(SwiftUI)
 import SwiftUI
 
-/// Page 6 of the Velum Dashboard: level and subsystem filterable secret-redacted log viewer with
-/// incremental `after_seq` tailing and one-click Redacted Diagnostics Bundle export (V001).
+/// Redacted daemon log viewer (`Logbook`) with level and subsystem filters, incremental `after_seq`
+/// tailing, and one-click Redacted Diagnostics Bundle export (V001).
 public struct LogsDashboardView: View {
     @Bindable public var store: VelumStore
     @State private var exportedBundleJSON: String?
@@ -16,7 +16,7 @@ public struct LogsDashboardView: View {
         VStack(spacing: 0) {
             toolbar
             Divider()
-            logList
+            logTable
         }
         .task {
             await store.refreshLogs(reset: store.logs.isEmpty)
@@ -43,9 +43,12 @@ public struct LogsDashboardView: View {
                     Text(level.displayName).tag(level.rawValue)
                 }
             }
+            .controlSize(.small)
             .frame(maxWidth: 140)
 
             TextField("Subsystem (e.g. dns)", text: $store.logSubsystemFilter)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
                 .frame(maxWidth: 200)
                 .onSubmit {
                     Task { await store.refreshLogs(reset: true) }
@@ -57,6 +60,7 @@ public struct LogsDashboardView: View {
                 Label("Tail", systemImage: "arrow.down.circle")
             }
             .buttonStyle(.bordered)
+            .controlSize(.small)
 
             Spacer()
 
@@ -69,42 +73,68 @@ public struct LogsDashboardView: View {
                     }
                 }
             } label: {
-                Label("Export Diagnostics…", systemImage: "square.and.arrow.up")
+                Label("Export Diagnostics...", systemImage: "square.and.arrow.up")
             }
             .buttonStyle(.borderedProminent)
+            .controlSize(.small)
         }
-        .padding(14)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
-    private var logList: some View {
-        Group {
-            if store.logs.isEmpty {
-                ContentUnavailableView(
-                    "No Log Entries",
-                    systemImage: "doc.plaintext"
-                )
-            } else {
-                List(store.logs.reversed()) { entry in
-                    HStack(alignment: .top, spacing: 10) {
-                        Text(VelumFormatters.logTimestamp(entry.timestampUnixMs))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: 70, alignment: .leading)
+    @ViewBuilder
+    private var logTable: some View {
+        let entries = Array(store.logs.reversed())
+        if entries.isEmpty {
+            ContentUnavailableView("No Log Entries", systemImage: "doc.plaintext")
+        } else {
+            #if os(macOS)
+            Table(entries) {
+                TableColumn("Time") { entry in
+                    Text(VelumFormatters.logTimestamp(entry.timestampUnixMs))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .width(min: 74, ideal: 82, max: 96)
 
-                        CapabilityChip(entry.level.displayName, tint: levelColor(entry.level))
-                            .frame(width: 58)
+                TableColumn("Level") { entry in
+                    Text(entry.level.displayName)
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(levelColor(entry.level))
+                }
+                .width(min: 48, ideal: 56, max: 66)
 
-                        Text(entry.subsystem)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .frame(width: 120, alignment: .leading)
+                TableColumn("Subsystem") { entry in
+                    Text(entry.subsystem)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .width(min: 90, ideal: 120, max: 160)
 
-                        Text(entry.message)
-                            .font(.caption.monospaced())
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+                TableColumn("Message") { entry in
+                    Text(entry.message)
+                        .font(.caption.monospaced())
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                }
+                .width(min: 220, ideal: 460)
+            }
+            .tableStyle(.inset(alternatesRowBackgrounds: true))
+            #else
+            List(entries) { entry in
+                HStack(alignment: .top, spacing: 8) {
+                    Text(VelumFormatters.logTimestamp(entry.timestampUnixMs))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Text(entry.level.displayName)
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(levelColor(entry.level))
+                    Text(entry.message)
+                        .font(.caption.monospaced())
                 }
             }
+            #endif
         }
     }
 
@@ -112,7 +142,7 @@ public struct LogsDashboardView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Redacted Diagnostics Bundle")
-                    .font(.title3.bold())
+                    .font(.title3.weight(.semibold))
                 Spacer()
                 Button("Copy JSON") {
                     if let exportedBundleJSON {
@@ -132,7 +162,7 @@ public struct LogsDashboardView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
             }
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
         }
         .padding(20)
         #if os(macOS)

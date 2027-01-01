@@ -15,6 +15,21 @@ public enum VelumFormatters {
         "\(bytes(bytesPerSecond))/s"
     }
 
+    /// Compact integer-preferred throughput string for tight menu bar status indicators.
+    public static func compactRate(_ bytesPerSecond: UInt64) -> String {
+        let value = Double(bytesPerSecond)
+        switch bytesPerSecond {
+        case ..<1_024:
+            return "\(bytesPerSecond) B/s"
+        case ..<1_048_576:
+            return String(format: "%.0f KB/s", value / 1_024.0)
+        case ..<1_073_741_824:
+            return String(format: "%.1f MB/s", value / 1_048_576.0)
+        default:
+            return String(format: "%.1f GB/s", value / 1_073_741_824.0)
+        }
+    }
+
     /// Formats cumulative byte counts with binary 1024 units.
     public static func bytes(_ count: UInt64) -> String {
         let value = Double(count)
@@ -223,6 +238,124 @@ public struct ThroughputSparklineCanvas: View {
 
         context.fill(fillPath, with: .color(color.opacity(fillOpacity)))
         context.stroke(linePath, with: .color(color), lineWidth: 1.75)
+    }
+}
+
+/// Clean single-series smooth area+stroke `Canvas` sparkline for dedicated Upload / Download cards.
+public struct SingleSeriesSparklineCanvas: View {
+    public let samples: [UInt64]
+    public let color: Color
+
+    public init(samples: [UInt64], color: Color) {
+        self.samples = samples
+        self.color = color
+    }
+
+    public var body: some View {
+        Canvas { context, size in
+            guard size.width > 4, size.height > 4 else { return }
+            let maxSample = max(samples.max() ?? 0, 1)
+
+            // Subtle baseline and mid-line guide.
+            for fraction in [0.5, 1.0] {
+                let y = size.height * fraction - (fraction == 1.0 ? 0.5 : 0)
+                var grid = Path()
+                grid.move(to: CGPoint(x: 0, y: y))
+                grid.addLine(to: CGPoint(x: size.width, y: y))
+                context.stroke(grid, with: .color(.secondary.opacity(0.12)), lineWidth: 0.5)
+            }
+
+            guard !samples.isEmpty else { return }
+            let count = samples.count
+            let topPad: CGFloat = 4
+            let usableHeight = max(size.height - topPad - 1, 1)
+            let points: [CGPoint] = samples.enumerated().map { idx, val in
+                let x = count > 1 ? CGFloat(idx) * (size.width / CGFloat(count - 1)) : size.width
+                let ratio = CGFloat(Double(val) / Double(maxSample))
+                let y = size.height - 1 - (ratio * usableHeight)
+                return CGPoint(x: x, y: y)
+            }
+
+            var linePath = Path()
+            var fillPath = Path()
+            if points.count == 1 {
+                let y = points[0].y
+                linePath.move(to: CGPoint(x: 0, y: y))
+                linePath.addLine(to: CGPoint(x: size.width, y: y))
+                fillPath.move(to: CGPoint(x: 0, y: size.height))
+                fillPath.addLine(to: CGPoint(x: 0, y: y))
+                fillPath.addLine(to: CGPoint(x: size.width, y: y))
+                fillPath.addLine(to: CGPoint(x: size.width, y: size.height))
+                fillPath.closeSubpath()
+            } else {
+                linePath.move(to: points[0])
+                fillPath.move(to: CGPoint(x: points[0].x, y: size.height))
+                fillPath.addLine(to: points[0])
+                for i in 1..<points.count {
+                    let prev = points[i - 1]
+                    let curr = points[i]
+                    let midX = (prev.x + curr.x) * 0.5
+                    let ctrl1 = CGPoint(x: midX, y: prev.y)
+                    let ctrl2 = CGPoint(x: midX, y: curr.y)
+                    linePath.addCurve(to: curr, control1: ctrl1, control2: ctrl2)
+                    fillPath.addCurve(to: curr, control1: ctrl1, control2: ctrl2)
+                }
+                fillPath.addLine(to: CGPoint(x: size.width, y: size.height))
+                fillPath.closeSubpath()
+            }
+
+            let gradient = Gradient(colors: [color.opacity(0.24), color.opacity(0.02)])
+            context.fill(
+                fillPath,
+                with: .linearGradient(
+                    gradient,
+                    startPoint: CGPoint(x: 0, y: 0),
+                    endPoint: CGPoint(x: 0, y: size.height)
+                )
+            )
+            context.stroke(linePath, with: .color(color), lineWidth: 1.5)
+        }
+    }
+}
+
+/// Shared clean card surface modifier replacing heavy nested gray-box soup across macOS views.
+public struct VelumCardModifier: ViewModifier {
+    public let cornerRadius: CGFloat
+    public let padding: CGFloat
+
+    public init(cornerRadius: CGFloat = 10, padding: CGFloat = 14) {
+        self.cornerRadius = cornerRadius
+        self.padding = padding
+    }
+
+    public func body(content: Content) -> some View {
+        content
+            .padding(padding)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color.primary.opacity(0.035))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
+    }
+}
+
+extension View {
+    public func velumCard(cornerRadius: CGFloat = 10, padding: CGFloat = 14) -> some View {
+        modifier(VelumCardModifier(cornerRadius: cornerRadius, padding: padding))
+    }
+}
+
+/// Compact RTT color helper consistent across menu bar, Policy tiles, and Activity metrics.
+public enum VelumLatencyStyle {
+    public static func color(for rttMs: UInt64?, inCooldown: Bool = false) -> Color {
+        if inCooldown { return .red }
+        guard let rttMs else { return .secondary }
+        if rttMs < 120 { return .green }
+        if rttMs < 280 { return .orange }
+        return .orange
     }
 }
 

@@ -1163,6 +1163,107 @@ FINAL,PROXY,dns-failed
 }
 
 #[test]
+fn router_engine_outbound_mode_overrides_rule_direct_and_global() {
+    use crate::OutboundMode;
+
+    let rules_text = "\
+        DOMAIN,ads.example.com,REJECT,pre-matching\n\
+        DOMAIN,direct.example.com,DIRECT\n\
+        IP-CIDR,203.0.113.0/24,PROXY\n\
+        FINAL,SMART\n";
+    let snapshot = Arc::new(
+        RouterSnapshot::from_rules_text(rules_text, &RuleResources::new(), Arc::new(EmptyGeoAsn))
+            .expect("compile rules"),
+    );
+    let engine = RouterEngine::new(snapshot);
+    let dns = MockDns::new();
+
+    // Default Rule mode preserves pre-matching and normal rule evaluation.
+    assert_eq!(
+        engine.routing_mode(),
+        (OutboundMode::Rule, Arc::from("DIRECT"))
+    );
+    assert!(engine.evaluate_dns_pre_match("ads.example.com").is_some());
+    let rule_dec = block_on(engine.evaluate(&domain_meta("ads.example.com", 443), None, &dns));
+    assert_eq!(rule_dec.action, RuleAction::Reject);
+
+    // Direct mode bypasses pre-matching and all rules immediately.
+    engine.set_routing_mode(OutboundMode::Direct, None);
+    assert_eq!(
+        engine.routing_mode(),
+        (OutboundMode::Direct, Arc::from("DIRECT"))
+    );
+    assert!(engine.evaluate_dns_pre_match("ads.example.com").is_none());
+    let Phase1Result::Decided(direct_p1) =
+        engine.evaluate_phase1(&domain_meta("ads.example.com", 443), None)
+    else {
+        panic!("Direct mode must decide immediately in Phase 1");
+    };
+    assert_eq!(direct_p1.action, RuleAction::Direct);
+    assert_eq!(
+        direct_p1.attribution.rule_summary.as_ref(),
+        "OUTBOUND-MODE,DIRECT"
+    );
+    assert_eq!(direct_p1.attribution.source_line, 0);
+    let direct_ro =
+        block_on(engine.evaluate_readonly(&domain_meta("foreign.example.org", 443), None, &dns));
+    assert_eq!(direct_ro.action, RuleAction::Direct);
+
+    // Global mode routes external targets to global_policy while keeping loopback/link-local direct.
+    engine.set_routing_mode(OutboundMode::Global, Some(Arc::from("Proxy")));
+    assert_eq!(
+        engine.routing_mode(),
+        (OutboundMode::Global, Arc::from("Proxy"))
+    );
+    assert!(engine.evaluate_dns_pre_match("ads.example.com").is_none());
+
+    let global_dec = block_on(engine.evaluate(&domain_meta("direct.example.com", 443), None, &dns));
+    assert_eq!(global_dec.action, RuleAction::Policy("Proxy".to_owned()));
+    assert_eq!(
+        global_dec.attribution.rule_summary.as_ref(),
+        "OUTBOUND-MODE,GLOBAL"
+    );
+
+    for local_meta in [
+        ip_meta("127.0.0.1".parse().unwrap(), 6152),
+        ip_meta("::1".parse().unwrap(), 6152),
+        ip_meta("169.254.10.20".parse().unwrap(), 80),
+        ip_meta("fe80::1".parse().unwrap(), 80),
+        domain_meta("localhost", 8080),
+        domain_meta("LOCALHOST.", 8080),
+    ] {
+        let dec = block_on(engine.evaluate(&local_meta, None, &dns));
+        assert_eq!(
+            dec.action,
+            RuleAction::Direct,
+            "loopback/link-local target {:?} must bypass Global proxy",
+            local_meta.target.host
+        );
+        assert_eq!(
+            dec.attribution.rule_summary.as_ref(),
+            "OUTBOUND-MODE,GLOBAL"
+        );
+    }
+
+    // Global mode with built-in DIRECT and REJECT target names maps to built-in RuleAction.
+    engine.set_routing_mode(OutboundMode::Global, Some(Arc::from("DIRECT")));
+    let g_dir = block_on(engine.evaluate(&domain_meta("example.com", 443), None, &dns));
+    assert_eq!(g_dir.action, RuleAction::Direct);
+
+    engine.set_routing_mode(OutboundMode::Global, Some(Arc::from("REJECT")));
+    let g_rej = block_on(engine.evaluate(&domain_meta("example.com", 443), None, &dns));
+    assert_eq!(g_rej.action, RuleAction::Reject);
+
+    // Switching back to Rule preserves global_policy when None is passed.
+    engine.set_routing_mode(OutboundMode::Rule, None);
+    assert_eq!(
+        engine.routing_mode(),
+        (OutboundMode::Rule, Arc::from("REJECT"))
+    );
+    assert!(engine.evaluate_dns_pre_match("ads.example.com").is_some());
+}
+
+#[test]
 fn domain_set_matcher_memory_footprint_and_deduplication_sanity() {
     use crate::{DomainSetMatcher, parse_domain_set, parse_domain_set_matcher};
 

@@ -1,29 +1,15 @@
 #if canImport(SwiftUI)
 import SwiftUI
 
-/// Page 1 of the Velum Dashboard: live throughput sparkline, cumulative traffic breakdowns,
-/// system health telemetry, and emergency `LockdownHold` / NTP clock-skew banners (V001).
+/// Panel 2 (`Overview`): focused takeover switches (`System Proxy`, `Enhanced Mode`), fail-closed
+/// `VIF Lockdown` control, and local inbound listener endpoints with one-click copy helpers (V001).
 public struct OverviewDashboardView: View {
     @Bindable public var store: VelumStore
+    @State private var copiedShellNotice: Bool = false
+    @State private var copiedTelegramNotice: Bool = false
 
     public init(store: VelumStore) {
         self.store = store
-    }
-
-    public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                alertBanners
-                headerBar
-                throughputCard
-                trafficBreakdownGrid
-                systemHealthGrid
-            }
-            .padding(20)
-        }
-        .task {
-            await store.refreshOverview()
-        }
     }
 
     private var isCaptiveBypassActive: Bool {
@@ -33,298 +19,284 @@ public struct OverviewDashboardView: View {
         return false
     }
 
-    @ViewBuilder
-    private var alertBanners: some View {
-        if store.isInLockdownHold {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.shield.fill")
-                    .foregroundStyle(.white)
-                Text("Traffic Locked")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                Spacer()
-                Button("Unlock") {
-                    Task { await store.emergencyDisarmViaHelper() }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.white)
-                .foregroundStyle(.red)
-                .controlSize(.small)
+    public var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                takeoverSection
+                securityAndInboundsSection
             }
-            .padding(12)
-            .background(Color.red, in: RoundedRectangle(cornerRadius: 10))
+            .padding(20)
         }
-
-        if case let .captivePortalBypass(remaining) = store.effectiveLockdownState {
-            HStack(spacing: 10) {
-                Image(systemName: "wifi.exclamationmark")
-                    .foregroundStyle(.orange)
-                Text("Wi-Fi Bypass (\(remaining)s)")
-                    .font(.subheadline.weight(.medium))
-                Spacer()
-                Button("End") {
-                    Task { await store.setLockdown(true) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+        .task {
+            await store.refreshOverview()
+            if store.compiledProfile == nil {
+                await store.refreshCompiledProfile()
             }
-            .padding(10)
-            .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
-        }
-
-        if let reloadErr = store.overview?.lastReloadError, !reloadErr.isEmpty {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Reload Failed")
-                        .font(.subheadline.weight(.semibold))
-                    Text(reloadErr)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-                Spacer()
-                Button("Retry") {
-                    Task { await store.reloadProfile() }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            if store.telegramLinks == nil {
+                await store.refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
             }
-            .padding(10)
-            .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
-        }
-
-        if let skew = store.overview?.clockSkewWarning, !skew.isEmpty {
-            HStack(spacing: 10) {
-                Image(systemName: "clock.badge.exclamationmark")
-                    .foregroundStyle(.orange)
-                Text("Clock Skew: \(skew)")
-                    .font(.subheadline)
-                Spacer()
-            }
-            .padding(10)
-            .background(Color.yellow.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
-        }
-
-        if !store.daemonReachable {
-            HStack(spacing: 10) {
-                Image(systemName: "bolt.horizontal.circle")
-                    .foregroundStyle(.secondary)
-                Text("Daemon Offline")
-                    .font(.subheadline.weight(.medium))
-                Spacer()
-                Button("Retry") {
-                    Task { await store.refreshOverview() }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-            .padding(10)
-            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
         }
     }
 
-    private var headerBar: some View {
-        HStack(alignment: .center, spacing: 12) {
-            HStack(spacing: 8) {
-                LockdownBadgeView(state: store.effectiveLockdownState)
-                if let ov = store.overview {
-                    Text(ov.activeProfile)
-                        .font(.headline)
-                    Text("v\(ov.daemonVersion)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
+    // MARK: - Section 1: Network Takeover
+
+    private var takeoverSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("NETWORK TAKEOVER")
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(minimum: 260), spacing: 12),
+                    GridItem(.flexible(minimum: 260), spacing: 12),
+                ],
+                spacing: 12
+            ) {
+                systemProxyCard
+                enhancedModeCard
             }
-            Spacer()
-            HStack(spacing: 12) {
+        }
+    }
+
+    private var systemProxyCard: some View {
+        let enabled = store.overview?.systemProxyEnabled ?? false
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("System Proxy", systemImage: "network")
+                    .font(.headline)
+                Spacer()
                 Toggle(
                     "System Proxy",
                     isOn: Binding(
-                        get: { store.overview?.systemProxyEnabled ?? false },
+                        get: { enabled },
                         set: { value in Task { await store.setSystemProxy(value) } }
                     )
                 )
+                .labelsHidden()
                 .toggleStyle(.switch)
+            }
 
+            Spacer(minLength: 8)
+
+            statusFooter(
+                active: enabled,
+                color: enabled ? .green : .secondary,
+                text: enabled ? "Active (\(store.primaryHttpListen))" : "Disabled"
+            )
+        }
+        .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
+        .velumCard()
+    }
+
+    private var enhancedModeCard: some View {
+        let enabled = store.overview?.enhancedModeEnabled ?? false
+        let utunSummary: String = {
+            guard enabled else { return "Disabled" }
+            let iface = store.overview?.utunInterface ?? "utun"
+            if let mtu = store.overview?.utunMtu {
+                return "Active (\(iface), MTU \(mtu))"
+            }
+            return "Active (\(iface))"
+        }()
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Enhanced Mode", systemImage: "point.3.connected.trianglepath.dotted")
+                    .font(.headline)
+                Spacer()
                 Toggle(
                     "Enhanced Mode",
                     isOn: Binding(
-                        get: { store.overview?.enhancedModeEnabled ?? false },
+                        get: { enabled },
                         set: { value in Task { await store.setEnhancedMode(value) } }
                     )
                 )
+                .labelsHidden()
                 .toggleStyle(.switch)
+            }
 
-                if store.overview?.enhancedModeEnabled == true && !isCaptiveBypassActive {
-                    Button {
-                        Task { await store.triggerCaptiveBypass(durationSecs: 300) }
-                    } label: {
-                        Label("Wi-Fi Bypass", systemImage: "wifi")
+            Spacer(minLength: 8)
+
+            HStack(spacing: 8) {
+                statusFooter(
+                    active: enabled,
+                    color: isCaptiveBypassActive ? .orange : (enabled ? .green : .secondary),
+                    text: utunSummary
+                )
+                Spacer()
+                if case let .captivePortalBypass(remaining) = store.effectiveLockdownState {
+                    Button("End Bypass (\(remaining)s)") {
+                        Task { await store.setLockdown(true) }
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else if enabled {
+                    Button("Wi-Fi Bypass") {
+                        Task { await store.triggerCaptiveBypass(durationSecs: 300) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
         }
+        .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
+        .velumCard()
     }
 
-    private var throughputCard: some View {
-        let ov = store.overview
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Real-Time Throughput (60s)")
-                    .font(.headline)
-                Spacer()
-                HStack(spacing: 16) {
-                    Label(
-                        VelumFormatters.rate(ov?.uploadBps ?? 0),
-                        systemImage: "arrow.up.circle.fill"
-                    )
-                    .foregroundStyle(.teal)
-                    .font(.subheadline.monospacedDigit().weight(.semibold))
+    // MARK: - Section 2: Security & Local Inbounds
 
-                    Label(
-                        VelumFormatters.rate(ov?.downloadBps ?? 0),
-                        systemImage: "arrow.down.circle.fill"
-                    )
-                    .foregroundStyle(.blue)
-                    .font(.subheadline.monospacedDigit().weight(.semibold))
-                }
-            }
-
-            ThroughputSparklineCanvas(
-                uploadSamples: ov?.sparklineUpBps ?? [],
-                downloadSamples: ov?.sparklineDownBps ?? []
-            )
-            .frame(height: 110)
-
-            HStack(spacing: 18) {
-                Label("Active TCP: \(ov?.activeTcpFlows ?? 0)", systemImage: "network")
-                Label("Active UDP: \(ov?.activeUdpFlows ?? 0)", systemImage: "dot.radiowaves.left.and.right")
-                if let iface = ov?.primaryInterface {
-                    Label("Egress: \(iface)", systemImage: "cable.connector")
-                }
-                Spacer()
-                if let uptime = ov?.uptimeSecs {
-                    Text("Uptime \(VelumFormatters.duration(uptime))")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
-        }
-        .padding(16)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    private var trafficBreakdownGrid: some View {
-        let totals = store.overview?.trafficTotals ?? TrafficTotals()
-        return LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 220), spacing: 12)],
-            spacing: 12
-        ) {
-            metricCard(
-                title: "Proxied Traffic",
-                primary: VelumFormatters.bytes(totals.proxyTx + totals.proxyRx),
-                detail: "Up \(VelumFormatters.bytes(totals.proxyTx)) · Down \(VelumFormatters.bytes(totals.proxyRx))",
-                symbol: "arrow.triangle.branch"
-            )
-            metricCard(
-                title: "Direct Traffic",
-                primary: VelumFormatters.bytes(totals.directTx + totals.directRx),
-                detail: "Up \(VelumFormatters.bytes(totals.directTx)) · Down \(VelumFormatters.bytes(totals.directRx))",
-                symbol: "arrow.right.circle"
-            )
-            metricCard(
-                title: "Rejected Flows",
-                primary: "\(totals.rejectedFlows)",
-                detail: nil,
-                symbol: "hand.raised"
-            )
-            metricCard(
-                title: "DNS Queries",
-                primary: "\(totals.dnsQueries)",
-                detail: "TCP \(VelumFormatters.bytes(totals.tcpTx + totals.tcpRx)) · UDP \(VelumFormatters.bytes(totals.udpTx + totals.udpRx))",
-                symbol: "waveform.path.ecg"
-            )
-        }
-    }
-
-    private var systemHealthGrid: some View {
-        let ov = store.overview
-        let utunLabel: String? = {
-            guard let utun = ov?.utunInterface else { return nil }
-            if let mtu = ov?.utunMtu {
-                return "\(utun) (MTU \(mtu))"
-            }
-            return utun
-        }()
-
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("System Health")
-                .font(.headline)
-
+    private var securityAndInboundsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("SECURITY & LOCAL INBOUNDS")
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 220), spacing: 12)],
+                columns: [
+                    GridItem(.flexible(minimum: 260), spacing: 12),
+                    GridItem(.flexible(minimum: 260), spacing: 12),
+                ],
                 spacing: 12
             ) {
-                metricCard(
-                    title: "Interfaces",
-                    primary: ov?.primaryInterface ?? "None",
-                    detail: utunLabel,
-                    symbol: "point.3.connected.trianglepath.dotted"
-                )
-                metricCard(
-                    title: "Tier-1 DoQ",
-                    primary: ov?.tier1DnsRttMs.map { "\($0) ms" } ?? "--",
-                    detail: nil,
-                    symbol: "bolt.shield"
-                )
-                metricCard(
-                    title: "Tier-2 DNS",
-                    primary: ov?.tier2DnsRttMs.map { "\($0) ms" } ?? "--",
-                    detail: nil,
-                    symbol: "globe"
-                )
-                metricCard(
-                    title: "pf Anchor",
-                    primary: store.effectivePfAnchorActive ? "Loaded" : "Inactive",
-                    detail: store.effectiveLockdownState.displayLabel,
-                    symbol: "checkmark.shield",
-                    isError: store.isInLockdownHold
-                )
+                vifLockdownCard
+                localListenersCard
             }
         }
     }
 
-    private func metricCard(
-        title: String,
-        primary: String,
-        detail: String?,
-        symbol: String,
-        isError: Bool = false
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label(title, systemImage: symbol)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
+    private var vifLockdownCard: some View {
+        let state = store.effectiveLockdownState
+        let isArmed: Bool = {
+            switch state {
+            case .armedLockdown, .lockdownHold: return true
+            case .disarmed, .armedFailOpen, .captivePortalBypass: return false
             }
-            Text(primary)
-                .font(.title3.monospacedDigit().weight(.semibold))
-                .foregroundStyle(isError ? Color.red : Color.primary)
-            if let detail, !detail.isEmpty {
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+        }()
+        let footerColor: Color = {
+            switch state {
+            case .armedLockdown: return .green
+            case .lockdownHold: return .red
+            case .armedFailOpen, .captivePortalBypass: return .orange
+            case .disarmed: return .secondary
+            }
+        }()
+        let footerText: String = {
+            switch state {
+            case .armedLockdown: return "Fail-closed pf com.velum armed"
+            case .lockdownHold: return "Traffic locked (daemon offline)"
+            case .armedFailOpen: return "DNS leak guard active (fail-open)"
+            case let .captivePortalBypass(rem): return "Wi-Fi login bypass (\(rem)s remaining)"
+            case .disarmed: return "Disarmed"
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("VIF Lockdown", systemImage: "lock.shield")
+                    .font(.headline)
+                Spacer()
+                Toggle(
+                    "VIF Lockdown",
+                    isOn: Binding(
+                        get: { isArmed },
+                        set: { value in Task { await store.setLockdown(value) } }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 8) {
+                statusFooter(active: isArmed, color: footerColor, text: footerText)
+                Spacer()
+                if store.isInLockdownHold {
+                    Button("Unlock") {
+                        Task { await store.emergencyDisarmViaHelper() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                }
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+        .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
+        .velumCard()
+    }
+
+    private var localListenersCard: some View {
+        let httpAddr = store.overview?.httpListen ?? store.compiledProfile?.general.httpListen ?? "Disabled"
+        let socksAddr = store.overview?.socks5Listen ?? store.compiledProfile?.general.socks5Listen ?? "Disabled"
+        let mtprotoAddr = store.telegramLinks?.listen ?? store.compiledProfile?.general.mtprotoListen ?? "Disabled"
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Label("Local Listeners", systemImage: "terminal")
+                .font(.headline)
+
+            VStack(spacing: 6) {
+                listenerRow(label: "HTTP", value: httpAddr)
+                listenerRow(label: "SOCKS5", value: socksAddr)
+                listenerRow(label: "MTProto", value: mtprotoAddr)
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 8) {
+                Button(copiedShellNotice ? "Copied Export" : "Copy Shell Export") {
+                    VelumClipboard.copy(store.shellExportCommand)
+                    copiedShellNotice = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(2))
+                        copiedShellNotice = false
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if let firstLink = store.telegramLinks?.links.first {
+                    Button(copiedTelegramNotice ? "Copied tg:// Link" : "Copy Telegram Link") {
+                        VelumClipboard.copy(firstLink)
+                        copiedTelegramNotice = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(2))
+                            copiedTelegramNotice = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
+        .velumCard()
+    }
+
+    private func listenerRow(label: String, value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 64, alignment: .leading)
+            Text(value)
+                .font(.caption.monospaced())
+                .lineLimit(1)
+                .textSelection(.enabled)
+            Spacer()
+        }
+    }
+
+    private func statusFooter(active: Bool, color: Color, text: String) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(active ? .primary : .secondary)
+                .lineLimit(1)
+        }
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
     }
 }
 #endif

@@ -21,6 +21,38 @@ pub enum TransportProtocol {
     Udp,
 }
 
+/// Global outbound routing mode override applied by `RouterEngine` (V001).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundMode {
+    /// Evaluate `[Rule]` entries in top-to-bottom order.
+    #[default]
+    Rule,
+    /// Bypass `[Rule]` evaluation and send every session directly out the primary interface.
+    Direct,
+    /// Bypass `[Rule]` evaluation and send every non-loopback session to the configured global
+    /// target policy.
+    Global,
+}
+
+impl OutboundMode {
+    /// Returns the canonical lowercase wire identifier (`"rule"`, `"direct"`, or `"global"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Direct => "direct",
+            Self::Global => "global",
+        }
+    }
+}
+
+impl fmt::Display for OutboundMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Inbound listener or interface that accepted a client session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InboundSource {
