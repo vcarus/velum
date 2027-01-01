@@ -142,14 +142,10 @@ jobs:
           for entry in $kani_matrix; do
             pkg="${entry%:*}"
             expected="${entry#*:}"
-            noun="harnesses"
-            if [ "$expected" -eq 1 ]; then
-              noun="harness"
-            fi
             pkg_log="$RUNNER_TEMP/kani-${pkg}.log"
             cargo kani -p "$pkg" --jobs 4 --output-format terse --lib | tee "$pkg_log"
             cat "$pkg_log" >> "$RUNNER_TEMP/kani.log"
-            grep -q "Complete - ${expected} successfully verified ${noun}, 0 failures, ${expected} total" "$pkg_log"
+            grep -Eq "Complete - ${expected} successfully verified harnesses?, 0 failures, ${expected} total" "$pkg_log"
           done
           if grep -q 'VERIFICATION:- FAILED' "$RUNNER_TEMP/kani.log"; then
             echo "::error::Kani verification failed" >&2

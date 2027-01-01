@@ -76,6 +76,7 @@ jobs:
           mdbook build
           mkdir -p site
           cp -R target/book/. site/
+          cp docs/theme/favicon.png site/favicon.png
           test -f site/index.html
           test -f site/assets/logo.png
           test -f site/favicon.png
