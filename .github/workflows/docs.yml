@@ -92,6 +92,7 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import pathlib
+          import re
           import shutil
 
           built = pathlib.Path("target/doc")
@@ -102,6 +103,20 @@ jobs:
               shutil.rmtree(api)
           shutil.copytree(built, api)
           (api / ".lock").unlink(missing_ok=True)
+          # rustdoc emits `<script src=".../trait.impl/.../trait.Foo.js">` on public trait pages
+          # even when no external library crate implements the trait yet; materialize empty JS
+          # stubs so neither browsers nor the site crawler hit 404s.
+          trait_script = re.compile(r'src="([^"]*trait\.impl/[^"]+\.js)"')
+          stubbed = 0
+          for html_path in sorted(api.rglob("trait.*.html")):
+              text = html_path.read_text(encoding="utf-8", errors="replace")
+              for rel in trait_script.findall(text):
+                  js_path = (html_path.parent / rel).resolve()
+                  if str(js_path).startswith(str(api.resolve())) and not js_path.exists():
+                      js_path.parent.mkdir(parents=True, exist_ok=True)
+                      js_path.write_text("", encoding="utf-8")
+                      stubbed += 1
+          print(f"materialized {stubbed} empty rustdoc trait.impl JS stubs")
           (api / "index.html").write_text(
               "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
               "<link rel=\"icon\" href=\"../favicon.png\">"
