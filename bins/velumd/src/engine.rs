@@ -1316,6 +1316,16 @@ impl DaemonState {
         name: Option<&str>,
         only_due: bool,
     ) -> Result<usize> {
+        self.refresh_external_resources_staged_inner(name, only_due, false)
+            .await
+    }
+
+    async fn refresh_external_resources_staged_inner(
+        self: &Arc<Self>,
+        name: Option<&str>,
+        only_due: bool,
+        probe_smart_before_stage2: bool,
+    ) -> Result<usize> {
         let _refresh_guard = self.refresh_lock.lock().await;
         let (profile, ext_statuses) = {
             let guard = self
@@ -1383,14 +1393,24 @@ impl DaemonState {
             let _ = self.apply_profile(cur_name, cur_path, cur_raw).await?;
         }
 
-        // Stage 2: Refresh remaining external resources (`RuleSet`, `DomainSet`, `GeoIpMmdb`) and
-        // any remote `.sgmodule` files using the freshly reloaded routing/policy state.
-        let updated_profile = self
+        // Calibrate `Smart` groups in bottom-up topological order (`RelayHK` carrier before parent
+        // `SMART`) whenever startup bootstrap runs or newly fetched `policy-path` nodes arrived so
+        // Stage 2 `RuleSet`/`DomainSet` fetches never stall on unprobed dead static candidates.
+        let post_stage1_profile = self
             .active_profile
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .profile
             .clone();
+        if (probe_smart_before_stage2 || pp_updated > 0)
+            && has_probable_smart_groups(&post_stage1_profile)
+        {
+            self.probe_all_smart_groups_topo().await;
+        }
+
+        // Stage 2: Refresh remaining external resources (`RuleSet`, `DomainSet`, `GeoIpMmdb`) and
+        // any remote `.sgmodule` files using the freshly reloaded routing/policy state.
+        let updated_profile = post_stage1_profile;
         let stage2_dialer = self.make_failover_fetch_dialer(updated_profile.clone());
         let (rest_updated, rest_errors) = refresh_remote_resources_matching(
             &updated_profile,
@@ -1982,21 +2002,28 @@ impl VelumRuntime {
         let mut bootstrap_shutdown = state.shutdown_tx.subscribe();
         let bootstrap_task = tokio::spawn(async move {
             let work = async {
-                if bootstrap_state.has_due_remote_resources()
-                    && let Err(err) = bootstrap_state
-                        .refresh_external_resources_staged(None, true)
+                let mut probed_in_refresh = false;
+                if bootstrap_state.has_due_remote_resources() {
+                    match bootstrap_state
+                        .refresh_external_resources_staged_inner(None, true, true)
                         .await
-                {
-                    warn!(error = %err, "startup external resource bootstrap failed");
+                    {
+                        Ok(_) => probed_in_refresh = true,
+                        Err(err) => {
+                            warn!(error = %err, "startup external resource bootstrap failed")
+                        }
+                    }
                 }
-                let active_profile = bootstrap_state
-                    .active_profile
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .profile
-                    .clone();
-                if has_probable_smart_groups(&active_profile) {
-                    bootstrap_state.probe_all_smart_groups_topo().await;
+                if !probed_in_refresh {
+                    let active_profile = bootstrap_state
+                        .active_profile
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .profile
+                        .clone();
+                    if has_probable_smart_groups(&active_profile) {
+                        bootstrap_state.probe_all_smart_groups_topo().await;
+                    }
                 }
             };
             tokio::select! {
@@ -2883,9 +2910,10 @@ impl OutboundDialer for FailoverFetchDialer {
             let snap = self.policy_lookup.load();
             let mut tried_direct = false;
             let mut last_err: Option<DialError> = None;
-            // Per-candidate connect ceiling so a blackholed primary or DIRECT path fails over
-            // well within `ResourceFetcher`'s 30 s end-to-end budget (V001).
-            const CANDIDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+            // Per-candidate connect ceiling sized above `SmartGroup`'s 4 s per-member pre-connect
+            // timeout so unprobed smart failover across dead candidates completes before outer
+            // failover fires (V001).
+            const CANDIDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
             let primary_action = match self.router_engine.evaluate_phase1(&meta, None) {
                 Phase1Result::Decided(decision) => Some(decision.action),

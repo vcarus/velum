@@ -23,6 +23,10 @@ use zeroize::Zeroizing;
 /// Default periodic refresh interval (12 hours) when a group or resource omits `update-interval`.
 pub const DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS: u64 = 43_200;
 
+/// Maximum concurrent remote resource HTTPS fetches in flight during one refresh pass so 25+
+/// `RULE-SET` and `DOMAIN-SET` URLs complete in parallel without exhausting descriptors.
+const MAX_CONCURRENT_RESOURCE_FETCHES: usize = 6;
+
 /// Collected external resources ready for compiling [`velum_rule_engine::RouterSnapshot`] and
 /// expanding `policy-path` proxy groups.
 pub struct LoadedExternalResources {
@@ -200,8 +204,7 @@ where
 {
     let descriptors = collect_resource_descriptors(profile);
     let mut seen_keys = HashSet::new();
-    let mut updated_count = 0usize;
-    let mut errors = Vec::new();
+    let mut due_descriptors = Vec::new();
 
     for desc in descriptors {
         if let Some(wanted) = filter_name
@@ -217,10 +220,76 @@ where
         if !seen_keys.insert(desc.cache_key.clone()) {
             continue;
         }
-        match cache
-            .refresh(&desc.cache_key, &desc.url, fetcher, dialer)
-            .await
-        {
+        due_descriptors.push(desc);
+    }
+
+    if due_descriptors.is_empty() {
+        return (0, Vec::new());
+    }
+
+    type FetchSlot<'a> = std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = (
+                        usize,
+                        ResourceDescriptor,
+                        Result<RefreshOutcome, velum_fetch::FetchError>,
+                    ),
+                > + Send
+                + 'a,
+        >,
+    >;
+
+    let total = due_descriptors.len();
+    let mut outcomes: Vec<
+        Option<(
+            ResourceDescriptor,
+            Result<RefreshOutcome, velum_fetch::FetchError>,
+        )>,
+    > = (0..total).map(|_| None).collect();
+    let mut pending_iter = due_descriptors.into_iter().enumerate();
+    let mut in_flight: Vec<FetchSlot<'_>> =
+        Vec::with_capacity(MAX_CONCURRENT_RESOURCE_FETCHES.min(total));
+
+    let make_fut = |idx: usize, desc: ResourceDescriptor| -> FetchSlot<'_> {
+        Box::pin(async move {
+            let res = cache
+                .refresh(&desc.cache_key, &desc.url, fetcher, dialer)
+                .await;
+            (idx, desc, res)
+        })
+    };
+
+    for _ in 0..MAX_CONCURRENT_RESOURCE_FETCHES {
+        if let Some((idx, desc)) = pending_iter.next() {
+            in_flight.push(make_fut(idx, desc));
+        } else {
+            break;
+        }
+    }
+
+    while !in_flight.is_empty() {
+        let (done_pos, output) = std::future::poll_fn(|cx| {
+            for (pos, fut) in in_flight.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(out) = fut.as_mut().poll(cx) {
+                    return std::task::Poll::Ready((pos, out));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        drop(in_flight.swap_remove(done_pos));
+        let (idx, desc, res) = output;
+        outcomes[idx] = Some((desc, res));
+        if let Some((next_idx, next_desc)) = pending_iter.next() {
+            in_flight.push(make_fut(next_idx, next_desc));
+        }
+    }
+
+    let mut updated_count = 0usize;
+    let mut errors = Vec::new();
+    for (desc, res) in outcomes.into_iter().flatten() {
+        match res {
             Ok(RefreshOutcome::Updated(_)) => {
                 updated_count += 1;
             }

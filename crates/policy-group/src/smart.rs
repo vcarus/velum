@@ -66,6 +66,9 @@ pub struct SmartConfig {
     pub max_cooldown: Duration,
     /// Baseline score in milliseconds assigned to members that have not yet recorded an RTT sample.
     pub unknown_rtt_ms: f64,
+    /// Maximum pre-connect dial wait per candidate before penalizing the member and failing over
+    /// to the next candidate (`4 s` default, well below outer fetch and client connect ceilings).
+    pub per_attempt_dial_timeout: Duration,
 }
 
 impl Default for SmartConfig {
@@ -77,6 +80,7 @@ impl Default for SmartConfig {
             base_cooldown: Duration::from_secs(5),
             max_cooldown: Duration::from_secs(60),
             unknown_rtt_ms: 500.0,
+            per_attempt_dial_timeout: Duration::from_secs(4),
         }
     }
 }
@@ -97,6 +101,9 @@ impl SmartConfig {
         }
         if self.max_cooldown < self.base_cooldown {
             self.max_cooldown = self.base_cooldown;
+        }
+        if self.per_attempt_dial_timeout < Duration::from_millis(20) {
+            self.per_attempt_dial_timeout = Duration::from_millis(20);
         }
         self
     }
@@ -741,7 +748,21 @@ impl OutboundDialer for SmartGroup {
 
             for member in candidates {
                 let start = Instant::now();
-                match member.dial_tcp(target, early).await {
+                let dial_outcome = match tokio::time::timeout(
+                    self.config.per_attempt_dial_timeout,
+                    member.dial_tcp(target, early),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(DialError::PreConnect(format!(
+                        "smart group '{}' dial via '{}' timed out after {} ms",
+                        self.name,
+                        member.name(),
+                        self.config.per_attempt_dial_timeout.as_millis()
+                    ))),
+                };
+                match dial_outcome {
                     Ok(stream) => {
                         self.record_dial_success(member.name(), start.elapsed());
                         return Ok(stream);
@@ -792,7 +813,21 @@ impl OutboundDialer for SmartGroup {
 
             for member in candidates {
                 let start = Instant::now();
-                match member.dial_udp(target).await {
+                let dial_outcome = match tokio::time::timeout(
+                    self.config.per_attempt_dial_timeout,
+                    member.dial_udp(target),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(DialError::PreConnect(format!(
+                        "smart group '{}' UDP dial via '{}' timed out after {} ms",
+                        self.name,
+                        member.name(),
+                        self.config.per_attempt_dial_timeout.as_millis()
+                    ))),
+                };
+                match dial_outcome {
                     Ok(datagram) => {
                         self.record_dial_success(member.name(), start.elapsed());
                         return Ok(datagram);

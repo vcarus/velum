@@ -1045,6 +1045,7 @@ async fn model_check_smart_group_preconnect_failover_vs_postconnect_non_replay()
         base_cooldown: Duration::from_secs(10),
         max_cooldown: Duration::from_secs(40),
         unknown_rtt_ms: 500.0,
+        ..SmartConfig::default()
     };
     let t0 = Instant::now();
     let names = ["M0", "M1", "M2"];
@@ -1488,6 +1489,7 @@ async fn smart_group_policy_priority_and_traffic_driven_half_open_recovery() {
             base_cooldown: Duration::from_millis(40),
             max_cooldown: Duration::from_millis(200),
             unknown_rtt_ms: 500.0,
+            ..SmartConfig::default()
         },
     )
     .expect("recover group")
@@ -1610,4 +1612,56 @@ async fn smart_group_policy_priority_and_traffic_driven_half_open_recovery() {
     auto_smart.record_probe_rtt("Sub-HK-01", Duration::from_millis(100));
     // Sub-HK-01 effective score: 100 * 0.5 = 50 ms < Sub-US-01: 80 * 1.5 = 120 ms.
     assert_eq!(auto_smart.selected_name().as_ref(), "Sub-HK-01");
+}
+
+#[tokio::test]
+async fn smart_group_pre_connect_timeout_penalizes_hanging_member_and_fails_over() {
+    let hanging = MockDialer::new(
+        "HangingPrimary",
+        TcpBehavior::EchoStream {
+            delay: Duration::from_secs(5),
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+    let healthy = MockDialer::new(
+        "HealthyRunnerUp",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+
+    let group = SmartGroup::new(
+        "SMART",
+        dialers(&[&hanging, &healthy]),
+        SmartConfig {
+            per_attempt_dial_timeout: Duration::from_millis(60),
+            base_cooldown: Duration::from_secs(10),
+            ..SmartConfig::default()
+        },
+    )
+    .expect("smart group");
+
+    let target = TargetAddr::from_domain("www.gstatic.com", 443);
+    let payload = b"HEAD /generate_204 HTTP/1.1\r\n\r\n";
+
+    let mut stream = group
+        .dial_tcp(&target, payload)
+        .await
+        .expect("should time out hanging primary and fail over to healthy runner-up");
+    let expected = b"HealthyRunnerUp:HEAD /generate_204 HTTP/1.1\r\n\r\n";
+    let mut echoed = vec![0u8; expected.len()];
+    stream.read_exact(&mut echoed).await.expect("read echoed");
+    assert_eq!(&echoed, expected);
+    assert_eq!(hanging.tcp_call_count(), 1);
+    assert_eq!(healthy.tcp_call_count(), 1);
+    assert_eq!(group.selected_name().as_ref(), "HealthyRunnerUp");
+
+    // Second dial immediately routes directly to HealthyRunnerUp while HangingPrimary cools down.
+    let _stream2 = group
+        .dial_tcp(&target, payload)
+        .await
+        .expect("second dial hits healthy incumbent");
+    assert_eq!(hanging.tcp_call_count(), 1);
+    assert_eq!(healthy.tcp_call_count(), 2);
 }
