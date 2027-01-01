@@ -41,11 +41,11 @@ use velum_inbound::{
 };
 use velum_netstack_utun::DEFAULT_UTUN_MTU;
 use velum_outbound::{
-    BautaConfig, BautaOutbound, ChainProtocol, ChainWarning, DirectOutbound, FecSettings,
-    InProcessDatapath, InterfaceIndexProvider, IpVersionPref as OutIpVersionPref,
-    MasqueCarrierConfig, MasqueConfig, MasqueOutbound, MlDsaAlgorithm as OutMlDsaAlgorithm,
-    OutboundRegistry, PlannedProxy, ProxyChainSpec, RejectOutbound,
-    ShadowsocksCipher as OutSsCipher, ShadowsocksConfig, ShadowsocksOutbound,
+    BautaConfig, BautaOutbound, ChainProtocol, ChainWarning, DestinationInterfaceResolver,
+    DirectOutbound, FecSettings, InProcessDatapath, InterfaceIndexProvider,
+    IpVersionPref as OutIpVersionPref, MasqueCarrierConfig, MasqueConfig, MasqueOutbound,
+    MlDsaAlgorithm as OutMlDsaAlgorithm, OutboundRegistry, PlannedProxy, ProxyChainSpec,
+    RejectOutbound, ShadowsocksCipher as OutSsCipher, ShadowsocksConfig, ShadowsocksOutbound,
     parse_obfuscation_key, validate_and_plan_chains,
 };
 use velum_platform_apple::{
@@ -732,6 +732,8 @@ impl DaemonState {
             .collect();
         let dns_trait: Arc<dyn velum_core_types::DnsResolver> = self.dns_resolver.clone();
         let iface_provider = make_interface_provider(Arc::clone(&self.iface_monitor));
+        let dest_iface_resolver =
+            make_destination_interface_resolver(Arc::clone(&self.iface_monitor));
         let mut existing_bautas = self.bautas.lock().await;
         let mut existing_masques = self.masques.lock().await;
 
@@ -743,6 +745,7 @@ impl DaemonState {
             &plan,
             dns_trait,
             Arc::clone(&iface_provider),
+            Arc::clone(&dest_iface_resolver),
             &existing_bautas,
         )
         .await?;
@@ -805,7 +808,7 @@ impl DaemonState {
                 &profile.hosts,
                 tier2_dialer,
                 Some(pre_match),
-                iface_provider,
+                dest_iface_resolver,
             );
             self.dns_resolver.swap(Arc::clone(&built_dns.engine));
             *self
@@ -2187,12 +2190,17 @@ impl VelumRuntime {
         let dns_resolver = Arc::new(SwappableDnsResolver::new(initial_dns));
 
         let initial_dns_trait: Arc<dyn velum_core_types::DnsResolver> = dns_resolver.clone();
-        let direct: Arc<dyn OutboundDialer> = Arc::new(DirectOutbound::new(
-            "DIRECT",
-            Some(Arc::clone(&initial_dns_trait)),
-            OutIpVersionPref::V4Only,
-            Some(make_interface_provider(Arc::clone(&iface_monitor))),
-        ));
+        let direct: Arc<dyn OutboundDialer> = Arc::new(
+            DirectOutbound::new(
+                "DIRECT",
+                Some(Arc::clone(&initial_dns_trait)),
+                OutIpVersionPref::V4Only,
+                Some(make_interface_provider(Arc::clone(&iface_monitor))),
+            )
+            .with_destination_interface_resolver(Some(
+                make_destination_interface_resolver(Arc::clone(&iface_monitor)),
+            )),
+        );
         let reject: Arc<dyn OutboundDialer> = Arc::new(RejectOutbound::default());
         let initial_registry =
             PolicyRegistry::build(vec![direct, reject], Vec::new(), &BTreeMap::new())
@@ -2546,6 +2554,12 @@ fn build_control_peer_verifier(skip: bool, self_uid: u32) -> Option<velum_contro
 
 fn make_interface_provider(monitor: Arc<PhysicalInterfaceMonitor>) -> InterfaceIndexProvider {
     Arc::new(move || monitor.current().map(|iface| iface.index))
+}
+
+fn make_destination_interface_resolver(
+    monitor: Arc<PhysicalInterfaceMonitor>,
+) -> DestinationInterfaceResolver {
+    Arc::new(move |dst: IpAddr| monitor.interface_for_destination(dst))
 }
 
 fn make_process_lookup_fn() -> ProcessLookupFn {
@@ -3653,6 +3667,7 @@ async fn build_outbounds(
     plan: &velum_outbound::ChainPlan,
     dns: Arc<dyn velum_core_types::DnsResolver>,
     iface_provider: InterfaceIndexProvider,
+    dest_iface_resolver: DestinationInterfaceResolver,
     existing_bautas: &HashMap<String, Arc<BautaOutbound>>,
 ) -> Result<BuiltOutbounds> {
     let mut registry = OutboundRegistry::new();
@@ -3667,12 +3682,15 @@ async fn build_outbounds(
     } else {
         OutIpVersionPref::V4Only
     };
-    let builtin_direct: Arc<dyn OutboundDialer> = Arc::new(DirectOutbound::new(
-        "DIRECT",
-        Some(Arc::clone(&dns)),
-        direct_ip_pref,
-        Some(Arc::clone(&iface_provider)),
-    ));
+    let builtin_direct: Arc<dyn OutboundDialer> = Arc::new(
+        DirectOutbound::new(
+            "DIRECT",
+            Some(Arc::clone(&dns)),
+            direct_ip_pref,
+            Some(Arc::clone(&iface_provider)),
+        )
+        .with_destination_interface_resolver(Some(Arc::clone(&dest_iface_resolver))),
+    );
     registry.register(Arc::clone(&builtin_direct));
     registry.register(Arc::new(RejectOutbound::new("REJECT")));
     registry.register(Arc::new(RejectOutbound::new("REJECT-TINYGIF")));
@@ -3692,12 +3710,15 @@ async fn build_outbounds(
         };
         let planned = &plan.nodes[name];
         let dialer: Arc<dyn OutboundDialer> = match &named.config {
-            ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => Arc::new(DirectOutbound::new(
-                name.clone(),
-                Some(Arc::clone(&dns)),
-                direct_ip_pref,
-                Some(Arc::clone(&iface_provider)),
-            )),
+            ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => Arc::new(
+                DirectOutbound::new(
+                    name.clone(),
+                    Some(Arc::clone(&dns)),
+                    direct_ip_pref,
+                    Some(Arc::clone(&iface_provider)),
+                )
+                .with_destination_interface_resolver(Some(Arc::clone(&dest_iface_resolver))),
+            ),
             ProxyConfig::BuiltIn(
                 BuiltInPolicy::Reject | BuiltInPolicy::RejectTinygif | BuiltInPolicy::RejectDrop,
             ) => Arc::new(RejectOutbound::new(name.clone())),
@@ -3711,6 +3732,7 @@ async fn build_outbounds(
                     Arc::clone(&dns),
                     effective_ip_pref,
                     Arc::clone(&iface_provider),
+                    Arc::clone(&dest_iface_resolver),
                 )?;
                 let obfs_key = cfg
                     .obfuscation_key
@@ -3773,6 +3795,7 @@ async fn build_outbounds(
                     Arc::clone(&dns),
                     effective_ip_pref,
                     Arc::clone(&iface_provider),
+                    Arc::clone(&dest_iface_resolver),
                 )?;
                 let masque_cfg = MasqueConfig {
                     name: name.clone(),
@@ -3806,12 +3829,17 @@ async fn build_outbounds(
                     Some(up) if !up.eq_ignore_ascii_case("DIRECT") => registry
                         .get(up)
                         .ok_or_else(|| anyhow!("missing underlying-proxy '{up}' for '{name}'"))?,
-                    _ => Arc::new(DirectOutbound::new(
-                        format!("{name}-underlay"),
-                        Some(Arc::clone(&dns)),
-                        effective_ip_pref,
-                        Some(Arc::clone(&iface_provider)),
-                    )),
+                    _ => Arc::new(
+                        DirectOutbound::new(
+                            format!("{name}-underlay"),
+                            Some(Arc::clone(&dns)),
+                            effective_ip_pref,
+                            Some(Arc::clone(&iface_provider)),
+                        )
+                        .with_destination_interface_resolver(Some(
+                            Arc::clone(&dest_iface_resolver),
+                        )),
+                    ),
                 };
                 let ss_cfg = ShadowsocksConfig {
                     name: name.clone(),
@@ -3843,6 +3871,7 @@ fn map_bauta_datapath(datapath: BautaDatapath) -> InProcessDatapath {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_masque_carrier(
     underlying: Option<&str>,
     outer_mtu_overhead: u16,
@@ -3851,6 +3880,7 @@ fn build_masque_carrier(
     dns: Arc<dyn velum_core_types::DnsResolver>,
     ip_version: OutIpVersionPref,
     interface_provider: InterfaceIndexProvider,
+    dest_iface_resolver: DestinationInterfaceResolver,
 ) -> Result<MasqueCarrierConfig> {
     match underlying {
         Some(up) if !up.eq_ignore_ascii_case("DIRECT") => {
@@ -3868,6 +3898,7 @@ fn build_masque_carrier(
             dns: Some(dns),
             ip_version,
             interface_provider: Some(interface_provider),
+            destination_interface_resolver: Some(dest_iface_resolver),
         }),
     }
 }

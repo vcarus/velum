@@ -5,10 +5,11 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use socket2::SockRef;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpSocket, UdpSocket};
 use tokio::sync::{Mutex, Notify};
 use velum_core_types::{
@@ -34,6 +35,11 @@ const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
 /// direct sockets bind `IP_BOUND_IF` / `IPV6_BOUND_IF` on Apple platforms and never loop into
 /// `utun` (V001).
 pub type InterfaceIndexProvider = Arc<dyn Fn() -> Option<NonZeroU32> + Send + Sync>;
+
+/// Destination-aware egress interface resolver returning the kernel interface index (`en*`,
+/// `bridge*`, etc.) appropriate for a specific target IP address, or `None` for unbound/loopback
+/// sockets (V001).
+pub type DestinationInterfaceResolver = Arc<dyn Fn(IpAddr) -> Option<NonZeroU32> + Send + Sync>;
 
 /// Orders and filters candidate IP addresses according to `pref`, preserving relative order within
 /// each address family (V001).
@@ -165,6 +171,7 @@ pub struct DirectOutbound {
     dns: Option<Arc<dyn DnsResolver>>,
     ip_version: IpVersionPref,
     interface_provider: Option<InterfaceIndexProvider>,
+    destination_interface_resolver: Option<DestinationInterfaceResolver>,
     connect_timeout: Duration,
 }
 
@@ -183,8 +190,21 @@ impl DirectOutbound {
             dns,
             ip_version,
             interface_provider,
+            destination_interface_resolver: None,
             connect_timeout: DEFAULT_DIRECT_CONNECT_TIMEOUT,
         }
+    }
+
+    /// Attaches a destination-aware egress interface resolver that selects the appropriate local
+    /// interface per candidate IP (for example `bridge102` for local containers and `en0` for
+    /// internet targets, V001).
+    #[must_use]
+    pub fn with_destination_interface_resolver(
+        mut self,
+        resolver: Option<DestinationInterfaceResolver>,
+    ) -> Self {
+        self.destination_interface_resolver = resolver;
+        self
     }
 
     /// Overrides the per-candidate TCP connect timeout.
@@ -206,6 +226,16 @@ impl DirectOutbound {
         self.interface_provider.as_ref().and_then(|hook| hook())
     }
 
+    fn resolve_interface_for_ip(&self, ip: IpAddr) -> Option<NonZeroU32> {
+        if ip.is_loopback() {
+            None
+        } else if let Some(resolver) = &self.destination_interface_resolver {
+            resolver(ip)
+        } else {
+            self.current_interface_index()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn create_udp_datagram_for_test(&self) -> DirectUdpDatagram {
         DirectUdpDatagram {
@@ -214,6 +244,7 @@ impl DirectOutbound {
             dns: self.dns.clone(),
             ip_version: self.ip_version,
             interface_provider: self.interface_provider.clone(),
+            destination_interface_resolver: self.destination_interface_resolver.clone(),
             dns_cache: Mutex::new(HashMap::new()),
         }
     }
@@ -232,7 +263,6 @@ impl OutboundDialer for DirectOutbound {
         Box::pin(async move {
             let candidates =
                 resolve_direct_candidates(target, self.dns.as_ref(), self.ip_version).await?;
-            let interface = self.current_interface_index();
             let mut last_err = String::from("no candidate addresses");
 
             for addr in candidates {
@@ -242,15 +272,9 @@ impl OutboundDialer for DirectOutbound {
                 }
                 .map_err(|err| DialError::PreConnect(format!("create TCP socket: {err}")))?;
 
-                // Bind to the physical interface before connect so SYN never routes into utun,
-                // while leaving loopback addresses (`127.0.0.0/8`, `::1`) unbound because macOS
-                // XNU rejects loopback connects pinned to a non-lo0 interface via IP_BOUND_IF
-                // (V001).
-                let bind_iface = if addr.ip().is_loopback() {
-                    None
-                } else {
-                    interface
-                };
+                // Bind to the destination's egress interface before connect so SYN never routes
+                // into utun while leaving loopback addresses (`127.0.0.0/8`, `::1`) unbound (V001).
+                let bind_iface = self.resolve_interface_for_ip(addr.ip());
                 if let Err(err) =
                     bind_sock_ref_interface(SockRef::from(&tcp_socket), addr.is_ipv6(), bind_iface)
                 {
@@ -306,6 +330,7 @@ impl OutboundDialer for DirectOutbound {
             dns: self.dns.clone(),
             ip_version: self.ip_version,
             interface_provider: self.interface_provider.clone(),
+            destination_interface_resolver: self.destination_interface_resolver.clone(),
             dns_cache: Mutex::new(HashMap::new()),
         });
         Box::pin(std::future::ready(Ok(boxed)))
@@ -314,8 +339,9 @@ impl OutboundDialer for DirectOutbound {
 
 #[derive(Default)]
 struct DirectUdpSockets {
-    v4_phys: Option<Arc<UdpSocket>>,
-    v6_phys: Option<Arc<UdpSocket>>,
+    /// Non-loopback sockets keyed by `(is_ipv6, bound_interface_index)` so one association can
+    /// reach both the primary NIC (`en0`) and local host bridges (`bridge102`) cleanly (V001).
+    phys: HashMap<(bool, Option<NonZeroU32>), Arc<UdpSocket>>,
     v4_loop: Option<Arc<UdpSocket>>,
     v6_loop: Option<Arc<UdpSocket>>,
 }
@@ -325,15 +351,16 @@ struct CachedDnsEntry {
     expires_at: Instant,
 }
 
-/// Full-cone direct UDP association separating physical-interface-bound sockets from unbound
-/// loopback sockets, resolving domain destinations via `DnsTier::DirectTier1` with a bounded
-/// per-association cache (V001).
+/// Full-cone direct UDP association separating interface-bound physical/bridge sockets from
+/// unbound loopback sockets, resolving domain destinations via `DnsTier::DirectTier1` with a
+/// bounded per-association cache (V001).
 pub(crate) struct DirectUdpDatagram {
     sockets: Mutex<DirectUdpSockets>,
     socket_added: Notify,
     dns: Option<Arc<dyn DnsResolver>>,
     ip_version: IpVersionPref,
     interface_provider: Option<InterfaceIndexProvider>,
+    destination_interface_resolver: Option<DestinationInterfaceResolver>,
     dns_cache: Mutex<HashMap<Arc<str>, CachedDnsEntry>>,
 }
 
@@ -394,60 +421,94 @@ impl DirectUdpDatagram {
         }
     }
 
-    pub(crate) async fn socket_for_family(
-        &self,
-        is_ipv6: bool,
-        is_loopback: bool,
-    ) -> Result<Arc<UdpSocket>, DialError> {
-        let mut guard = self.sockets.lock().await;
-        let slot = match (is_ipv6, is_loopback) {
-            (false, false) => &mut guard.v4_phys,
-            (true, false) => &mut guard.v6_phys,
-            (false, true) => &mut guard.v4_loop,
-            (true, true) => &mut guard.v6_loop,
-        };
-        if let Some(sock) = slot {
-            return Ok(Arc::clone(sock));
+    pub(crate) async fn socket_for_ip(&self, ip: IpAddr) -> Result<Arc<UdpSocket>, DialError> {
+        let is_ipv6 = ip.is_ipv6();
+        let is_loopback = ip.is_loopback();
+        if is_loopback {
+            let mut guard = self.sockets.lock().await;
+            let slot = if is_ipv6 {
+                &mut guard.v6_loop
+            } else {
+                &mut guard.v4_loop
+            };
+            if let Some(sock) = slot {
+                return Ok(Arc::clone(sock));
+            }
+            // Keep loopback slots unbound because macOS XNU rejects sends to `127.0.0.0/8` or `::1`
+            // from sockets pinned to a non-`lo0` interface via `IP_BOUND_IF` / `IPV6_BOUND_IF`
+            // (V001).
+            let sock = bind_direct_udp_socket(is_ipv6, None).map_err(DialError::PostConnect)?;
+            *slot = Some(Arc::clone(&sock));
+            drop(guard);
+            self.socket_added.notify_waiters();
+            return Ok(sock);
         }
-        // Keep loopback slots unbound because macOS XNU rejects sends to `127.0.0.0/8` or `::1`
-        // from sockets pinned to a non-`lo0` interface via `IP_BOUND_IF` / `IPV6_BOUND_IF` (V001).
-        let interface = if is_loopback {
-            None
+
+        let interface = if let Some(resolver) = &self.destination_interface_resolver {
+            resolver(ip)
         } else {
             self.interface_provider.as_ref().and_then(|hook| hook())
         };
+        let key = (is_ipv6, interface);
+        let mut guard = self.sockets.lock().await;
+        if let Some(sock) = guard.phys.get(&key) {
+            return Ok(Arc::clone(sock));
+        }
         let sock = bind_direct_udp_socket(is_ipv6, interface).map_err(DialError::PostConnect)?;
-        *slot = Some(Arc::clone(&sock));
+        guard.phys.insert(key, Arc::clone(&sock));
         drop(guard);
         self.socket_added.notify_waiters();
         Ok(sock)
     }
 
     #[cfg(test)]
+    pub(crate) async fn socket_for_family(
+        &self,
+        is_ipv6: bool,
+        is_loopback: bool,
+    ) -> Result<Arc<UdpSocket>, DialError> {
+        let sample_ip = match (is_ipv6, is_loopback) {
+            (false, true) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            (true, true) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            (false, false) => IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            (true, false) => IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+        };
+        self.socket_for_ip(sample_ip).await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn slot_occupancy_for_test(&self) -> (bool, bool, bool, bool) {
         let guard = self.sockets.lock().await;
+        let has_v4_phys = guard.phys.keys().any(|&(is_v6, _)| !is_v6);
+        let has_v6_phys = guard.phys.keys().any(|&(is_v6, _)| is_v6);
         (
-            guard.v4_phys.is_some(),
-            guard.v6_phys.is_some(),
+            has_v4_phys,
+            has_v6_phys,
             guard.v4_loop.is_some(),
             guard.v6_loop.is_some(),
         )
     }
 }
 
-async fn recv_optional_udp(sock: Option<&UdpSocket>) -> Result<(TargetAddr, PacketBuf), DialError> {
-    let Some(sock) = sock else {
-        return std::future::pending().await;
-    };
+async fn recv_any_udp(socks: &[Arc<UdpSocket>]) -> Result<(TargetAddr, PacketBuf), DialError> {
     let mut buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
-    let (n, src) = sock
-        .recv_from(&mut buf)
-        .await
-        .map_err(DialError::PostConnect)?;
-    Ok((
-        TargetAddr::from_socket_addr(src),
-        PacketBuf::from_payload(&buf[..n]),
-    ))
+    std::future::poll_fn(|cx| {
+        for sock in socks {
+            let mut read_buf = ReadBuf::new(&mut buf);
+            match sock.poll_recv_from(cx, &mut read_buf) {
+                Poll::Ready(Ok(src)) => {
+                    return Poll::Ready(Ok((
+                        TargetAddr::from_socket_addr(src),
+                        PacketBuf::from_payload(read_buf.filled()),
+                    )));
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(DialError::PostConnect(err))),
+                Poll::Pending => {}
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 impl ProxyDatagram for DirectUdpDatagram {
@@ -462,9 +523,7 @@ impl ProxyDatagram for DirectUdpDatagram {
     ) -> BoxFuture<'a, Result<(), DialError>> {
         Box::pin(async move {
             let addr = self.resolve_send_addr(target).await?;
-            let sock = self
-                .socket_for_family(addr.is_ipv6(), addr.ip().is_loopback())
-                .await?;
+            let sock = self.socket_for_ip(addr.ip()).await?;
             sock.send_to(payload.payload(), addr)
                 .await
                 .map_err(DialError::PostConnect)?;
@@ -481,27 +540,28 @@ impl ProxyDatagram for DirectUdpDatagram {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
 
-                let (v4_phys, v6_phys, v4_loop, v6_loop) = {
+                let active_socks: Vec<Arc<UdpSocket>> = {
                     let guard = self.sockets.lock().await;
-                    (
-                        guard.v4_phys.clone(),
-                        guard.v6_phys.clone(),
-                        guard.v4_loop.clone(),
-                        guard.v6_loop.clone(),
-                    )
+                    let mut list = Vec::with_capacity(guard.phys.len() + 2);
+                    if let Some(sock) = &guard.v4_loop {
+                        list.push(Arc::clone(sock));
+                    }
+                    if let Some(sock) = &guard.v6_loop {
+                        list.push(Arc::clone(sock));
+                    }
+                    for sock in guard.phys.values() {
+                        list.push(Arc::clone(sock));
+                    }
+                    list
                 };
 
-                if v4_phys.is_none() && v6_phys.is_none() && v4_loop.is_none() && v6_loop.is_none()
-                {
+                if active_socks.is_empty() {
                     notified.await;
                     continue;
                 }
 
                 tokio::select! {
-                    res = recv_optional_udp(v4_phys.as_deref()) => return res,
-                    res = recv_optional_udp(v6_phys.as_deref()) => return res,
-                    res = recv_optional_udp(v4_loop.as_deref()) => return res,
-                    res = recv_optional_udp(v6_loop.as_deref()) => return res,
+                    res = recv_any_udp(&active_socks) => return res,
                     () = notified => {
                         // A new socket slot became active while awaiting; re-poll including it.
                         continue;

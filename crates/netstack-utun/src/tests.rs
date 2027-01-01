@@ -2871,3 +2871,56 @@ fn model_check_tcp_pcb_state_machine_closure_and_no_trap_states() {
         }
     }
 }
+
+#[test]
+fn wide_checksum_sum_matches_byte_pair_reference_across_all_lengths_and_patterns() {
+    use crate::checksum::checksum_sum;
+
+    fn reference_checksum_sum(data: &[u8]) -> u64 {
+        let mut sum: u64 = 0;
+        let mut idx = 0usize;
+        while idx + 1 < data.len() {
+            sum = sum.wrapping_add(u64::from(u16::from_be_bytes([data[idx], data[idx + 1]])));
+            idx += 2;
+        }
+        if idx < data.len() {
+            sum = sum.wrapping_add(u64::from(u16::from_be_bytes([data[idx], 0])));
+        }
+        sum
+    }
+
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_byte = || -> u8 {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let val = state.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        u8::try_from((val >> 56) & 0xff).expect("masked u8")
+    };
+
+    for len in 0..=257usize {
+        let prng_buf: Vec<u8> = (0..len).map(|_| next_byte()).collect();
+        assert_eq!(
+            checksum_sum(&prng_buf),
+            reference_checksum_sum(&prng_buf),
+            "checksum_sum mismatch on prng len={len}"
+        );
+        assert_eq!(
+            internet_checksum(&prng_buf),
+            crate::checksum::fold_checksum(reference_checksum_sum(&prng_buf)),
+            "internet_checksum mismatch on prng len={len}"
+        );
+
+        let ff_buf = vec![0xffu8; len];
+        assert_eq!(
+            checksum_sum(&ff_buf),
+            reference_checksum_sum(&ff_buf),
+            "checksum_sum mismatch on 0xff len={len}"
+        );
+        assert_eq!(
+            internet_checksum(&ff_buf),
+            crate::checksum::fold_checksum(reference_checksum_sum(&ff_buf)),
+            "internet_checksum mismatch on 0xff len={len}"
+        );
+    }
+}

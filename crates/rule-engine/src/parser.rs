@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::trie::trim_domain;
 use crate::{
-    CompileWarning, CompiledRule, CompiledRuleKind, Condition, DomainTrie, IpCidrNet, PortSpec,
-    ProtocolPredicate, RuleAction, RuleParseError, RuleSetEntry,
+    CompileWarning, CompiledRule, CompiledRuleKind, Condition, DomainSetMatcher, DomainTrie,
+    IpCidrNet, PortSpec, ProtocolPredicate, RuleAction, RuleParseError, RuleSetEntry,
 };
 
 /// Built-in Surge `RULE-SET,LAN` entries covering loopback, RFC 1918, RFC 6598 CGNAT, link-local,
@@ -78,8 +78,8 @@ const SKIPPED_RULE_TYPES: [&str; 9] = [
 /// Pre-loaded external `DOMAIN-SET` and `RULE-SET` payloads referenced by `[Rule]` lines.
 #[derive(Debug, Default, Clone)]
 pub struct RuleResources {
-    /// Compiled `DOMAIN-SET` tries keyed by resource name or URL.
-    pub domain_sets: HashMap<String, Arc<DomainTrie>>,
+    /// Compiled `DOMAIN-SET` matchers keyed by resource name or URL.
+    pub domain_sets: HashMap<String, Arc<DomainSetMatcher>>,
     /// Raw `RULE-SET` text bodies keyed by resource name or URL.
     pub rule_sets: HashMap<String, String>,
 }
@@ -91,15 +91,15 @@ impl RuleResources {
         Self::default()
     }
 
-    /// Inserts a parsed `DOMAIN-SET` trie under `name`.
-    pub fn insert_domain_set(&mut self, name: impl Into<String>, trie: Arc<DomainTrie>) {
-        self.domain_sets.insert(name.into(), trie);
+    /// Inserts a compiled `DOMAIN-SET` matcher under `name`.
+    pub fn insert_domain_set(&mut self, name: impl Into<String>, matcher: Arc<DomainSetMatcher>) {
+        self.domain_sets.insert(name.into(), matcher);
     }
 
     /// Parses and inserts a `DOMAIN-SET` payload text under `name`.
     pub fn insert_domain_set_text(&mut self, name: impl Into<String>, text: &str) {
         self.domain_sets
-            .insert(name.into(), Arc::new(parse_domain_set(text)));
+            .insert(name.into(), Arc::new(parse_domain_set_matcher(text)));
     }
 
     /// Inserts a raw `RULE-SET` text body under `name`.
@@ -144,7 +144,17 @@ pub fn parse_domain_set(text: &str) -> DomainTrie {
             trie.insert_exact(line, rank);
         }
     }
+    trie.shrink_to_fit();
     trie
+}
+
+/// Compiles a Surge `DOMAIN-SET` text payload into a compact [`DomainSetMatcher`].
+///
+/// Matches the exact semantics of [`parse_domain_set`] while storing all normalized domains in one
+/// contiguous byte slab with open-addressed hash tables (V001).
+#[must_use]
+pub fn parse_domain_set_matcher(text: &str) -> DomainSetMatcher {
+    DomainSetMatcher::from_text(text)
 }
 
 /// Compiles a Surge `RULE-SET` text payload into ordered entries and non-fatal warnings.
@@ -283,15 +293,15 @@ pub fn parse_rule_line(
 
     if rule_type == "DOMAIN-SET" {
         let mut warnings = Vec::new();
-        let matcher = if let Some(trie) = resources.domain_sets.get(operand) {
-            Arc::clone(trie)
+        let matcher = if let Some(existing) = resources.domain_sets.get(operand) {
+            Arc::clone(existing)
         } else {
             warnings.push(CompileWarning {
                 line: source_line,
                 source: Some(Arc::from(operand)),
                 message: format!("DOMAIN-SET '{operand}' payload not loaded; compiled empty"),
             });
-            Arc::new(DomainTrie::new())
+            Arc::new(DomainSetMatcher::new())
         };
         return Ok(ParsedRuleLine::Rule {
             rule: CompiledRule {
@@ -483,7 +493,7 @@ fn parse_condition(
             let matcher = resources
                 .domain_sets
                 .get(operand)
-                .map_or_else(|| Arc::new(DomainTrie::new()), Arc::clone);
+                .map_or_else(|| Arc::new(DomainSetMatcher::new()), Arc::clone);
             Condition::DomainSet {
                 name: Arc::from(operand),
                 matcher,
@@ -810,7 +820,7 @@ fn filter_and_strip_platform_tag(raw_line: &str) -> Option<String> {
     Some(raw_line.to_owned())
 }
 
-fn strip_inline_comment(line: &str) -> &str {
+pub(crate) fn strip_inline_comment(line: &str) -> &str {
     let trimmed = line.trim_start();
     if trimmed.starts_with('#') || trimmed.starts_with("//") || trimmed.starts_with(';') {
         return "";

@@ -8,10 +8,26 @@ use crate::wire::IPPROTO_UDP;
 /// Accumulates big-endian 16-bit words from `data` into a 64-bit one's-complement sum without
 /// folding carries so inputs at or above 131,074 bytes never drop 32-bit carry bits (RFC 1071
 /// Section 4.1).
+///
+/// Unrolls 16-byte chunks into eight `u16` additions per iteration (at most `8 * 65_535` per chunk,
+/// guaranteeing overflow-free `u64` accumulation up to 562 TB) so LLVM vectorizes cleanly without
+/// `unsafe` or `as` casts (V001).
 #[must_use]
 pub fn checksum_sum(data: &[u8]) -> u64 {
     let mut sum: u64 = 0;
-    let (chunks, remainder) = data.as_chunks::<2>();
+    let (wide_chunks, tail) = data.as_chunks::<16>();
+    for chunk in wide_chunks {
+        let w0 = u64::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        let w1 = u64::from(u16::from_be_bytes([chunk[2], chunk[3]]));
+        let w2 = u64::from(u16::from_be_bytes([chunk[4], chunk[5]]));
+        let w3 = u64::from(u16::from_be_bytes([chunk[6], chunk[7]]));
+        let w4 = u64::from(u16::from_be_bytes([chunk[8], chunk[9]]));
+        let w5 = u64::from(u16::from_be_bytes([chunk[10], chunk[11]]));
+        let w6 = u64::from(u16::from_be_bytes([chunk[12], chunk[13]]));
+        let w7 = u64::from(u16::from_be_bytes([chunk[14], chunk[15]]));
+        sum = sum.wrapping_add(w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7);
+    }
+    let (chunks, remainder) = tail.as_chunks::<2>();
     for chunk in chunks {
         sum = sum.wrapping_add(u64::from(u16::from_be_bytes(*chunk)));
     }

@@ -918,6 +918,7 @@ async fn bauta_pinned_and_masque_webpki_and_chained_transport_end_to_end() {
             dns: None,
             ip_version: IpVersionPref::V4Only,
             interface_provider: None,
+            destination_interface_resolver: None,
         },
     };
     let bauta = BautaOutbound::from_config(bauta_cfg.clone())
@@ -1004,6 +1005,7 @@ async fn bauta_pinned_and_masque_webpki_and_chained_transport_end_to_end() {
             dns: None,
             ip_version: IpVersionPref::V4Only,
             interface_provider: None,
+            destination_interface_resolver: None,
         },
     })
     .await
@@ -1793,6 +1795,55 @@ async fn direct_udp_separates_loopback_unbound_and_physical_bound_slots() {
         phys_sock.local_addr().expect("phys addr"),
         loop_sock.local_addr().expect("loop addr")
     );
+
+    // 3. Verify VelumRouteResolver prefers destination_interface_resolver over interface_provider
+    //    while keeping loopback unbound.
+    let primary_idx = NonZeroU32::new(6).expect("6");
+    let bridge_idx = NonZeroU32::new(22).expect("22");
+    let fallback_provider: InterfaceIndexProvider = Arc::new(move || Some(primary_idx));
+    let dest_resolver: crate::DestinationInterfaceResolver = Arc::new(move |ip| match ip {
+        IpAddr::V4(v4) if v4.octets()[0..3] == [192, 168, 216] => Some(bridge_idx),
+        _ => Some(primary_idx),
+    });
+
+    let bridge_route = VelumRouteResolver::new(
+        TargetHost::from_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 216, 2))),
+        443,
+        None,
+        IpVersionPref::V4Only,
+        Some(Arc::clone(&fallback_provider)),
+    )
+    .with_destination_interface_resolver(Some(Arc::clone(&dest_resolver)))
+    .resolve_route()
+    .await
+    .expect("bridge route");
+    assert_eq!(bridge_route.interface, Some(bridge_idx));
+
+    let ext_route = VelumRouteResolver::new(
+        TargetHost::from_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        443,
+        None,
+        IpVersionPref::V4Only,
+        Some(Arc::clone(&fallback_provider)),
+    )
+    .with_destination_interface_resolver(Some(Arc::clone(&dest_resolver)))
+    .resolve_route()
+    .await
+    .expect("external route");
+    assert_eq!(ext_route.interface, Some(primary_idx));
+
+    let loop_route = VelumRouteResolver::new(
+        TargetHost::from_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        443,
+        None,
+        IpVersionPref::V4Only,
+        Some(fallback_provider),
+    )
+    .with_destination_interface_resolver(Some(dest_resolver))
+    .resolve_route()
+    .await
+    .expect("loopback route");
+    assert_eq!(loop_route.interface, None);
 
     udp_task.abort();
 }

@@ -1161,3 +1161,124 @@ FINAL,PROXY,dns-failed
             .contains("dns-failed")
     );
 }
+
+#[test]
+fn domain_set_matcher_memory_footprint_and_deduplication_sanity() {
+    use crate::{DomainSetMatcher, parse_domain_set, parse_domain_set_matcher};
+
+    // 10,000 unique domains (plus duplicate lines) must fit comfortably under 600 KiB.
+    let mut payload = String::with_capacity(260_000);
+    for i in 0..5_000usize {
+        payload.push_str(&format!(".s{i}.cdn.example.com\n"));
+        payload.push_str(&format!("host-{i}.service.example.org\n"));
+    }
+    // Duplicate entries must consume zero extra slab or table slots.
+    let base = DomainSetMatcher::from_text(&payload);
+    assert_eq!(base.len(), 10_000);
+
+    let mut with_dups = payload.clone();
+    for i in 0..500usize {
+        with_dups.push_str(&format!(".S{i}.CDN.EXAMPLE.COM. # dup comment\n"));
+        with_dups.push_str(&format!("HOST-{i}.SERVICE.EXAMPLE.ORG.\n"));
+    }
+    let dedup = parse_domain_set_matcher(&with_dups);
+    assert_eq!(dedup.len(), base.len());
+    assert_eq!(dedup.slab_bytes(), base.slab_bytes());
+    assert_eq!(dedup.table_bytes(), base.table_bytes());
+
+    let total_bytes = dedup.slab_bytes() + dedup.table_bytes();
+    assert!(
+        total_bytes < 600 * 1024,
+        "10,000-domain DomainSetMatcher used {total_bytes} bytes (>= 600 KiB)"
+    );
+
+    // Spot-check exact, apex, subdomain, non-boundary, and >260-byte long-domain parity.
+    let trie = parse_domain_set(&with_dups);
+    let long_sub = format!("{}.s42.cdn.example.com", "a".repeat(260));
+    let long_miss = format!("{}.other.example.net", "b".repeat(260));
+    for q in [
+        "s0.cdn.example.com",
+        "edge.s0.cdn.example.com.",
+        "nots0.cdn.example.com",
+        "HOST-4999.service.example.org",
+        "sub.host-4999.service.example.org",
+        long_sub.as_str(),
+        long_miss.as_str(),
+        "",
+        ".",
+    ] {
+        assert_eq!(
+            dedup.contains(q),
+            trie.contains(q),
+            "mismatch on query {q:?}"
+        );
+    }
+}
+
+fn arb_domain_set_line() -> impl Strategy<Value = String> {
+    let base_domains = prop_oneof![
+        Just("example.com"),
+        Just("EXAMPLE.COM"),
+        Just("sub.example.com"),
+        Just("a.b.c.example.org"),
+        Just("foo-bar.net"),
+        Just("notexample.com"),
+        Just("x.y"),
+        Just("com"),
+    ];
+    let prefix = prop_oneof![Just(""), Just("."), Just(".."), Just("  .")];
+    let suffix = prop_oneof![
+        Just(""),
+        Just("."),
+        Just(" # inline comment"),
+        Just(" // slash comment"),
+        Just(" ; semi comment"),
+        Just("  "),
+    ];
+    (prefix, base_domains, suffix).prop_map(|(pre, dom, suf)| format!("{pre}{dom}{suf}"))
+}
+
+fn arb_query_domain() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("example.com".to_owned()),
+        Just("EXAMPLE.COM.".to_owned()),
+        Just("api.example.com".to_owned()),
+        Just("deep.sub.example.com.".to_owned()),
+        Just("notexample.com".to_owned()),
+        Just("sub.notexample.com".to_owned()),
+        Just("a.b.c.example.org".to_owned()),
+        Just("z.a.b.c.example.org".to_owned()),
+        Just("foo-bar.net".to_owned()),
+        Just("sub.foo-bar.net".to_owned()),
+        Just("x.y".to_owned()),
+        Just("com".to_owned()),
+        Just(".example.com".to_owned()),
+        Just("".to_owned()),
+        Just(".".to_owned()),
+        // > 260-byte hostname exercising the heap-fallback lowercase path.
+        Just(format!("{}.sub.example.com", "label12345".repeat(27))),
+        Just(format!("{}.notexample.com", "label12345".repeat(27))),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+    #[test]
+    fn proptest_domain_set_matcher_matches_domain_trie_exactly(
+        lines in prop::collection::vec(arb_domain_set_line(), 0..40),
+        queries in prop::collection::vec(arb_query_domain(), 1..20),
+    ) {
+        let payload = lines.join("\n");
+        let matcher = crate::DomainSetMatcher::from_text(&payload);
+        let trie = parse_domain_set(&payload);
+        for query in queries {
+            prop_assert_eq!(
+                matcher.contains(&query),
+                trie.contains(&query),
+                "payload={:?}, query={:?}",
+                payload,
+                query
+            );
+        }
+    }
+}

@@ -2637,3 +2637,213 @@ async fn terminal_direct_chain_update_dynamic_config_and_scoped_adaptive_tcp() {
             .should_block_quic("persist-adaptive.example.com")
     );
 }
+
+#[test]
+fn adaptive_quic_phase_exhaustive_bfs_model_check() {
+    use std::collections::{HashSet, VecDeque};
+
+    use crate::pipeline::{
+        ADAPTIVE_QUIC_POST_ALLOW_TCP_WINDOW_NS, ADAPTIVE_QUIC_PROBE_EXPIRY_NS,
+        ADAPTIVE_QUIC_TCP_FALLBACK_WINDOW_NS, ADAPTIVE_QUIC_TTL_NS, AdaptiveQuicPhase,
+        step_adaptive_quic_packet, step_adaptive_quic_tcp,
+    };
+
+    // Discretized quotient representation of `(phase, age_bucket)` where timestamps are normalized
+    // relative to `now` so BFS visits every reachable behavioral equivalence class with zero depth
+    // truncation (V001).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum QuotientPhase {
+        Empty,
+        Probing {
+            age_ns: u64,
+        },
+        Blocked {
+            age_ns: u64,
+        },
+        Allowed {
+            since_age_ns: u64,
+            updated_age_ns: u64,
+        },
+    }
+
+    const DELTA_BUCKETS: [u64; 6] = [
+        0,
+        500_000_000,     // 0.5 s (< 1 s probe fallback window)
+        1_500_000_000,   // 1.5 s (in [1 s, 2 s] post-allow grace & probe allow window)
+        3_000_000_000,   // 3 s (> 2 s grace, <= 15 s probe expiry)
+        20_000_000_000,  // 20 s (> 15 s probe expiry, < 600 s TTL)
+        600_000_000_000, // 600 s (TTL expired)
+    ];
+
+    const BASE_NOW: u64 = 10_000_000_000_000;
+
+    fn clamp_age(age: u64) -> u64 {
+        if age >= ADAPTIVE_QUIC_TTL_NS {
+            ADAPTIVE_QUIC_TTL_NS
+        } else if age > ADAPTIVE_QUIC_PROBE_EXPIRY_NS {
+            20_000_000_000
+        } else if age > ADAPTIVE_QUIC_POST_ALLOW_TCP_WINDOW_NS {
+            3_000_000_000
+        } else if age >= ADAPTIVE_QUIC_TCP_FALLBACK_WINDOW_NS {
+            1_500_000_000
+        } else if age > 0 {
+            500_000_000
+        } else {
+            0
+        }
+    }
+
+    fn to_concrete(q: QuotientPhase) -> AdaptiveQuicPhase {
+        match q {
+            QuotientPhase::Empty => AdaptiveQuicPhase::Empty,
+            QuotientPhase::Probing { age_ns } => AdaptiveQuicPhase::Probing {
+                first_blocked_ns: BASE_NOW - age_ns,
+            },
+            QuotientPhase::Blocked { age_ns } => AdaptiveQuicPhase::Blocked {
+                updated_ns: BASE_NOW - age_ns,
+            },
+            QuotientPhase::Allowed {
+                since_age_ns,
+                updated_age_ns,
+            } => AdaptiveQuicPhase::Allowed {
+                since_ns: BASE_NOW - since_age_ns,
+                updated_ns: BASE_NOW - updated_age_ns,
+            },
+        }
+    }
+
+    fn to_quotient(p: AdaptiveQuicPhase, now: u64) -> QuotientPhase {
+        match p {
+            AdaptiveQuicPhase::Empty => QuotientPhase::Empty,
+            AdaptiveQuicPhase::Probing { first_blocked_ns } => QuotientPhase::Probing {
+                age_ns: clamp_age(now.saturating_sub(first_blocked_ns)),
+            },
+            AdaptiveQuicPhase::Blocked { updated_ns } => QuotientPhase::Blocked {
+                age_ns: clamp_age(now.saturating_sub(updated_ns)),
+            },
+            AdaptiveQuicPhase::Allowed {
+                since_ns,
+                updated_ns,
+            } => QuotientPhase::Allowed {
+                since_age_ns: clamp_age(now.saturating_sub(since_ns)),
+                updated_age_ns: clamp_age(now.saturating_sub(updated_ns)),
+            },
+        }
+    }
+
+    let mut visited: HashSet<QuotientPhase> = HashSet::new();
+    let mut queue: VecDeque<QuotientPhase> = VecDeque::new();
+    visited.insert(QuotientPhase::Empty);
+    queue.push_back(QuotientPhase::Empty);
+
+    let mut transitions = 0usize;
+    let mut saw_allowed = false;
+    let mut saw_blocked = false;
+    let mut saw_probing = false;
+
+    while let Some(q) = queue.pop_front() {
+        match q {
+            QuotientPhase::Probing { .. } => saw_probing = true,
+            QuotientPhase::Blocked { .. } => saw_blocked = true,
+            QuotientPhase::Allowed { .. } => saw_allowed = true,
+            QuotientPhase::Empty => {}
+        }
+
+        let concrete = to_concrete(q);
+        for &delta in &DELTA_BUCKETS {
+            let now = BASE_NOW + delta;
+
+            // Event 1: QUIC Initial packet arrives at `now`.
+            let (next_p, blocked) = step_adaptive_quic_packet(concrete, now);
+            transitions += 1;
+            match concrete {
+                AdaptiveQuicPhase::Empty => {
+                    assert!(blocked);
+                    assert_eq!(
+                        next_p,
+                        AdaptiveQuicPhase::Probing {
+                            first_blocked_ns: now
+                        }
+                    );
+                }
+                AdaptiveQuicPhase::Blocked { updated_ns } => {
+                    assert!(blocked);
+                    if now - updated_ns >= ADAPTIVE_QUIC_TTL_NS {
+                        assert_eq!(
+                            next_p,
+                            AdaptiveQuicPhase::Probing {
+                                first_blocked_ns: now
+                            }
+                        );
+                    }
+                }
+                AdaptiveQuicPhase::Allowed { updated_ns, .. } => {
+                    if now - updated_ns < ADAPTIVE_QUIC_TTL_NS {
+                        assert!(!blocked);
+                        assert!(matches!(next_p, AdaptiveQuicPhase::Allowed { .. }));
+                    } else {
+                        assert!(blocked);
+                        assert_eq!(
+                            next_p,
+                            AdaptiveQuicPhase::Probing {
+                                first_blocked_ns: now
+                            }
+                        );
+                    }
+                }
+                AdaptiveQuicPhase::Probing { first_blocked_ns } => {
+                    let el = now - first_blocked_ns;
+                    if el < ADAPTIVE_QUIC_TCP_FALLBACK_WINDOW_NS {
+                        assert!(blocked);
+                    } else if el <= ADAPTIVE_QUIC_PROBE_EXPIRY_NS {
+                        assert!(!blocked);
+                        assert!(matches!(next_p, AdaptiveQuicPhase::Allowed { .. }));
+                    } else {
+                        assert!(blocked);
+                        assert_eq!(
+                            next_p,
+                            AdaptiveQuicPhase::Probing {
+                                first_blocked_ns: now
+                            }
+                        );
+                    }
+                }
+            }
+            let nq = to_quotient(next_p, now);
+            if visited.insert(nq) {
+                queue.push_back(nq);
+            }
+
+            // Event 2: Proxied TCP connection arrives at `now` across port/mode combinations.
+            for (port, mode) in [
+                (443u16, BlockQuicMode::Adaptive),
+                (80u16, BlockQuicMode::Adaptive),
+                (443u16, BlockQuicMode::Off),
+            ] {
+                let next_tcp = step_adaptive_quic_tcp(concrete, port, mode, now);
+                transitions += 1;
+                if let AdaptiveQuicPhase::Allowed {
+                    since_ns,
+                    updated_ns,
+                } = concrete
+                {
+                    if now - updated_ns < ADAPTIVE_QUIC_TTL_NS
+                        && now - since_ns > ADAPTIVE_QUIC_POST_ALLOW_TCP_WINDOW_NS
+                    {
+                        assert_eq!(next_tcp, concrete);
+                    } else {
+                        assert_eq!(next_tcp, AdaptiveQuicPhase::Blocked { updated_ns: now });
+                    }
+                }
+                let nq_tcp = to_quotient(next_tcp, now);
+                if visited.insert(nq_tcp) {
+                    queue.push_back(nq_tcp);
+                }
+            }
+        }
+    }
+
+    assert!(saw_probing && saw_blocked && saw_allowed);
+    assert!(visited.len() >= 10);
+    assert!(transitions >= 100);
+}

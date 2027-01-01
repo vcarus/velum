@@ -733,3 +733,94 @@ async fn descriptor_eof_returns_ok_zero_in_both_modes_within_one_second() {
         assert!(buf.is_empty());
     }
 }
+
+#[tokio::test]
+async fn scatter_gather_l3_batch_roundtrip_mixed_v4_v6_and_oversized_skip() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut modes = vec![BatchIoMode::ReadWriteFallback];
+        #[cfg(target_os = "macos")]
+        modes.push(BatchIoMode::SendRecvMsgX);
+
+        for mode in modes {
+            let mtu = 1500u16;
+            let (tx, rx) = AsyncTunDevice::socket_pair(mtu).expect("socket_pair");
+            tx.set_batch_io_mode(mode);
+            rx.set_batch_io_mode(mode);
+
+            let v4_a = build_ipv4_packet(64, 1);
+            let v6_a = build_ipv6_packet(128, 2);
+            let oversized = build_ipv4_packet(usize::from(mtu) + 128, 3);
+            let v4_b = build_ipv4_packet(512, 4);
+            let v6_b = build_ipv6_packet(1480, 5);
+            let expected: Vec<Vec<u8>> = vec![
+                v4_a.payload().to_vec(),
+                v6_a.payload().to_vec(),
+                v4_b.payload().to_vec(),
+                v6_b.payload().to_vec(),
+            ];
+            let batch = [v4_a, v6_a, oversized, v4_b, v6_b];
+
+            // Verify raw wire frames carry the exact 4-byte utun header and strip cleanly.
+            let mut offset = 0usize;
+            while offset < batch.len() {
+                let sent = tx.send_packets(&batch[offset..]).await.expect("send batch");
+                assert!(sent > 0);
+                offset += sent;
+            }
+            assert_eq!(offset, batch.len());
+
+            // Read raw datagrams directly from the peer fd and verify `strip_utun_header` decodes
+            // each scatter-gather frame identically to the original L3 packets.
+            let mut raw_frames: Vec<BytesMut> = Vec::new();
+            let rx_mode = AtomicBatchIoMode::new(mode);
+            while raw_frames.len() < expected.len() {
+                match try_recv_batch(
+                    rx.as_fd(),
+                    &rx_mode,
+                    DEFAULT_BATCH_CAPACITY,
+                    usize::from(mtu) + UTUN_HEADER_LEN,
+                    &mut raw_frames,
+                ) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(err) => panic!("raw recv failed in mode {mode:?}: {err}"),
+                }
+            }
+            assert_eq!(raw_frames.len(), expected.len());
+            let expected_families = [
+                IpFamily::Ipv4,
+                IpFamily::Ipv6,
+                IpFamily::Ipv4,
+                IpFamily::Ipv6,
+            ];
+            for ((raw, exp_payload), exp_family) in raw_frames
+                .iter()
+                .zip(expected.iter())
+                .zip(expected_families.iter())
+            {
+                let mut pkt = PacketBuf::from_payload(raw);
+                let fam = strip_utun_header(&mut pkt).expect("strip scatter-gather utun header");
+                assert_eq!(fam, *exp_family);
+                assert_eq!(pkt.payload(), exp_payload.as_slice());
+            }
+
+            // Malformed L3 packet in a batch must fail fast before transmitting any leading frame.
+            let valid = build_ipv4_packet(64, 9);
+            let malformed = PacketBuf::from_payload(&[0x50; 40]);
+            let err = tx
+                .send_packets(&[valid, malformed])
+                .await
+                .expect_err("malformed packet must fail fast");
+            assert!(matches!(err, UtunError::UnsupportedFamily(5)));
+            let mut probe = Vec::new();
+            assert!(matches!(
+                try_recv_batch(rx.as_fd(), &rx_mode, 4, 2048, &mut probe),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock
+            ));
+        }
+    })
+    .await
+    .expect("scatter-gather batch roundtrip timed out");
+}

@@ -81,6 +81,7 @@ pub(crate) struct RawInterfaceEntry {
     pub(crate) index: NonZeroU32,
     pub(crate) flags: u32,
     pub(crate) addr: Option<IpAddr>,
+    pub(crate) netmask: Option<IpAddr>,
 }
 
 struct IfAddrsGuard {
@@ -131,41 +132,53 @@ pub(crate) fn enumerate_interfaces() -> io::Result<Vec<RawInterfaceEntry>> {
             continue;
         };
 
-        let addr = if ifa.ifa_addr.is_null() {
-            None
-        } else {
-            // SAFETY: `ifa.ifa_addr` is non-null and points to a valid kernel `sockaddr`.
-            let sa_family = unsafe { libc::c_int::from((*ifa.ifa_addr).sa_family) };
-            match sa_family {
-                libc::AF_INET => {
-                    // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in` layout; `read_unaligned`
-                    // avoids any alignment assumption on the returned buffer.
-                    let sin =
-                        unsafe { ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
-                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    Some(IpAddr::V4(ip))
-                }
-                libc::AF_INET6 => {
-                    // SAFETY: `sa_family == AF_INET6` guarantees `sockaddr_in6` layout;
-                    // `read_unaligned` avoids alignment assumptions.
-                    let sin6 =
-                        unsafe { ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
-                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                    Some(IpAddr::V6(ip))
-                }
-                _ => None,
-            }
-        };
+        // SAFETY: `ifa.ifa_addr` is null or points to a kernel-initialized `sockaddr`.
+        let addr = unsafe { parse_sockaddr_ip(ifa.ifa_addr) };
+        // SAFETY: `ifa.ifa_netmask` is null or points to a kernel-initialized `sockaddr`.
+        let netmask = unsafe { parse_sockaddr_ip(ifa.ifa_netmask) };
 
         entries.push(RawInterfaceEntry {
             name: name.to_owned(),
             index,
             flags: ifa.ifa_flags,
             addr,
+            netmask,
         });
     }
 
     Ok(entries)
+}
+
+/// Parses an `AF_INET` or `AF_INET6` `libc::sockaddr` pointer into an [`IpAddr`].
+///
+/// # Safety
+///
+/// `sa` must be null or point to a valid, initialized kernel `libc::sockaddr` whose backing layout
+/// matches `sockaddr_in` when `sa_family == AF_INET` and `sockaddr_in6` when
+/// `sa_family == AF_INET6`.
+unsafe fn parse_sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
+    if sa.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `sa` points to a readable `libc::sockaddr`.
+    let sa_family = unsafe { libc::c_int::from((*sa).sa_family) };
+    match sa_family {
+        libc::AF_INET => {
+            // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in` layout; `read_unaligned`
+            // avoids any alignment assumption on the returned buffer.
+            let sin = unsafe { ptr::read_unaligned(sa.cast::<libc::sockaddr_in>()) };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            Some(IpAddr::V4(ip))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: `sa_family == AF_INET6` guarantees `sockaddr_in6` layout; `read_unaligned`
+            // avoids alignment assumptions.
+            let sin6 = unsafe { ptr::read_unaligned(sa.cast::<libc::sockaddr_in6>()) };
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            Some(IpAddr::V6(ip))
+        }
+        _ => None,
+    }
 }
 
 /// Queries the BSD IPv4 routing table via `sysctl` (`CTL_NET / PF_ROUTE / NET_RT_FLAGS`) to

@@ -1,7 +1,7 @@
 //! Probed non-blocking batch syscall datapath (`recvmsg_x`/`sendmsg_x` on macOS with automatic
 //! atomic downgrade to `rustix::io::read`/`write` fallback, V001).
 
-use std::io;
+use std::io::{self, IoSlice};
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -80,7 +80,7 @@ mod darwin_msgx {
 
     use super::{
         AtomicBatchIoMode, BatchIoMode, try_recv_batch_fallback_with_scratch,
-        try_send_batch_fallback,
+        try_send_batch_fallback, try_send_l3_batch_fallback,
     };
     use crate::DEFAULT_BATCH_CAPACITY;
 
@@ -314,6 +314,71 @@ mod darwin_msgx {
             return Err(err);
         }
     }
+
+    pub fn try_send_l3_batch_msgx(
+        fd: BorrowedFd<'_>,
+        mode: &AtomicBatchIoMode,
+        frames: &[([u8; 4], &[u8])],
+    ) -> io::Result<usize> {
+        let batch_len = frames.len().min(DEFAULT_BATCH_CAPACITY);
+        let mut iovs = [libc::iovec {
+            iov_base: ptr::null_mut(),
+            iov_len: 0,
+        }; DEFAULT_BATCH_CAPACITY * 2];
+        let mut msgs = [MsghdrX::zeroed(); DEFAULT_BATCH_CAPACITY];
+
+        let iovs_base = iovs.as_mut_ptr();
+        for (i, (header, payload)) in frames.iter().take(batch_len).enumerate() {
+            let base = i * 2;
+            // The kernel only reads from `iov_base` during `sendmsg_x`; two iovecs prepend the
+            // 4-byte `utun` family header directly ahead of the L3 payload without copying.
+            iovs[base].iov_base = header.as_ptr().cast_mut().cast::<c_void>();
+            iovs[base].iov_len = header.len();
+            iovs[base + 1].iov_base = payload.as_ptr().cast_mut().cast::<c_void>();
+            iovs[base + 1].iov_len = payload.len();
+            // SAFETY: `base + 1 < DEFAULT_BATCH_CAPACITY * 2`, and `iovs` stays pinned on this
+            // stack frame throughout the `sendmsg_x` syscall.
+            msgs[i].msg_iov = unsafe { iovs_base.add(base) };
+            msgs[i].msg_iovlen = 2;
+        }
+
+        let cnt = c_uint::try_from(batch_len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "batch count exceeds c_uint")
+        })?;
+
+        loop {
+            // SAFETY: `msgs[..batch_len]` reference stack-pinned `iovs` and live `(header, payload)`
+            // slices in `frames` for the duration of `sendmsg_x`; the kernel never writes to them.
+            let rc = unsafe { sendmsg_x(fd.as_raw_fd(), msgs.as_ptr(), cnt, 0) };
+            if rc >= 0 {
+                return Ok(usize::try_from(rc).unwrap_or(0).min(batch_len));
+            }
+
+            let err = io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            if raw == Some(libc::EINTR) {
+                continue;
+            }
+            if raw == Some(libc::ENOBUFS) {
+                // Transient kernel buffer exhaustion on the first frame: report 0 sent cleanly so
+                // the caller applies backpressure without corrupting subsequent frames.
+                return Ok(0);
+            }
+            if raw == Some(libc::EAGAIN) || raw == Some(libc::EWOULDBLOCK) {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            if is_batch_unsupported(raw) {
+                if mode.downgrade_to_fallback() {
+                    tracing::debug!(
+                        raw_os_error = raw,
+                        "sendmsg_x unsupported on fd; downgrading to read/write fallback"
+                    );
+                }
+                return try_send_l3_batch_fallback(fd, &frames[..batch_len]);
+            }
+            return Err(err);
+        }
+    }
 }
 
 /// Probes whether `fd` supports Darwin `recvmsg_x`/`sendmsg_x` batch I/O.
@@ -416,6 +481,38 @@ pub fn try_send_batch<T: AsRef<[u8]>>(
     try_send_batch_fallback(fd, &frames[..batch_len])
 }
 
+/// Writes one scatter-gather `(4-byte utun header, L3 payload)` pair as a single atomic datagram
+/// via `writev` without copying the payload (V001).
+pub(crate) fn write_single_l3_frame(
+    fd: BorrowedFd<'_>,
+    header: &[u8; 4],
+    payload: &[u8],
+) -> Result<usize, Errno> {
+    rustix::io::writev(fd, &[IoSlice::new(header), IoSlice::new(payload)])
+}
+
+/// Performs a zero-copy, zero-allocation non-blocking batch send of up to
+/// [`DEFAULT_BATCH_CAPACITY`] `(4-byte utun header, L3 payload)` pairs, using 2-iovec `sendmsg_x`
+/// on macOS or `writev` in fallback mode (V001).
+pub(crate) fn try_send_l3_batch(
+    fd: BorrowedFd<'_>,
+    mode: &AtomicBatchIoMode,
+    frames: &[([u8; 4], &[u8])],
+) -> io::Result<usize> {
+    let batch_len = frames.len().min(DEFAULT_BATCH_CAPACITY);
+    if batch_len == 0 {
+        return Ok(0);
+    }
+
+    #[cfg(target_os = "macos")]
+    if mode.load() == BatchIoMode::SendRecvMsgX {
+        return darwin_msgx::try_send_l3_batch_msgx(fd, mode, &frames[..batch_len]);
+    }
+
+    let _ = mode;
+    try_send_l3_batch_fallback(fd, &frames[..batch_len])
+}
+
 fn try_recv_batch_fallback_with_scratch<F: FnMut(&[u8])>(
     fd: BorrowedFd<'_>,
     batch_len: usize,
@@ -465,6 +562,42 @@ fn try_send_batch_fallback<T: AsRef<[u8]>>(fd: BorrowedFd<'_>, frames: &[T]) -> 
         let bytes = frame.as_ref();
         loop {
             match rustix::io::write(fd, bytes) {
+                Ok(_) => {
+                    sent += 1;
+                    break;
+                }
+                Err(Errno::INTR) => continue,
+                Err(Errno::NOBUFS) => {
+                    // Stop cleanly on ENOBUFS so already-accepted packets are accounted for and
+                    // later frames remain intact for retry.
+                    return Ok(sent);
+                }
+                Err(err) if err == Errno::AGAIN || err == Errno::WOULDBLOCK => {
+                    if sent > 0 {
+                        return Ok(sent);
+                    }
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                Err(err) => {
+                    if sent > 0 {
+                        return Ok(sent);
+                    }
+                    return Err(io::Error::from(err));
+                }
+            }
+        }
+    }
+    Ok(sent)
+}
+
+fn try_send_l3_batch_fallback(
+    fd: BorrowedFd<'_>,
+    frames: &[([u8; 4], &[u8])],
+) -> io::Result<usize> {
+    let mut sent = 0usize;
+    for (header, payload) in frames {
+        loop {
+            match write_single_l3_frame(fd, header, payload) {
                 Ok(_) => {
                     sent += 1;
                     break;

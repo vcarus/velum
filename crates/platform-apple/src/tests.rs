@@ -881,3 +881,92 @@ async fn scm_rights_rejects_multi_fd_stuffing_split_frame_fds_and_unexpected_ver
         0
     );
 }
+
+#[test]
+fn destination_interface_resolution_prefers_longest_connected_subnet_and_skips_loopback() {
+    use std::num::NonZeroU32;
+
+    use crate::ConnectedSubnet;
+
+    let en0_idx = NonZeroU32::new(6).expect("non-zero");
+    let bridge101_idx = NonZeroU32::new(21).expect("non-zero");
+    let bridge102_idx = NonZeroU32::new(22).expect("non-zero");
+    let en5_idx = NonZeroU32::new(12).expect("non-zero");
+
+    let primary = PrimaryInterface {
+        name: "en0".to_owned(),
+        index: en0_idx,
+        ipv4: Some(Ipv4Addr::new(192, 168, 123, 10)),
+        ipv6: None,
+    };
+    let subnets = vec![
+        ConnectedSubnet::new(
+            "en0",
+            en0_idx,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)),
+            16,
+        )
+        .expect("v4 /16"),
+        ConnectedSubnet::new(
+            "bridge101",
+            bridge101_idx,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 215, 1)),
+            24,
+        )
+        .expect("v4 /24 bridge101"),
+        ConnectedSubnet::new(
+            "bridge102",
+            bridge102_idx,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 216, 1)),
+            24,
+        )
+        .expect("v4 /24 bridge102"),
+        ConnectedSubnet::new(
+            "en5",
+            en5_idx,
+            IpAddr::V6("fd12:3456:789a::1".parse().expect("v6")),
+            64,
+        )
+        .expect("v6 /64"),
+    ];
+
+    let monitor = PhysicalInterfaceMonitor::with_subnets_for_test(Some(primary), subnets);
+
+    // Loopback always returns None so sockets stay unbound.
+    assert_eq!(
+        monitor.interface_for_destination(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        None
+    );
+    assert_eq!(
+        monitor.interface_for_destination(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+        None
+    );
+
+    // Specific /24 bridge subnets win over broader /16 en0 subnet (longest-prefix match).
+    assert_eq!(
+        monitor.interface_for_destination(IpAddr::V4(Ipv4Addr::new(192, 168, 215, 2))),
+        Some(bridge101_idx)
+    );
+    assert_eq!(
+        monitor.interface_for_destination(IpAddr::V4(Ipv4Addr::new(192, 168, 216, 99))),
+        Some(bridge102_idx)
+    );
+    assert_eq!(
+        monitor.interface_for_destination(IpAddr::V4(Ipv4Addr::new(192, 168, 123, 55))),
+        Some(en0_idx)
+    );
+
+    // IPv6 connected subnet matches en5; external IPv4/IPv6 falls back to primary en0.
+    assert_eq!(
+        monitor.interface_for_destination(IpAddr::V6("fd12:3456:789a::42".parse().expect("v6"))),
+        Some(en5_idx)
+    );
+    assert_eq!(
+        monitor.interface_for_destination(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        Some(en0_idx)
+    );
+    assert_eq!(
+        monitor.interface_for_destination(IpAddr::V6("2001:db8::1".parse().expect("v6"))),
+        Some(en0_idx)
+    );
+}

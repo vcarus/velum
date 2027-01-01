@@ -170,6 +170,7 @@ impl RouterSnapshot {
                 pre_match_indices.push(idx);
             }
         }
+        domain_index.shrink_to_fit();
 
         Self {
             rules,

@@ -13,9 +13,9 @@ use velum_core_types::{BoxFuture, PacketBuf, TunDevice};
 
 use crate::batch::{
     AtomicBatchIoMode, BatchIoMode, probe_batch_io_mode, try_recv_batch_with_scratch,
-    try_send_batch,
+    try_send_l3_batch, write_single_l3_frame,
 };
-use crate::framing::{UTUN_HEADER_LEN, prepend_utun_header, strip_utun_header};
+use crate::framing::{UTUN_HEADER_LEN, classify_l3_packet, strip_utun_header};
 use crate::macos::open_kernel_utun;
 use crate::{DEFAULT_BATCH_CAPACITY, UtunError, validate_utun_mtu};
 
@@ -191,7 +191,8 @@ impl AsyncTunDevice {
     }
 
     /// Frames each L3 IP packet in `packets` with its 4-byte big-endian `utun` address-family
-    /// header in [`PacketBuf`] headroom and flushes them in batches using [`AsyncFd::writable`].
+    /// header via scatter-gather 2-iovec I/O without cloning packets or allocating on the heap,
+    /// flushing them in batches using [`AsyncFd::writable`] (V001).
     ///
     /// Returns the number of leading packets accounted for (`<= packets.len()`). Oversized packets
     /// exceeding `self.mtu` or rejected by the kernel with `EMSGSIZE` are dropped individually with
@@ -204,51 +205,48 @@ impl AsyncTunDevice {
         }
 
         let mtu_limit = usize::from(self.mtu);
-        let mut framed: Vec<Option<PacketBuf>> = Vec::with_capacity(packets.len());
+        // Validate all non-oversized packets up front so malformed inputs fail fast before any
+        // datagram is transmitted, matching the pre-framing contract.
         for pkt in packets {
-            if pkt.len() > mtu_limit {
-                tracing::debug!(
-                    ifname = %self.ifname,
-                    pkt_len = pkt.len(),
-                    mtu = self.mtu,
-                    "dropping oversized outbound packet exceeding utun MTU"
-                );
-                framed.push(None);
-                continue;
+            if pkt.len() <= mtu_limit {
+                classify_l3_packet(pkt.payload())?;
             }
-            let mut copy = pkt.clone();
-            prepend_utun_header(&mut copy)?;
-            framed.push(Some(copy));
         }
 
         let mut offset = 0usize;
         let mut enobufs_retries = 0usize;
+        let mut stack_frames: [([u8; UTUN_HEADER_LEN], &[u8]); DEFAULT_BATCH_CAPACITY] =
+            [([0u8; UTUN_HEADER_LEN], &[]); DEFAULT_BATCH_CAPACITY];
 
-        while offset < framed.len() {
-            while offset < framed.len() && framed[offset].is_none() {
+        while offset < packets.len() {
+            while offset < packets.len() && packets[offset].len() > mtu_limit {
+                tracing::debug!(
+                    ifname = %self.ifname,
+                    pkt_len = packets[offset].len(),
+                    mtu = self.mtu,
+                    "dropping oversized outbound packet exceeding utun MTU"
+                );
                 offset += 1;
             }
-            if offset >= framed.len() {
+            if offset >= packets.len() {
                 break;
             }
 
-            let mut run_end = offset;
-            while run_end < framed.len()
-                && (run_end - offset) < DEFAULT_BATCH_CAPACITY
-                && framed[run_end].is_some()
+            let mut run_len = 0usize;
+            while offset + run_len < packets.len()
+                && run_len < DEFAULT_BATCH_CAPACITY
+                && packets[offset + run_len].len() <= mtu_limit
             {
-                run_end += 1;
+                let payload = packets[offset + run_len].payload();
+                let family = classify_l3_packet(payload)?;
+                stack_frames[run_len] = (family.to_utun_header(), payload);
+                run_len += 1;
             }
+            let window = &stack_frames[..run_len];
 
             let mut guard = self.fd.writable().await?;
 
-            // Collect payload slices for the current contiguous valid window without copying data.
-            let slices: Vec<&[u8]> = framed[offset..run_end]
-                .iter()
-                .filter_map(|slot| slot.as_ref().map(PacketBuf::payload))
-                .collect();
-
-            match try_send_batch(self.fd.get_ref().as_fd(), &self.mode, &slices) {
+            match try_send_l3_batch(self.fd.get_ref().as_fd(), &self.mode, window) {
                 Ok(0) => {
                     // `ENOBUFS` on the first frame of this window: stop immediately if earlier
                     // windows made progress, otherwise yield briefly for a concurrent reader.
@@ -269,7 +267,7 @@ impl AsyncTunDevice {
                 Ok(sent) => {
                     offset += sent;
                     enobufs_retries = 0;
-                    if sent < slices.len() {
+                    if sent < window.len() {
                         // Partial batch due to `ENOBUFS` or `WouldBlock` mid-batch: return the
                         // exact accepted count cleanly.
                         return Ok(offset);
@@ -283,13 +281,14 @@ impl AsyncTunDevice {
                 }
                 Err(err) if is_emsgsize(&err) => {
                     // Multi-packet `sendmsg_x` or fallback write rejected a frame with `EMSGSIZE`:
-                    // write each frame individually so valid sibling packets still deliver and only
-                    // oversized packets are dropped.
+                    // write each frame individually via 2-iovec `writev` so valid sibling packets
+                    // still deliver and only oversized packets are dropped.
                     let mut hit_wouldblock = false;
                     let mut hit_enobufs = false;
-                    for slice in &slices {
+                    for (header, payload) in window {
                         loop {
-                            match rustix::io::write(self.fd.get_ref().as_fd(), slice) {
+                            match write_single_l3_frame(self.fd.get_ref().as_fd(), header, payload)
+                            {
                                 Ok(_) => {
                                     offset += 1;
                                     enobufs_retries = 0;
@@ -299,7 +298,7 @@ impl AsyncTunDevice {
                                 Err(Errno::MSGSIZE) => {
                                     tracing::debug!(
                                         ifname = %self.ifname,
-                                        frame_len = slice.len(),
+                                        frame_len = UTUN_HEADER_LEN + payload.len(),
                                         mtu = self.mtu,
                                         "dropping outbound packet rejected with EMSGSIZE"
                                     );

@@ -34,7 +34,9 @@ use volto::quicapi;
 use volto::tls::{ClientSettings, MlDsaAlgorithm};
 use zeroize::Zeroizing;
 
-use crate::direct::{InterfaceIndexProvider, ip_allowed_by_pref, order_ips_by_pref};
+use crate::direct::{
+    DestinationInterfaceResolver, InterfaceIndexProvider, ip_allowed_by_pref, order_ips_by_pref,
+};
 use crate::{IpVersionPref, OutboundError};
 
 /// Conservative per-packet QUIC short-header plus HTTP/3 `CONNECT-UDP` datagram overhead in bytes.
@@ -229,6 +231,7 @@ pub struct VelumRouteResolver {
     dns: Option<Arc<dyn DnsResolver>>,
     ip_version: IpVersionPref,
     interface_provider: Option<InterfaceIndexProvider>,
+    destination_interface_resolver: Option<DestinationInterfaceResolver>,
 }
 
 impl VelumRouteResolver {
@@ -247,7 +250,19 @@ impl VelumRouteResolver {
             dns,
             ip_version,
             interface_provider,
+            destination_interface_resolver: None,
         }
+    }
+
+    /// Attaches a destination-aware egress interface resolver taking precedence over
+    /// `interface_provider` for non-loopback targets (V001).
+    #[must_use]
+    pub fn with_destination_interface_resolver(
+        mut self,
+        resolver: Option<DestinationInterfaceResolver>,
+    ) -> Self {
+        self.destination_interface_resolver = resolver;
+        self
     }
 
     /// Resolves the destination socket address via `DnsTier::DirectTier1` (respecting
@@ -291,6 +306,8 @@ impl VelumRouteResolver {
         // Leave loopback targets unbound so macOS XNU never rejects loopback egress on en0.
         let interface = if remote.ip().is_loopback() {
             None
+        } else if let Some(resolver) = &self.destination_interface_resolver {
+            resolver(remote.ip())
         } else {
             self.interface_provider.as_ref().and_then(|hook| hook())
         };
@@ -565,6 +582,8 @@ pub enum MasqueCarrierConfig {
         ip_version: IpVersionPref,
         /// Optional physical interface index provider (`IP_BOUND_IF` / `IPV6_BOUND_IF`).
         interface_provider: Option<InterfaceIndexProvider>,
+        /// Optional destination-aware interface resolver overriding `interface_provider`.
+        destination_interface_resolver: Option<DestinationInterfaceResolver>,
     },
     /// Chained over an outer [`OutboundDialer`] via [`ChainDatagramTransport`].
     Chained {
@@ -759,6 +778,7 @@ async fn build_inprocess_carrier(
             dns,
             ip_version,
             interface_provider,
+            destination_interface_resolver,
         } => {
             if let TargetHost::Ip(ip) = host
                 && !ip_allowed_by_pref(*ip, ip_version)
@@ -767,13 +787,10 @@ async fn build_inprocess_carrier(
                     "server IP {ip} is disallowed by ip-version preference {ip_version:?}"
                 )));
             }
-            let resolver = Arc::new(VelumRouteResolver::new(
-                host.clone(),
-                port,
-                dns,
-                ip_version,
-                interface_provider,
-            ));
+            let resolver = Arc::new(
+                VelumRouteResolver::new(host.clone(), port, dns, ip_version, interface_provider)
+                    .with_destination_interface_resolver(destination_interface_resolver),
+            );
             let initial_ipv6 = match host {
                 TargetHost::Ip(ip) => ip.is_ipv6(),
                 TargetHost::Domain(_) => match resolver.resolve_route().await {

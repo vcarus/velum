@@ -125,8 +125,8 @@ jobs:
           set -euo pipefail
           rm -f "$HOME/.cargo/bin/cargo-kani" "$HOME/.cargo/bin/kani"
           cargo kani --version
-          # Enforce exact per-package and workspace-wide proof parity (18 total harnesses).
-          kani_matrix='velum-core-types:2 velum-dns-fakeip:2 velum-sniff:3 velum-inbound:2 velum-outbound:4 velum-netstack-utun:5'
+          # Enforce exact per-package and workspace-wide proof parity (20 total harnesses).
+          kani_matrix='velum-core-types:3 velum-dns-fakeip:2 velum-sniff:3 velum-inbound:3 velum-outbound:4 velum-netstack-utun:5'
           expected_total=0
           for entry in $kani_matrix; do
             count="${entry#*:}"

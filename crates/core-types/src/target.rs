@@ -107,8 +107,20 @@ impl TargetAddr {
 /// zero allocations and zero backtracking blowup (V001).
 #[must_use]
 pub fn domain_matches_wildcard(domain: &str, pattern: &str) -> bool {
-    let s = domain.trim().trim_end_matches('.').as_bytes();
-    let p = pattern.trim().trim_end_matches('.').as_bytes();
+    wildcard_bytes_match(domain.trim().as_bytes(), pattern.trim().as_bytes())
+}
+
+const fn trim_trailing_ascii_dots(mut bytes: &[u8]) -> &[u8] {
+    while let [rest @ .., b'.'] = bytes {
+        bytes = rest;
+    }
+    bytes
+}
+
+#[must_use]
+pub(crate) fn wildcard_bytes_match(domain: &[u8], pattern: &[u8]) -> bool {
+    let s = trim_trailing_ascii_dots(domain);
+    let p = trim_trailing_ascii_dots(pattern);
     let mut si = 0usize;
     let mut pi = 0usize;
     let mut star_pi: Option<usize> = None;
@@ -177,7 +189,7 @@ fn extract_nat64_wkp_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
 mod kani_proofs {
     use std::net::{IpAddr, Ipv6Addr};
 
-    use super::TargetHost;
+    use super::{TargetHost, domain_matches_wildcard};
 
     // Proves IPv4-mapped IPv6 canonicalization, idempotence, and RFC 6052 Well-Known Prefix
     // extraction across all 2^128 IPv6 bit patterns without heap allocation or `fmt::Debug`
@@ -308,6 +320,87 @@ mod kani_proofs {
                 assert!(!is_nat64);
             }
         }
+    }
+
+    // Proves the iterative two-pointer glob kernel `wildcard_bytes_match` equals a 2D dynamic
+    // programming reference matcher across all symbolic ASCII byte slices (`d_len <= 4`,
+    // `p_len <= 4`) drawn from `{a, A, b, .}` and `{a, A, b, ., *, ?}` without invoking Unicode
+    // whitespace tables or UTF-8 validation loops under CBMC (V001, volto D169).
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn proof_domain_matches_wildcard_equivalence() {
+        const DOM_ALPHA: [u8; 4] = [b'a', b'A', b'b', b'.'];
+        const PAT_ALPHA: [u8; 6] = [b'a', b'A', b'b', b'.', b'*', b'?'];
+
+        let d_len: usize = kani::any();
+        let p_len: usize = kani::any();
+        kani::assume(d_len <= 4 && p_len <= 4);
+
+        let mut d_buf = [b'a'; 4];
+        let mut p_buf = [b'a'; 4];
+        let mut i = 0usize;
+        while i < d_len {
+            let pick: usize = kani::any();
+            kani::assume(pick < DOM_ALPHA.len());
+            d_buf[i] = DOM_ALPHA[pick];
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < p_len {
+            let pick: usize = kani::any();
+            kani::assume(pick < PAT_ALPHA.len());
+            p_buf[j] = PAT_ALPHA[pick];
+            j += 1;
+        }
+
+        // Reference 2D DP glob matcher over trailing-dot-trimmed, ASCII-lowercased bytes.
+        let mut sn = d_len;
+        while sn > 0 && d_buf[sn - 1] == b'.' {
+            sn -= 1;
+        }
+        let mut pn = p_len;
+        while pn > 0 && p_buf[pn - 1] == b'.' {
+            pn -= 1;
+        }
+
+        let mut s_low = [0u8; 4];
+        let mut k = 0usize;
+        while k < sn {
+            s_low[k] = d_buf[k].to_ascii_lowercase();
+            k += 1;
+        }
+        let mut p_low = [0u8; 4];
+        let mut m = 0usize;
+        while m < pn {
+            p_low[m] = p_buf[m].to_ascii_lowercase();
+            m += 1;
+        }
+
+        let mut dp = [[false; 5]; 5];
+        dp[0][0] = true;
+        let mut pj = 1usize;
+        while pj <= pn {
+            if p_low[pj - 1] == b'*' {
+                dp[0][pj] = dp[0][pj - 1];
+            }
+            pj += 1;
+        }
+        let mut si = 1usize;
+        while si <= sn {
+            let mut pj2 = 1usize;
+            while pj2 <= pn {
+                if p_low[pj2 - 1] == b'*' {
+                    dp[si][pj2] = dp[si][pj2 - 1] || dp[si - 1][pj2];
+                } else if p_low[pj2 - 1] == b'?' || p_low[pj2 - 1] == s_low[si - 1] {
+                    dp[si][pj2] = dp[si - 1][pj2 - 1];
+                }
+                pj2 += 1;
+            }
+            si += 1;
+        }
+
+        let actual = super::wildcard_bytes_match(&d_buf[..d_len], &p_buf[..p_len]);
+        assert!(actual == dp[sn][pn]);
     }
 }
 

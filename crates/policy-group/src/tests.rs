@@ -1665,3 +1665,215 @@ async fn smart_group_pre_connect_timeout_penalizes_hanging_member_and_fails_over
     assert_eq!(hanging.tcp_call_count(), 1);
     assert_eq!(healthy.tcp_call_count(), 2);
 }
+
+#[test]
+fn smart_group_two_member_exhaustive_bfs_non_starvation_and_recovery_reclamation() {
+    use std::collections::{HashSet, VecDeque};
+    use std::time::Instant;
+
+    // Tier-1 exhaustive finite-state BFS over a 2-member SmartGroup (`member0`, `member1`) across
+    // all 7 discretized events, verifying non-starvation under universal cooldown and recovery
+    // reclamation when low-RTT `member0` (20 ms) recovers against `member1` (250 ms, tol 100 ms).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum BfsEvent {
+        DialSuccessFast,
+        DialSuccessSlow,
+        FailMember0,
+        FailMember1,
+        AdvanceCooldown,
+        RecoveryProbeMember0,
+        RecoveryProbeMember1,
+    }
+
+    const ALL_EVENTS: [BfsEvent; 7] = [
+        BfsEvent::DialSuccessFast,
+        BfsEvent::DialSuccessSlow,
+        BfsEvent::FailMember0,
+        BfsEvent::FailMember1,
+        BfsEvent::AdvanceCooldown,
+        BfsEvent::RecoveryProbeMember0,
+        BfsEvent::RecoveryProbeMember1,
+    ];
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct MemberQuo {
+        rtt_ms: Option<u16>,
+        failures: u8,
+        cooldown_rem_sec: u8,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct GroupQuo {
+        incumbent: usize,
+        members: [MemberQuo; 2],
+    }
+
+    let cfg = SmartConfig {
+        ewma_alpha: 1.0,
+        tolerance_ms: 100.0,
+        failure_penalty_ms: 250.0,
+        base_cooldown: Duration::from_secs(5),
+        max_cooldown: Duration::from_secs(10),
+        unknown_rtt_ms: 500.0,
+        ..SmartConfig::default()
+    };
+
+    let t_base = Instant::now();
+    let now = t_base + Duration::from_secs(100);
+    let names = ["member0", "member1"];
+
+    let materialize = |st: &GroupQuo| -> SmartGroup {
+        let m0 = MockDialer::new(
+            names[0],
+            TcpBehavior::FailPreConnect("unused"),
+            UdpBehavior::FailPreConnect("unused"),
+        );
+        let m1 = MockDialer::new(
+            names[1],
+            TcpBehavior::FailPreConnect("unused"),
+            UdpBehavior::FailPreConnect("unused"),
+        );
+        let group = SmartGroup::new("Bfs2", dialers(&[&m0, &m1]), cfg).expect("valid smart group");
+        group.set_incumbent_for_test(names[st.incumbent]);
+        for (idx, m) in st.members.iter().enumerate() {
+            if let Some(rtt) = m.rtt_ms {
+                group.record_probe_rtt(names[idx], Duration::from_millis(u64::from(rtt)));
+            }
+            if m.failures > 0 {
+                let fail_count = u32::from(m.failures);
+                let shift = fail_count.saturating_sub(1).min(16);
+                let backoff = (5u64.saturating_mul(1u64 << shift)).min(10);
+                // Anchor `fail_at` so `fail_at + backoff == now + cooldown_rem_sec`.
+                let fail_at = now + Duration::from_secs(u64::from(m.cooldown_rem_sec))
+                    - Duration::from_secs(backoff);
+                for _ in 0..fail_count {
+                    group.record_failure_at(names[idx], fail_at);
+                }
+            }
+        }
+        group
+    };
+
+    let step = |st: GroupQuo, ev: BfsEvent| -> GroupQuo {
+        let mut next = st;
+        match ev {
+            BfsEvent::DialSuccessFast => {
+                next.members[0] = MemberQuo {
+                    rtt_ms: Some(20),
+                    failures: 0,
+                    cooldown_rem_sec: 0,
+                };
+                next.incumbent = 0;
+            }
+            BfsEvent::DialSuccessSlow => {
+                next.members[1] = MemberQuo {
+                    rtt_ms: Some(250),
+                    failures: 0,
+                    cooldown_rem_sec: 0,
+                };
+                next.incumbent = 1;
+            }
+            BfsEvent::FailMember0 => {
+                let f = next.members[0].failures.saturating_add(1).min(2);
+                next.members[0].failures = f;
+                next.members[0].cooldown_rem_sec = if f == 1 { 5 } else { 10 };
+            }
+            BfsEvent::FailMember1 => {
+                let f = next.members[1].failures.saturating_add(1).min(2);
+                next.members[1].failures = f;
+                next.members[1].cooldown_rem_sec = if f == 1 { 5 } else { 10 };
+            }
+            BfsEvent::AdvanceCooldown => {
+                for m in &mut next.members {
+                    m.cooldown_rem_sec = m.cooldown_rem_sec.saturating_sub(5);
+                }
+            }
+            BfsEvent::RecoveryProbeMember0 => {
+                if next.members[0].cooldown_rem_sec == 0 {
+                    next.members[0] = MemberQuo {
+                        rtt_ms: Some(20),
+                        failures: 0,
+                        cooldown_rem_sec: 0,
+                    };
+                }
+            }
+            BfsEvent::RecoveryProbeMember1 => {
+                if next.members[1].cooldown_rem_sec == 0 {
+                    next.members[1] = MemberQuo {
+                        rtt_ms: Some(250),
+                        failures: 0,
+                        cooldown_rem_sec: 0,
+                    };
+                }
+            }
+        }
+        next
+    };
+
+    let init = GroupQuo {
+        incumbent: 0,
+        members: [
+            MemberQuo {
+                rtt_ms: None,
+                failures: 0,
+                cooldown_rem_sec: 0,
+            },
+            MemberQuo {
+                rtt_ms: None,
+                failures: 0,
+                cooldown_rem_sec: 0,
+            },
+        ],
+    };
+
+    let mut visited: HashSet<GroupQuo> = HashSet::new();
+    let mut queue: VecDeque<GroupQuo> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    let mut saw_universal_cooldown = false;
+    let mut saw_recovery_reclamation = false;
+
+    while let Some(st) = queue.pop_front() {
+        let group = materialize(&st);
+        let ranked = group.rank_candidates_at(now);
+
+        // Invariant 1 (Non-starvation): always return all 2 members even when both are cooling.
+        assert_eq!(ranked.len(), 2);
+        assert_ne!(ranked[0].name(), ranked[1].name());
+        if st.members[0].cooldown_rem_sec > 0 && st.members[1].cooldown_rem_sec > 0 {
+            saw_universal_cooldown = true;
+        }
+
+        // Invariant 2 (Recovery reclamation): whenever previously-failed low-RTT `member0` (20 ms)
+        // is out of cooldown and records a successful recovery probe while `member1` is at 250 ms
+        // (beating `tolerance = 100 ms`), `rank_candidates_at(now)[0]` reclaims `member0`.
+        if st.members[0].failures > 0
+            && st.members[0].cooldown_rem_sec == 0
+            && st.members[1].rtt_ms == Some(250)
+            && st.members[1].failures == 0
+        {
+            let recovered = step(st, BfsEvent::RecoveryProbeMember0);
+            let rec_group = materialize(&recovered);
+            let rec_ranked = rec_group.rank_candidates_at(now);
+            assert_eq!(
+                rec_ranked[0].name(),
+                "member0",
+                "recovered 20ms member0 must reclaim position 0 over 250ms member1 (incumbent={})",
+                st.incumbent
+            );
+            saw_recovery_reclamation = true;
+        }
+
+        for ev in ALL_EVENTS {
+            let nxt = step(st, ev);
+            if visited.insert(nxt) {
+                queue.push_back(nxt);
+            }
+        }
+    }
+
+    assert!(saw_universal_cooldown);
+    assert!(saw_recovery_reclamation);
+    assert!(visited.len() >= 20);
+}

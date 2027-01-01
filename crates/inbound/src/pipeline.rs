@@ -26,23 +26,31 @@ use velum_sniff::{
 
 use crate::tracker::{FlowHandle, FlowInit, FlowTracker};
 
-/// Buffer size per direction in bidirectional TCP relays.
-const TCP_RELAY_BUF_BYTES: usize = 16 * 1024;
+/// Initial stack buffer size per direction in bidirectional TCP relays (`2 KiB`), avoiding heap
+/// allocations on idle or short-lived connections (V001).
+const TCP_RELAY_STACK_BUF_BYTES: usize = 2 * 1024;
+
+/// Promoted heap buffer size per direction for sustained bulk TCP transfers (`64 KiB`, V001).
+const TCP_RELAY_LARGE_BUF_BYTES: usize = 64 * 1024;
+
+/// Cumulative bytes transferred on a half-duplex direction before a full stack read promotes that
+/// direction to [`TCP_RELAY_LARGE_BUF_BYTES`] (`8 KiB`, V001).
+const TCP_RELAY_PROMOTE_THRESHOLD_BYTES: usize = 8 * 1024;
 
 /// Maximum host entries retained inside [`AdaptiveQuicDetector`].
 const ADAPTIVE_QUIC_MAX_ENTRIES: usize = 1024;
 
-/// TTL of cached adaptive QUIC decisions before a host is re-probed (`10 min`).
-const ADAPTIVE_QUIC_TTL: Duration = Duration::from_secs(600);
+/// TTL of cached adaptive QUIC decisions before a host is re-probed (`10 min`, in nanoseconds).
+pub(crate) const ADAPTIVE_QUIC_TTL_NS: u64 = 600_000_000_000;
 
 /// Initial TCP-fallback observation window before adaptive mode permits QUIC (`1 s`, Surge 6.13.1).
-const ADAPTIVE_QUIC_TCP_FALLBACK_WINDOW: Duration = Duration::from_secs(1);
+pub(crate) const ADAPTIVE_QUIC_TCP_FALLBACK_WINDOW_NS: u64 = 1_000_000_000;
 
 /// Window after permitting QUIC during which a TCP connection still switches the host to blocked.
-const ADAPTIVE_QUIC_POST_ALLOW_TCP_WINDOW: Duration = Duration::from_secs(2);
+pub(crate) const ADAPTIVE_QUIC_POST_ALLOW_TCP_WINDOW_NS: u64 = 2_000_000_000;
 
 /// Maximum age of an unanswered initial QUIC block before resetting the 1-second probe window.
-const ADAPTIVE_QUIC_PROBE_EXPIRY: Duration = Duration::from_secs(15);
+pub(crate) const ADAPTIVE_QUIC_PROBE_EXPIRY_NS: u64 = 15_000_000_000;
 
 /// QUIC UDP/443 blocking policy enforced by [`InboundRouter`] (`[General]` `block-quic`, Surge
 /// 6.13.1 parity, V001).
@@ -63,18 +71,151 @@ pub enum BlockQuicMode {
     All,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum AdaptiveQuicState {
-    Probing { first_blocked_at: Instant },
-    Blocked { updated_at: Instant },
-    Allowed { since: Instant, updated_at: Instant },
+/// Pure per-host state of [`AdaptiveQuicDetector`] using monotonic nanosecond timestamps so both
+/// production tracking and Tier-1/Tier-2 formal verification execute one transition kernel (V001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum AdaptiveQuicPhase {
+    /// No active decision recorded for this host.
+    Empty,
+    /// Initial QUIC packet was blocked at `first_blocked_ns`; waiting to observe TCP fallback.
+    Probing { first_blocked_ns: u64 },
+    /// Host confirmed TCP fallback or pre-seeded on HTTPS/443 under `Adaptive` mode.
+    Blocked { updated_ns: u64 },
+    /// Host retried QUIC in `[1 s, 15 s]` without TCP fallback; allowed until TTL expiry.
+    Allowed { since_ns: u64, updated_ns: u64 },
 }
 
-impl AdaptiveQuicState {
-    const fn last_activity(self) -> Instant {
+impl AdaptiveQuicPhase {
+    const fn last_activity_ns(self) -> u64 {
         match self {
-            Self::Probing { first_blocked_at } => first_blocked_at,
-            Self::Blocked { updated_at } | Self::Allowed { updated_at, .. } => updated_at,
+            Self::Empty => 0,
+            Self::Probing { first_blocked_ns } => first_blocked_ns,
+            Self::Blocked { updated_ns } | Self::Allowed { updated_ns, .. } => updated_ns,
+        }
+    }
+}
+
+/// Pure transition kernel for an outbound proxied QUIC Initial packet at monotonic `now_ns`,
+/// returning `(next_phase, should_block)` (V001).
+#[must_use]
+pub(crate) const fn step_adaptive_quic_packet(
+    state: AdaptiveQuicPhase,
+    now_ns: u64,
+) -> (AdaptiveQuicPhase, bool) {
+    match state {
+        AdaptiveQuicPhase::Blocked { updated_ns }
+            if now_ns.saturating_sub(updated_ns) < ADAPTIVE_QUIC_TTL_NS =>
+        {
+            (state, true)
+        }
+        AdaptiveQuicPhase::Allowed {
+            since_ns,
+            updated_ns,
+        } if now_ns.saturating_sub(updated_ns) < ADAPTIVE_QUIC_TTL_NS => (
+            AdaptiveQuicPhase::Allowed {
+                since_ns,
+                updated_ns: now_ns,
+            },
+            false,
+        ),
+        AdaptiveQuicPhase::Probing { first_blocked_ns } => {
+            let elapsed = now_ns.saturating_sub(first_blocked_ns);
+            if elapsed < ADAPTIVE_QUIC_TCP_FALLBACK_WINDOW_NS {
+                return (state, true);
+            }
+            if elapsed <= ADAPTIVE_QUIC_PROBE_EXPIRY_NS {
+                return (
+                    AdaptiveQuicPhase::Allowed {
+                        since_ns: now_ns,
+                        updated_ns: now_ns,
+                    },
+                    false,
+                );
+            }
+            (
+                AdaptiveQuicPhase::Probing {
+                    first_blocked_ns: now_ns,
+                },
+                true,
+            )
+        }
+        _ => (
+            AdaptiveQuicPhase::Probing {
+                first_blocked_ns: now_ns,
+            },
+            true,
+        ),
+    }
+}
+
+/// Pure transition kernel for an observed proxied TCP connection at monotonic `now_ns`, scoped by
+/// destination port and effective [`BlockQuicMode`] (V001).
+#[must_use]
+pub(crate) const fn step_adaptive_quic_tcp(
+    state: AdaptiveQuicPhase,
+    dst_port: u16,
+    effective_mode: BlockQuicMode,
+    now_ns: u64,
+) -> AdaptiveQuicPhase {
+    match state {
+        AdaptiveQuicPhase::Allowed {
+            since_ns,
+            updated_ns,
+        } if now_ns.saturating_sub(updated_ns) < ADAPTIVE_QUIC_TTL_NS
+            && now_ns.saturating_sub(since_ns) > ADAPTIVE_QUIC_POST_ALLOW_TCP_WINDOW_NS =>
+        {
+            state
+        }
+        AdaptiveQuicPhase::Probing { .. } | AdaptiveQuicPhase::Allowed { .. } => {
+            // Active TCP fallback observed for a host currently probing or within the 2s
+            // post-allow window: transition to `Blocked`.
+            AdaptiveQuicPhase::Blocked { updated_ns: now_ns }
+        }
+        AdaptiveQuicPhase::Blocked { updated_ns }
+            if now_ns.saturating_sub(updated_ns) < ADAPTIVE_QUIC_TTL_NS =>
+        {
+            if dst_port == 443 && matches!(effective_mode, BlockQuicMode::Adaptive) {
+                AdaptiveQuicPhase::Blocked { updated_ns: now_ns }
+            } else {
+                state
+            }
+        }
+        _ => {
+            if dst_port == 443 && matches!(effective_mode, BlockQuicMode::Adaptive) {
+                AdaptiveQuicPhase::Blocked { updated_ns: now_ns }
+            } else {
+                state
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct AdaptiveQuicTable {
+    epoch: Option<Instant>,
+    entries: HashMap<String, AdaptiveQuicPhase>,
+}
+
+impl AdaptiveQuicTable {
+    fn timestamp_ns(&mut self, now: Instant) -> u64 {
+        let epoch = *self.epoch.get_or_insert(now);
+        u64::try_from(now.saturating_duration_since(epoch).as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    fn enforce_cap(&mut self, key: &str, now_ns: u64) {
+        if self.entries.contains_key(key) || self.entries.len() < ADAPTIVE_QUIC_MAX_ENTRIES {
+            return;
+        }
+        self.entries
+            .retain(|_, st| now_ns.saturating_sub(st.last_activity_ns()) < ADAPTIVE_QUIC_TTL_NS);
+        if self.entries.len() >= ADAPTIVE_QUIC_MAX_ENTRIES
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, st)| st.last_activity_ns())
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
         }
     }
 }
@@ -84,7 +225,7 @@ impl AdaptiveQuicState {
 /// `1 second` (bounded to `1024` entries with `10 min` TTL, V001).
 #[derive(Debug, Default)]
 pub struct AdaptiveQuicDetector {
-    entries: Mutex<HashMap<String, AdaptiveQuicState>>,
+    table: Mutex<AdaptiveQuicTable>,
 }
 
 impl AdaptiveQuicDetector {
@@ -120,41 +261,22 @@ impl AdaptiveQuicDetector {
         effective_mode: BlockQuicMode,
         now: Instant,
     ) {
-        let mut map = self
-            .entries
+        let mut table = self
+            .table
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let existing = map.get(host_key).copied();
-        match existing {
-            Some(AdaptiveQuicState::Allowed { since, updated_at })
-                if now.saturating_duration_since(updated_at) < ADAPTIVE_QUIC_TTL
-                    && now.saturating_duration_since(since)
-                        > ADAPTIVE_QUIC_POST_ALLOW_TCP_WINDOW =>
-            {
-                return;
-            }
-            Some(AdaptiveQuicState::Probing { .. } | AdaptiveQuicState::Allowed { .. }) => {
-                // Active TCP fallback observed for a host currently probing or within the 2s
-                // post-allow window: transition to `Blocked`.
-            }
-            Some(AdaptiveQuicState::Blocked { updated_at })
-                if now.saturating_duration_since(updated_at) < ADAPTIVE_QUIC_TTL =>
-            {
-                if dst_port != 443 || effective_mode != BlockQuicMode::Adaptive {
-                    return;
-                }
-            }
-            _ => {
-                if dst_port != 443 || effective_mode != BlockQuicMode::Adaptive {
-                    return;
-                }
-            }
+        let now_ns = table.timestamp_ns(now);
+        let prev = table
+            .entries
+            .get(host_key)
+            .copied()
+            .unwrap_or(AdaptiveQuicPhase::Empty);
+        let next = step_adaptive_quic_tcp(prev, dst_port, effective_mode, now_ns);
+        if next == prev || next == AdaptiveQuicPhase::Empty {
+            return;
         }
-        Self::enforce_cap(&mut map, host_key, now);
-        map.insert(
-            host_key.to_owned(),
-            AdaptiveQuicState::Blocked { updated_at: now },
-        );
+        table.enforce_cap(host_key, now_ns);
+        table.entries.insert(host_key.to_owned(), next);
     }
 
     /// Evaluates whether a proxied QUIC Initial packet to `host_key` should be blocked right now.
@@ -166,71 +288,22 @@ impl AdaptiveQuicDetector {
     /// Evaluates whether a proxied QUIC Initial packet to `host_key` should be blocked at `now`.
     #[must_use]
     pub fn should_block_quic_at(&self, host_key: &str, now: Instant) -> bool {
-        let mut map = self
-            .entries
+        let mut table = self
+            .table
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(&state) = map.get(host_key) {
-            match state {
-                AdaptiveQuicState::Blocked { updated_at }
-                    if now.saturating_duration_since(updated_at) < ADAPTIVE_QUIC_TTL =>
-                {
-                    return true;
-                }
-                AdaptiveQuicState::Allowed { since, updated_at }
-                    if now.saturating_duration_since(updated_at) < ADAPTIVE_QUIC_TTL =>
-                {
-                    map.insert(
-                        host_key.to_owned(),
-                        AdaptiveQuicState::Allowed {
-                            since,
-                            updated_at: now,
-                        },
-                    );
-                    return false;
-                }
-                AdaptiveQuicState::Probing { first_blocked_at } => {
-                    let elapsed = now.saturating_duration_since(first_blocked_at);
-                    if elapsed < ADAPTIVE_QUIC_TCP_FALLBACK_WINDOW {
-                        return true;
-                    }
-                    if elapsed <= ADAPTIVE_QUIC_PROBE_EXPIRY {
-                        map.insert(
-                            host_key.to_owned(),
-                            AdaptiveQuicState::Allowed {
-                                since: now,
-                                updated_at: now,
-                            },
-                        );
-                        return false;
-                    }
-                }
-                _ => {}
-            }
+        let now_ns = table.timestamp_ns(now);
+        let prev = table
+            .entries
+            .get(host_key)
+            .copied()
+            .unwrap_or(AdaptiveQuicPhase::Empty);
+        let (next, blocked) = step_adaptive_quic_packet(prev, now_ns);
+        if next != prev {
+            table.enforce_cap(host_key, now_ns);
+            table.entries.insert(host_key.to_owned(), next);
         }
-        Self::enforce_cap(&mut map, host_key, now);
-        map.insert(
-            host_key.to_owned(),
-            AdaptiveQuicState::Probing {
-                first_blocked_at: now,
-            },
-        );
-        true
-    }
-
-    fn enforce_cap(map: &mut HashMap<String, AdaptiveQuicState>, key: &str, now: Instant) {
-        if map.contains_key(key) || map.len() < ADAPTIVE_QUIC_MAX_ENTRIES {
-            return;
-        }
-        map.retain(|_, st| now.saturating_duration_since(st.last_activity()) < ADAPTIVE_QUIC_TTL);
-        if map.len() >= ADAPTIVE_QUIC_MAX_ENTRIES
-            && let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, st)| st.last_activity())
-                .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest_key);
-        }
+        blocked
     }
 }
 
@@ -1099,28 +1172,56 @@ where
     let (mut outbound_r, mut outbound_w) = tokio::io::split(outbound);
 
     let c2o = async {
-        let mut buf = vec![0u8; TCP_RELAY_BUF_BYTES];
+        // Start with a 2 KiB stack buffer so idle or short connections incur zero heap buffer
+        // cost, promoting lazily to 64 KiB once sustained bulk streaming is observed (V001).
+        let mut stack_buf = [0u8; TCP_RELAY_STACK_BUF_BYTES];
+        let mut heap_buf: Option<Box<[u8]>> = None;
+        let mut moved: usize = 0;
         loop {
-            let n = client_r.read(&mut buf).await?;
+            let buf: &mut [u8] = match heap_buf.as_deref_mut() {
+                Some(large) => large,
+                None => &mut stack_buf,
+            };
+            let n = client_r.read(buf).await?;
             if n == 0 {
                 let _ = outbound_w.shutdown().await;
                 return Ok::<(), io::Error>(());
             }
             outbound_w.write_all(&buf[..n]).await?;
             handle.add_tx(u64::try_from(n).unwrap_or(u64::MAX));
+            moved = moved.saturating_add(n);
+            if heap_buf.is_none()
+                && n == TCP_RELAY_STACK_BUF_BYTES
+                && moved >= TCP_RELAY_PROMOTE_THRESHOLD_BYTES
+            {
+                heap_buf = Some(vec![0u8; TCP_RELAY_LARGE_BUF_BYTES].into_boxed_slice());
+            }
         }
     };
 
     let o2c = async {
-        let mut buf = vec![0u8; TCP_RELAY_BUF_BYTES];
+        let mut stack_buf = [0u8; TCP_RELAY_STACK_BUF_BYTES];
+        let mut heap_buf: Option<Box<[u8]>> = None;
+        let mut moved: usize = 0;
         loop {
-            let n = outbound_r.read(&mut buf).await?;
+            let buf: &mut [u8] = match heap_buf.as_deref_mut() {
+                Some(large) => large,
+                None => &mut stack_buf,
+            };
+            let n = outbound_r.read(buf).await?;
             if n == 0 {
                 let _ = client_w.shutdown().await;
                 return Ok::<(), io::Error>(());
             }
             client_w.write_all(&buf[..n]).await?;
             handle.add_rx(u64::try_from(n).unwrap_or(u64::MAX));
+            moved = moved.saturating_add(n);
+            if heap_buf.is_none()
+                && n == TCP_RELAY_STACK_BUF_BYTES
+                && moved >= TCP_RELAY_PROMOTE_THRESHOLD_BYTES
+            {
+                heap_buf = Some(vec![0u8; TCP_RELAY_LARGE_BUF_BYTES].into_boxed_slice());
+            }
         }
     };
 
@@ -1242,5 +1343,131 @@ fn build_flow_init(
         outbound_chain,
         handshake_ms,
         is_direct,
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{
+        ADAPTIVE_QUIC_POST_ALLOW_TCP_WINDOW_NS, ADAPTIVE_QUIC_PROBE_EXPIRY_NS,
+        ADAPTIVE_QUIC_TCP_FALLBACK_WINDOW_NS, ADAPTIVE_QUIC_TTL_NS, AdaptiveQuicPhase,
+        BlockQuicMode, step_adaptive_quic_packet, step_adaptive_quic_tcp,
+    };
+
+    // Proves all four Surge 6.13.1 `AdaptiveQuicDetector` safety and TTL invariants across every
+    // monotonic nanosecond triple `t0 <= t1 <= t2` without heap allocation or `fmt::Debug`
+    // monomorphization (V001, volto D169).
+    #[kani::proof]
+    fn proof_adaptive_quic_state_transitions() {
+        let t0: u64 = kani::any();
+        let t1: u64 = kani::any();
+        let t2: u64 = kani::any();
+        kani::assume(t0 <= t1 && t1 <= t2);
+
+        let dst_port: u16 = kani::any();
+        let mode_idx: u8 = kani::any();
+        let mode = match mode_idx & 3 {
+            0 => BlockQuicMode::Off,
+            1 => BlockQuicMode::Adaptive,
+            2 => BlockQuicMode::On,
+            _ => BlockQuicMode::All,
+        };
+
+        // 1. Initial (`Empty`) and TTL-expired (`>= 600 s`) QUIC packets always block and enter
+        //    `Probing` anchored at the packet timestamp.
+        let (p_init, b_init) = step_adaptive_quic_packet(AdaptiveQuicPhase::Empty, t0);
+        assert!(b_init);
+        assert!(matches!(
+            p_init,
+            AdaptiveQuicPhase::Probing { first_blocked_ns } if first_blocked_ns == t0
+        ));
+
+        if t1 - t0 >= ADAPTIVE_QUIC_TTL_NS {
+            let (p_exp_b, b_exp_b) =
+                step_adaptive_quic_packet(AdaptiveQuicPhase::Blocked { updated_ns: t0 }, t1);
+            assert!(b_exp_b);
+            assert!(matches!(
+                p_exp_b,
+                AdaptiveQuicPhase::Probing { first_blocked_ns } if first_blocked_ns == t1
+            ));
+
+            let (p_exp_a, b_exp_a) = step_adaptive_quic_packet(
+                AdaptiveQuicPhase::Allowed {
+                    since_ns: t0,
+                    updated_ns: t0,
+                },
+                t1,
+            );
+            assert!(b_exp_a);
+            assert!(matches!(
+                p_exp_a,
+                AdaptiveQuicPhase::Probing { first_blocked_ns } if first_blocked_ns == t1
+            ));
+        }
+
+        // 2. From `Probing(t0)`: retry in `< 1 s` stays blocked; retry in `[1 s, 15 s]` without
+        //    TCP transitions to `Allowed` and permits QUIC.
+        let (p_retry, b_retry) = step_adaptive_quic_packet(p_init, t1);
+        let d01 = t1 - t0;
+        if d01 < ADAPTIVE_QUIC_TCP_FALLBACK_WINDOW_NS {
+            assert!(b_retry);
+            assert!(matches!(
+                p_retry,
+                AdaptiveQuicPhase::Probing { first_blocked_ns } if first_blocked_ns == t0
+            ));
+        } else if d01 <= ADAPTIVE_QUIC_PROBE_EXPIRY_NS {
+            assert!(!b_retry);
+            assert!(matches!(
+                p_retry,
+                AdaptiveQuicPhase::Allowed { since_ns, updated_ns }
+                    if since_ns == t1 && updated_ns == t1
+            ));
+        } else {
+            assert!(b_retry);
+            assert!(matches!(
+                p_retry,
+                AdaptiveQuicPhase::Probing { first_blocked_ns } if first_blocked_ns == t1
+            ));
+        }
+
+        // 3. Proxied TCP during `Probing` or within `<= 2 s` of `Allowed.since` transitions to
+        //    `Blocked` so any subsequent QUIC within `< 600 s` blocks.
+        let after_probe_tcp = step_adaptive_quic_tcp(p_init, dst_port, mode, t1);
+        assert!(matches!(
+            after_probe_tcp,
+            AdaptiveQuicPhase::Blocked { updated_ns } if updated_ns == t1
+        ));
+        if t2 - t1 < ADAPTIVE_QUIC_TTL_NS {
+            let (_, b_after) = step_adaptive_quic_packet(after_probe_tcp, t2);
+            assert!(b_after);
+        }
+
+        let allowed_t0 = AdaptiveQuicPhase::Allowed {
+            since_ns: t0,
+            updated_ns: t0,
+        };
+        let after_allow_tcp = step_adaptive_quic_tcp(allowed_t0, dst_port, mode, t1);
+        if d01 <= ADAPTIVE_QUIC_POST_ALLOW_TCP_WINDOW_NS {
+            assert!(matches!(
+                after_allow_tcp,
+                AdaptiveQuicPhase::Blocked { updated_ns } if updated_ns == t1
+            ));
+            if t2 - t1 < ADAPTIVE_QUIC_TTL_NS {
+                let (_, b_after) = step_adaptive_quic_packet(after_allow_tcp, t2);
+                assert!(b_after);
+            }
+        } else if d01 < ADAPTIVE_QUIC_TTL_NS {
+            // 4. Proxied TCP at `> 2 s` after `Allowed.since` (and `< 600 s` TTL) preserves
+            //    `Allowed`.
+            assert!(matches!(
+                after_allow_tcp,
+                AdaptiveQuicPhase::Allowed { since_ns, updated_ns }
+                    if since_ns == t0 && updated_ns == t0
+            ));
+            if t2 - t0 < ADAPTIVE_QUIC_TTL_NS {
+                let (_, b_after) = step_adaptive_quic_packet(after_allow_tcp, t2);
+                assert!(!b_after);
+            }
+        }
     }
 }

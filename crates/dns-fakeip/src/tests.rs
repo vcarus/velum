@@ -1944,3 +1944,143 @@ async fn host_aliases_custom_upstreams_and_exclude_simple_hostnames_bypass_fake_
     let resp_xbox = run_query(&engine, 109, "xbox.ipv6.microsoft.com", RecordType::A).await;
     assert!(!is_fake_ip(resp_xbox.extract_ips()[0]));
 }
+
+#[tokio::test]
+async fn upstream_dns_cache_hits_partitions_tiers_flushes_and_never_caches_errors() {
+    struct CountingUpstream {
+        calls: Arc<AtomicUsize>,
+        answer_ip: Ipv4Addr,
+        rcode: Arc<std::sync::Mutex<ResponseCode>>,
+        fail_transport: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl DnsUpstream for CountingUpstream {
+        fn exchange<'a>(
+            &'a self,
+            wire_query: &'a [u8],
+        ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_transport.load(Ordering::SeqCst) {
+                    return Err(DnsUpstreamError::Transport("simulated outage".into()));
+                }
+                let q = DnsMessage::parse(wire_query)
+                    .map_err(|e| DnsUpstreamError::Protocol(e.to_string()))?;
+                let rcode = *self.rcode.lock().expect("rcode lock");
+                let answers = if rcode == ResponseCode::NoError {
+                    vec![DnsRecord {
+                        name: q.questions[0].name.clone(),
+                        rtype: RecordType::A,
+                        rclass: CLASS_IN,
+                        ttl: 120,
+                        rdata: DnsRdata::A(self.answer_ip),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                DnsMessage::build_response_for(&q, rcode, answers)
+                    .encode()
+                    .map_err(|e| DnsUpstreamError::Protocol(e.to_string()))
+            })
+        }
+    }
+
+    let t1_calls = Arc::new(AtomicUsize::new(0));
+    let t2_calls = Arc::new(AtomicUsize::new(0));
+    let t1_rcode = Arc::new(std::sync::Mutex::new(ResponseCode::NoError));
+    let t2_rcode = Arc::new(std::sync::Mutex::new(ResponseCode::NoError));
+    let t1_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t2_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let t1 = Arc::new(CountingUpstream {
+        calls: Arc::clone(&t1_calls),
+        answer_ip: Ipv4Addr::new(192, 0, 2, 11),
+        rcode: Arc::clone(&t1_rcode),
+        fail_transport: Arc::clone(&t1_fail),
+    });
+    let t2 = Arc::new(CountingUpstream {
+        calls: Arc::clone(&t2_calls),
+        answer_ip: Ipv4Addr::new(198, 51, 100, 22),
+        rcode: Arc::clone(&t2_rcode),
+        fail_transport: Arc::clone(&t2_fail),
+    });
+
+    let engine = DnsEngine::new(DnsEngineConfig {
+        ipv6: false,
+        ipv6_vif: false,
+        tier1_upstream: Some(t1),
+        tier2_upstream: Some(t2),
+        ..DnsEngineConfig::default()
+    });
+
+    // 1. Second resolve_ips on DirectTier1 hits cache (exchange count stays 1).
+    let ips1 = engine
+        .resolve_ips("relay.example.com", DnsTier::DirectTier1)
+        .await
+        .expect("tier1 first resolve");
+    assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))]);
+    assert_eq!(t1_calls.load(Ordering::SeqCst), 1);
+
+    let ips2 = engine
+        .resolve_ips("RELAY.EXAMPLE.COM.", DnsTier::DirectTier1)
+        .await
+        .expect("tier1 cached resolve");
+    assert_eq!(ips2, ips1);
+    assert_eq!(t1_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Strict tier partitioning: RuleTier2 for the same domain MUST NOT read DirectTier1 cache.
+    let t2_ips = engine
+        .resolve_ips("relay.example.com", DnsTier::RuleTier2)
+        .await
+        .expect("tier2 independent resolve");
+    assert_eq!(t2_ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 22))]);
+    assert_eq!(t2_calls.load(Ordering::SeqCst), 1);
+    let t2_ips_cached = engine
+        .resolve_ips("relay.example.com", DnsTier::RuleTier2)
+        .await
+        .expect("tier2 cached resolve");
+    assert_eq!(t2_ips_cached, t2_ips);
+    assert_eq!(t2_calls.load(Ordering::SeqCst), 1);
+
+    // 3. flush_ephemeral_state invalidates cached upstream entries so next resolve hits upstream.
+    let _ = engine.flush_ephemeral_state();
+    let _ = engine
+        .resolve_ips("relay.example.com", DnsTier::DirectTier1)
+        .await
+        .expect("tier1 post-flush resolve");
+    assert_eq!(t1_calls.load(Ordering::SeqCst), 2);
+    let _ = engine
+        .resolve_ips("relay.example.com", DnsTier::RuleTier2)
+        .await
+        .expect("tier2 post-flush resolve");
+    assert_eq!(t2_calls.load(Ordering::SeqCst), 2);
+
+    // 4. Transport failures and SERVFAIL responses are never cached.
+    *t1_rcode.lock().expect("rcode") = ResponseCode::ServFail;
+    assert!(
+        engine
+            .resolve_ips("flaky.example.com", DnsTier::DirectTier1)
+            .await
+            .is_err()
+    );
+    assert_eq!(t1_calls.load(Ordering::SeqCst), 3);
+
+    t1_fail.store(true, Ordering::SeqCst);
+    assert!(
+        engine
+            .resolve_ips("flaky.example.com", DnsTier::DirectTier1)
+            .await
+            .is_err()
+    );
+    assert_eq!(t1_calls.load(Ordering::SeqCst), 4);
+
+    // Once upstream recovers, the next query succeeds immediately without waiting on negative TTL.
+    t1_fail.store(false, Ordering::SeqCst);
+    *t1_rcode.lock().expect("rcode") = ResponseCode::NoError;
+    let recovered = engine
+        .resolve_ips("flaky.example.com", DnsTier::DirectTier1)
+        .await
+        .expect("recovered resolve");
+    assert_eq!(recovered, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))]);
+    assert_eq!(t1_calls.load(Ordering::SeqCst), 5);
+}

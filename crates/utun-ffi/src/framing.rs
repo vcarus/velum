@@ -112,34 +112,38 @@ pub fn strip_utun_header(pkt: &mut PacketBuf) -> Result<IpFamily, UtunError> {
     Ok(family)
 }
 
+/// Inspects an L3 IP packet slice without mutating or copying it, validating the IP version nibble
+/// (`4` or `6`) and minimum IPv4/IPv6 header length (V001).
+pub fn classify_l3_packet(l3_payload: &[u8]) -> Result<IpFamily, UtunError> {
+    if l3_payload.is_empty() {
+        return Err(UtunError::ShortFrame(0));
+    }
+
+    let ip_version = l3_payload[0] >> 4;
+    match ip_version {
+        4 => {
+            if l3_payload.len() < IPV4_MIN_HEADER_LEN {
+                return Err(UtunError::ShortFrame(l3_payload.len()));
+            }
+            Ok(IpFamily::Ipv4)
+        }
+        6 => {
+            if l3_payload.len() < IPV6_MIN_HEADER_LEN {
+                return Err(UtunError::ShortFrame(l3_payload.len()));
+            }
+            Ok(IpFamily::Ipv6)
+        }
+        other => Err(UtunError::UnsupportedFamily(u32::from(other))),
+    }
+}
+
 /// Inspects the L3 IP version nibble, validates minimum IPv4/IPv6 header length, and prepends the
 /// 4-byte big-endian `AF_INET`/`AF_INET6` `utun` tag into [`PacketBuf`]'s reserved headroom in
 /// place with zero allocation (V001).
 ///
 /// On error, `pkt` is left unmodified.
 pub fn prepend_utun_header(pkt: &mut PacketBuf) -> Result<IpFamily, UtunError> {
-    let payload = pkt.payload();
-    if payload.is_empty() {
-        return Err(UtunError::ShortFrame(0));
-    }
-
-    let ip_version = payload[0] >> 4;
-    let family = match ip_version {
-        4 => {
-            if payload.len() < IPV4_MIN_HEADER_LEN {
-                return Err(UtunError::ShortFrame(payload.len()));
-            }
-            IpFamily::Ipv4
-        }
-        6 => {
-            if payload.len() < IPV6_MIN_HEADER_LEN {
-                return Err(UtunError::ShortFrame(payload.len()));
-            }
-            IpFamily::Ipv6
-        }
-        other => return Err(UtunError::UnsupportedFamily(u32::from(other))),
-    };
-
+    let family = classify_l3_packet(pkt.payload())?;
     let header = family.to_utun_header();
     pkt.prepend(&header);
     Ok(family)

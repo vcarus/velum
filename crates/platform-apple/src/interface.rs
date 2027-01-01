@@ -2,13 +2,212 @@
 //! `IPV6_BOUND_IF` egress socket binding (V001).
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tracing::debug;
+
+/// Minimum elapsed time between on-demand `getifaddrs` connected-subnet refreshes triggered by
+/// misses on private/local destinations (such as lazily created OrbStack Docker bridges, V001).
+const SUBNET_ON_DEMAND_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Directly connected host subnet harvested from an active non-tunnel interface (`en*`, `bridge*`,
+/// `vmenet*`, etc.) for destination-aware egress socket binding (V001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedSubnet {
+    /// BSD interface name (for example `en0` or `bridge102`).
+    pub name: String,
+    /// Non-zero kernel interface index (`if_nametoindex`) passed to `IP_BOUND_IF` / `IPV6_BOUND_IF`.
+    pub index: NonZeroU32,
+    /// Masked network prefix address (IPv4 or IPv6).
+    pub network: IpAddr,
+    /// Prefix length in bits (`1..=32` for IPv4, `1..=128` for IPv6).
+    pub prefix_len: u8,
+}
+
+impl ConnectedSubnet {
+    /// Constructs a [`ConnectedSubnet`], masking `addr` to `prefix_len` bits; returns `None` when
+    /// `prefix_len` is `0` or exceeds the address family width.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        index: NonZeroU32,
+        addr: IpAddr,
+        prefix_len: u8,
+    ) -> Option<Self> {
+        let network = mask_ip(addr, prefix_len)?;
+        Some(Self {
+            name: name.into(),
+            index,
+            network,
+            prefix_len,
+        })
+    }
+
+    /// Returns `true` when `dst` belongs to this subnet's address family and prefix.
+    #[must_use]
+    pub fn contains(&self, dst: IpAddr) -> bool {
+        match (self.network, dst) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                if self.prefix_len == 0 || self.prefix_len > 32 {
+                    return false;
+                }
+                let mask = ipv4_prefix_mask(self.prefix_len);
+                (u32::from(ip) & mask) == (u32::from(net) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                if self.prefix_len == 0 || self.prefix_len > 128 {
+                    return false;
+                }
+                let mask = ipv6_prefix_mask(self.prefix_len);
+                (u128::from(ip) & mask) == (u128::from(net) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn ipv4_prefix_mask(prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else if prefix_len >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - u32::from(prefix_len))
+    }
+}
+
+fn ipv6_prefix_mask(prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else if prefix_len >= 128 {
+        u128::MAX
+    } else {
+        u128::MAX << (128 - u32::from(prefix_len))
+    }
+}
+
+fn mask_ip(addr: IpAddr, prefix_len: u8) -> Option<IpAddr> {
+    match addr {
+        IpAddr::V4(v4) if (1..=32).contains(&prefix_len) => {
+            let masked = u32::from(v4) & ipv4_prefix_mask(prefix_len);
+            Some(IpAddr::V4(Ipv4Addr::from(masked)))
+        }
+        IpAddr::V6(v6) if (1..=128).contains(&prefix_len) => {
+            let masked = u128::from(v6) & ipv6_prefix_mask(prefix_len);
+            Some(IpAddr::V6(Ipv6Addr::from(masked)))
+        }
+        _ => None,
+    }
+}
+
+fn is_private_or_ula_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_tunnel_or_excluded_subnet_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const EXCLUDED_PREFIXES: &[&str] = &[
+        "lo", "utun", "tun", "tap", "gif", "stf", "awdl", "llw", "anpi",
+    ];
+    EXCLUDED_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+#[cfg(target_os = "macos")]
+fn is_excluded_subnet_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let is_fake_ip = a == 198 && (b & 0xfe) == 18;
+            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || is_fake_ip
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_fake_ip = segs[0] == 0xfd00 && segs[1] == 0x0198 && segs[2] == 0x0018;
+            v6.is_loopback() || is_ipv6_link_local(v6) || v6.is_unspecified() || is_fake_ip
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn netmask_to_prefix_len(mask: IpAddr) -> Option<u8> {
+    match mask {
+        IpAddr::V4(v4) => {
+            let ones = u32::from(v4).leading_ones();
+            (ones > 0).then(|| u8::try_from(ones).ok()).flatten()
+        }
+        IpAddr::V6(v6) => {
+            let ones = u128::from(v6).leading_ones();
+            (ones > 0).then(|| u8::try_from(ones).ok()).flatten()
+        }
+    }
+}
+
+/// Harvests directly connected IPv4/IPv6 subnets across active non-tunnel host interfaces
+/// (including physical `en*` NICs and local VM/container bridges such as `bridge*` and `vmenet*`).
+#[must_use]
+pub fn detect_connected_subnets() -> Vec<ConnectedSubnet> {
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_connected_subnets()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_connected_subnets() -> Vec<ConnectedSubnet> {
+    let Ok(raw_entries) = crate::macos_ffi::enumerate_interfaces() else {
+        return Vec::new();
+    };
+    let required_flags = u32::try_from(libc::IFF_UP | libc::IFF_RUNNING).unwrap_or(0);
+    let excluded_flags = u32::try_from(libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT).unwrap_or(0);
+
+    let mut subnets = Vec::new();
+    for entry in raw_entries {
+        if (entry.flags & required_flags) != required_flags || (entry.flags & excluded_flags) != 0 {
+            continue;
+        }
+        if is_tunnel_or_excluded_subnet_interface(&entry.name) {
+            continue;
+        }
+        let (Some(addr), Some(mask)) = (entry.addr, entry.netmask) else {
+            continue;
+        };
+        if addr.is_ipv4() != mask.is_ipv4() || is_excluded_subnet_ip(addr) {
+            continue;
+        }
+        let Some(prefix_len) = netmask_to_prefix_len(mask) else {
+            continue;
+        };
+        if let Some(subnet) = ConnectedSubnet::new(entry.name, entry.index, addr, prefix_len) {
+            subnets.push(subnet);
+        }
+    }
+    subnets
+}
+
+fn find_longest_prefix_match(subnets: &[ConnectedSubnet], dst: IpAddr) -> Option<NonZeroU32> {
+    subnets
+        .iter()
+        .filter(|subnet| subnet.contains(dst))
+        .max_by_key(|subnet| subnet.prefix_len)
+        .map(|subnet| subnet.index)
+}
 
 /// Active physical egress interface selected for direct and proxy-server outbound sockets so
 /// traffic never loops back into `utun` (V001).
@@ -149,24 +348,54 @@ fn interface_rank_key(iface: &PrimaryInterface) -> (u8, u8, u32, u32) {
     (address_tier, en_tier, en_num, iface.index.get())
 }
 
-/// Thread-safe tracker caching the current primary physical egress interface with manual refresh
-/// and optional periodic background refresh.
+struct SubnetCache {
+    subnets: Vec<ConnectedSubnet>,
+    last_refreshed: Instant,
+    allow_on_demand_refresh: bool,
+}
+
+/// Thread-safe tracker caching the current primary physical egress interface and directly
+/// connected host subnets with manual, periodic, and lazy on-demand refresh (V001).
 pub struct PhysicalInterfaceMonitor {
     current: RwLock<Option<PrimaryInterface>>,
+    subnets: RwLock<SubnetCache>,
 }
 
 impl PhysicalInterfaceMonitor {
-    /// Creates a monitor populated with the current [`detect_primary_physical_interface`] snapshot.
+    /// Creates a monitor populated with the current [`detect_primary_physical_interface`] and
+    /// [`detect_connected_subnets`] snapshots.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_initial(detect_primary_physical_interface())
+        Self {
+            current: RwLock::new(detect_primary_physical_interface()),
+            subnets: RwLock::new(SubnetCache {
+                subnets: detect_connected_subnets(),
+                last_refreshed: Instant::now(),
+                allow_on_demand_refresh: true,
+            }),
+        }
     }
 
     /// Creates a monitor seeded with an explicit initial interface snapshot (useful in tests).
     #[must_use]
     pub fn with_initial(initial: Option<PrimaryInterface>) -> Self {
+        Self::with_subnets_for_test(initial, Vec::new())
+    }
+
+    /// Creates a deterministic monitor seeded with an explicit primary interface and connected
+    /// subnet table without querying host `getifaddrs` (useful in cross-platform unit tests).
+    #[must_use]
+    pub fn with_subnets_for_test(
+        initial: Option<PrimaryInterface>,
+        subnets: Vec<ConnectedSubnet>,
+    ) -> Self {
         Self {
             current: RwLock::new(initial),
+            subnets: RwLock::new(SubnetCache {
+                subnets,
+                last_refreshed: Instant::now(),
+                allow_on_demand_refresh: false,
+            }),
         }
     }
 
@@ -179,9 +408,63 @@ impl PhysicalInterfaceMonitor {
             .clone()
     }
 
-    /// Re-queries the host network interfaces, updates the cached snapshot, and returns it.
+    /// Resolves the best egress interface index for `dst` so directly connected local host
+    /// subnets (such as secondary Ethernet NICs or OrbStack `bridge*` networks) bind to their
+    /// owning interface while general internet traffic binds to [`Self::current`] (V001).
+    ///
+    /// Loopback targets always return `None` so XNU does not reject `IP_BOUND_IF` on `lo0`.
+    #[must_use]
+    pub fn interface_for_destination(&self, dst: IpAddr) -> Option<NonZeroU32> {
+        if dst.is_loopback() {
+            return None;
+        }
+
+        let should_refresh = {
+            let guard = self
+                .subnets
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(matched) = find_longest_prefix_match(&guard.subnets, dst) {
+                return Some(matched);
+            }
+            cfg!(target_os = "macos")
+                && guard.allow_on_demand_refresh
+                && is_private_or_ula_ip(dst)
+                && guard.last_refreshed.elapsed() >= SUBNET_ON_DEMAND_REFRESH_MIN_INTERVAL
+        };
+
+        if should_refresh {
+            // Re-harvest connected subnets once when a private/ULA destination misses so lazily
+            // created bridges (such as OrbStack `bridge102`) work immediately without waiting for
+            // the periodic refresh timer.
+            let fresh = detect_connected_subnets();
+            let mut guard = self
+                .subnets
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.subnets = fresh;
+            guard.last_refreshed = Instant::now();
+            if let Some(matched) = find_longest_prefix_match(&guard.subnets, dst) {
+                return Some(matched);
+            }
+        }
+
+        self.current().map(|iface| iface.index)
+    }
+
+    /// Re-queries the host network interfaces and connected subnets, updates the cached snapshots,
+    /// and returns the current primary physical interface.
     pub fn refresh(&self) -> Option<PrimaryInterface> {
         let next = detect_primary_physical_interface();
+        let next_subnets = detect_connected_subnets();
+        {
+            let mut sub_guard = self
+                .subnets
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sub_guard.subnets = next_subnets;
+            sub_guard.last_refreshed = Instant::now();
+        }
         let mut guard = self
             .current
             .write()

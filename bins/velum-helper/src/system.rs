@@ -214,6 +214,11 @@ pub struct DnsPublishSpec {
     /// Whether IPv6 VIF is active (`OverridePrimary = 1` is ALWAYS published on both `IPv4` and
     /// `IPv6` so `configd` never leaves `en0` RA RDNSS as primary IPv6 resolver, V001).
     pub ipv6_vif: bool,
+    /// Active `utun` interface bound to the temporary `SCDynamicStore` service so macOS `configd`
+    /// (`IPMonitor`) transitions `PrimaryInterface` cleanly without dropping the physical NIC's
+    /// interface-scoped default route (`RTF_IFSCOPE`) or NECP path viability (V001).
+    #[serde(default)]
+    pub utun_name: Option<ValidatedIfName>,
 }
 
 /// Renders the exact `/usr/sbin/scutil` stdin script publishing temporary `SCDynamicStore` keys
@@ -231,22 +236,71 @@ pub fn render_scutil_publish_script(spec: &DnsPublishSpec) -> String {
             .join(" ")
     };
 
+    let Some(utun) = spec.utun_name.as_ref().map(ValidatedIfName::as_str) else {
+        return format!(
+            "d.init\n\
+             d.add ServerAddresses * {servers}\n\
+             d.add SupplementalMatchDomains * \"\"\n\
+             d.add SearchOrder # 1\n\
+             d.add VelumServiceUUID {uuid}\n\
+             set {key}/DNS\n\
+             d.init\n\
+             d.add OverridePrimary # 1\n\
+             set {key}/IPv4\n\
+             d.init\n\
+             d.add OverridePrimary # 1\n\
+             set {key}/IPv6\n\
+             quit\n",
+            uuid = spec.service_uuid,
+            key = VELUM_DNS_SERVICE_KEY
+        );
+    };
+
+    let ipv6_block = if spec.ipv6_vif {
+        format!(
+            "d.init\n\
+             d.add InterfaceName {utun}\n\
+             d.add Addresses * {v6_addr}\n\
+             d.add PrefixLength * # {v6_prefix}\n\
+             d.add Router {v6_addr}\n\
+             d.add OverridePrimary # 1\n\
+             set {key}/IPv6\n",
+            v6_addr = UTUN_IPV6_ADDR,
+            v6_prefix = UTUN_IPV6_PREFIX_LEN,
+            key = VELUM_DNS_SERVICE_KEY,
+        )
+    } else {
+        format!(
+            "d.init\n\
+             d.add InterfaceName {utun}\n\
+             d.add OverridePrimary # 1\n\
+             set {key}/IPv6\n",
+            key = VELUM_DNS_SERVICE_KEY,
+        )
+    };
+
     format!(
         "d.init\n\
+         d.add InterfaceName {utun}\n\
          d.add ServerAddresses * {servers}\n\
          d.add SupplementalMatchDomains * \"\"\n\
          d.add SearchOrder # 1\n\
          d.add VelumServiceUUID {uuid}\n\
          set {key}/DNS\n\
          d.init\n\
+         d.add InterfaceName {utun}\n\
+         d.add Addresses * {v4_addr}\n\
+         d.add DestAddresses * {v4_addr}\n\
+         d.add SubnetMasks * {v4_mask}\n\
+         d.add Router {v4_addr}\n\
          d.add OverridePrimary # 1\n\
          set {key}/IPv4\n\
-         d.init\n\
-         d.add OverridePrimary # 1\n\
-         set {key}/IPv6\n\
+         {ipv6_block}\
          quit\n",
         uuid = spec.service_uuid,
-        key = VELUM_DNS_SERVICE_KEY
+        key = VELUM_DNS_SERVICE_KEY,
+        v4_addr = UTUN_IPV4_ADDR,
+        v4_mask = UTUN_IPV4_NETMASK,
     )
 }
 
@@ -369,6 +423,7 @@ pub trait PrivilegedSystemBackend: Send + Sync {
 pub struct MacOsSystemBackend {
     installed_routes: Mutex<Vec<PlannedRoute>>,
     proxy_services: Mutex<Vec<String>>,
+    physical_v4_gateway: Mutex<Option<(String, Ipv4Addr)>>,
 }
 
 impl MacOsSystemBackend {
@@ -376,6 +431,57 @@ impl MacOsSystemBackend {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Captures and caches the active physical interface's IPv4 default gateway before or during
+    /// Enhanced Mode route transitions so `IP_BOUND_IF` sockets always have an interface-scoped
+    /// default route (`RTF_IFSCOPE`) on that physical NIC (V001).
+    fn capture_physical_v4_gateway(&self, phys_if: &str) -> Option<Ipv4Addr> {
+        if let Some(gw) = discover_macos_physical_ipv4_gateway(phys_if) {
+            let mut guard = self
+                .physical_v4_gateway
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some((phys_if.to_owned(), gw));
+            return Some(gw);
+        }
+        let guard = self
+            .physical_v4_gateway
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .filter(|(cached_if, _)| cached_if == phys_if)
+            .map(|(_, gw)| *gw)
+    }
+
+    /// Ensures `<phys_if>` carries an `RTF_IFSCOPE` IPv4 default route (`default -> <gw>`) in XNU
+    /// after `SCDynamicStore` primary-service updates so `IP_BOUND_IF` sockets never fail with
+    /// `ENETUNREACH` while `configd` processes notifications asynchronously (V001).
+    fn ensure_physical_scoped_default_route(&self) {
+        let Some(phys_if) = detect_primary_physical_interface().map(|iface| iface.name) else {
+            return;
+        };
+        let Some(gw) = self.capture_physical_v4_gateway(&phys_if) else {
+            return;
+        };
+        if has_scoped_ipv4_default_gateway(&phys_if, gw) {
+            return;
+        }
+        let gw_str = gw.to_string();
+        let args = [
+            "-n", "add", "-inet", "default", &gw_str, "-ifscope", &phys_if,
+        ];
+        if let Err(err) = run_checked("/sbin/route", &args, None)
+            && !err.to_string().contains("File exists")
+        {
+            debug!(
+                interface = %phys_if,
+                gateway = %gw,
+                error = %err,
+                "scoped physical default route add returned non-zero status"
+            );
+        }
     }
 }
 
@@ -401,40 +507,38 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
             bail!("MTU {mtu} outside permitted range {MIN_UTUN_MTU}..={MAX_UTUN_MTU}");
         }
         let mtu_str = mtu.to_string();
-        run_checked(
-            "/sbin/ifconfig",
-            &[
-                utun_name.as_str(),
-                "inet",
-                UTUN_IPV4_ADDR,
-                UTUN_IPV4_ADDR,
-                "netmask",
-                UTUN_IPV4_NETMASK,
-                "mtu",
-                &mtu_str,
-                "up",
-            ],
-            None,
-        )?;
+        let v4_args = [
+            utun_name.as_str(),
+            "inet",
+            UTUN_IPV4_ADDR,
+            UTUN_IPV4_ADDR,
+            "netmask",
+            UTUN_IPV4_NETMASK,
+            "mtu",
+            &mtu_str,
+            "up",
+        ];
+        run_ifconfig_clearing_stale_utun_routes(utun_name.as_str(), &v4_args)?;
+
         if ipv6_vif {
-            run_checked(
-                "/sbin/ifconfig",
-                &[
-                    utun_name.as_str(),
-                    "inet6",
-                    UTUN_IPV6_ADDR,
-                    "prefixlen",
-                    UTUN_IPV6_PREFIX_LEN,
-                    "up",
-                ],
-                None,
-            )?;
+            let v6_args = [
+                utun_name.as_str(),
+                "inet6",
+                UTUN_IPV6_ADDR,
+                "prefixlen",
+                UTUN_IPV6_PREFIX_LEN,
+                "up",
+            ];
+            run_ifconfig_clearing_stale_utun_routes(utun_name.as_str(), &v6_args)?;
         }
         Ok(())
     }
 
     fn set_routes(&self, plan: &RoutePlan) -> Result<()> {
         let physical = detect_primary_physical_interface().map(|iface| iface.name);
+        if let Some(ref phys_if) = physical {
+            let _ = self.capture_physical_v4_gateway(phys_if);
+        }
         let planned = build_planned_routes(plan, physical.as_deref());
         let mut installed = Vec::with_capacity(planned.len());
 
@@ -492,6 +596,7 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = installed;
+        self.ensure_physical_scoped_default_route();
         Ok(())
     }
 
@@ -549,8 +654,16 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
     }
 
     fn publish_dns(&self, spec: &DnsPublishSpec) -> Result<()> {
+        if let Some(phys_if) = detect_primary_physical_interface().map(|iface| iface.name) {
+            let _ = self.capture_physical_v4_gateway(&phys_if);
+        }
         let script = render_scutil_publish_script(spec);
         let _ = run_checked("/usr/sbin/scutil", &[], Some(script.as_bytes()))?;
+        // Allow `configd` (`IPMonitor`) a brief window to process the `SCDynamicStore` primary
+        // transition, then ensure the physical NIC's `RTF_IFSCOPE` default route is present before
+        // returning to `velumd`.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        self.ensure_physical_scoped_default_route();
         Ok(())
     }
 
@@ -700,6 +813,9 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.is_empty() {
+                if !macos_any_system_proxy_enabled() {
+                    return Ok(());
+                }
                 list_macos_network_services().unwrap_or_default()
             } else {
                 std::mem::take(&mut *guard)
@@ -726,10 +842,155 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
     }
 }
 
+fn macos_any_system_proxy_enabled() -> bool {
+    let Ok((stdout, _)) = run_checked_split("/usr/sbin/scutil", &["--proxy"], None) else {
+        return true;
+    };
+    stdout.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "HTTPEnable : 1" || trimmed == "HTTPSEnable : 1" || trimmed == "SOCKSEnable : 1"
+    })
+}
+
 fn is_split_default_route(entry: &PlannedRoute) -> bool {
     SPLIT_DEFAULT_ROUTES
         .iter()
         .any(|&(is_ipv6, cidr)| entry.is_ipv6 == is_ipv6 && entry.cidr == cidr)
+}
+
+/// Clears any stale `SCDynamicStore` `IPv4`/`IPv6` service keys and orphaned `198.18.0.1`,
+/// `fd00:198:18::1`, or recycled-`utun` `ff02::%<utun>/32` / `fe80::%<utun>/64` radix entries left
+/// behind in `LockdownHold` after `SIGKILL`, retrying `/sbin/ifconfig` briefly on `File exists`
+/// while `configd` (`IPMonitor`) and XNU `dlil` finish detaching the previous `utun` (V001).
+fn run_ifconfig_clearing_stale_utun_routes(utun_if: &str, args: &[&str]) -> Result<()> {
+    let clear_ip_keys = format!(
+        "remove {key}/IPv4\nremove {key}/IPv6\nquit\n",
+        key = VELUM_DNS_SERVICE_KEY
+    );
+    let _ = run_checked("/usr/sbin/scutil", &[], Some(clear_ip_keys.as_bytes()));
+    let ff02_scoped = format!("ff02::%{utun_if}/32");
+    let fe80_scoped = format!("fe80::%{utun_if}/64");
+
+    const MAX_ATTEMPTS: usize = 15;
+    for attempt in 0..MAX_ATTEMPTS {
+        for route_args in [
+            &["-n", "delete", "-inet", "-net", "198.18.0.1/32"][..],
+            &["-n", "delete", "-inet", "-host", UTUN_IPV4_ADDR][..],
+            &["-n", "delete", "-inet", "-net", "198.18.0.0/15"][..],
+            &["-n", "delete", "-inet6", "-net", ff02_scoped.as_str()][..],
+            &["-n", "delete", "-inet6", "-net", fe80_scoped.as_str()][..],
+            &["-n", "delete", "-inet6", "-host", UTUN_IPV6_ADDR][..],
+            &["-n", "delete", "-inet6", "-net", "fd00:198:18::/64"][..],
+        ] {
+            let _ = run_checked("/sbin/route", route_args, None);
+        }
+        match run_checked("/sbin/ifconfig", args, None) {
+            Ok(_) => return Ok(()),
+            Err(err) if attempt + 1 < MAX_ATTEMPTS && err.to_string().contains("File exists") => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop returns on final attempt")
+}
+
+fn parse_route_get_gateway_v4(output: &str, expected_if: &str) -> Option<Ipv4Addr> {
+    let mut gateway: Option<Ipv4Addr> = None;
+    let mut iface_matches = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("gateway:")
+            && let Ok(ip) = rest.trim().parse::<Ipv4Addr>()
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+            && ip.to_string() != UTUN_IPV4_ADDR
+        {
+            gateway = Some(ip);
+        } else if let Some(rest) = trimmed.strip_prefix("interface:")
+            && rest.trim() == expected_if
+        {
+            iface_matches = true;
+        }
+    }
+    if iface_matches { gateway } else { None }
+}
+
+fn has_scoped_ipv4_default_gateway(phys_if: &str, expected_gw: Ipv4Addr) -> bool {
+    let Ok((stdout, _)) = run_checked_split(
+        "/sbin/route",
+        &["-n", "get", "-ifscope", phys_if, "default"],
+        None,
+    ) else {
+        return false;
+    };
+    parse_route_get_gateway_v4(&stdout, phys_if) == Some(expected_gw)
+}
+
+fn discover_macos_physical_ipv4_gateway(phys_if: &str) -> Option<Ipv4Addr> {
+    if let Ok((stdout, _)) = run_checked_split(
+        "/sbin/route",
+        &["-n", "get", "-ifscope", phys_if, "default"],
+        None,
+    ) && let Some(gw) = parse_route_get_gateway_v4(&stdout, phys_if)
+    {
+        return Some(gw);
+    }
+    if let Ok((stdout, _)) = run_checked_split("/sbin/route", &["-n", "get", "default"], None)
+        && let Some(gw) = parse_route_get_gateway_v4(&stdout, phys_if)
+    {
+        return Some(gw);
+    }
+    // Fallback: inspect DHCP/static `State:/Network/Service/*/IPv4` dictionaries in
+    // `SCDynamicStore`, which retain `Router` for `<phys_if>` even while a VPN owns `default`.
+    let list_script = "list State:/Network/Service/[^/]+/IPv4\nquit\n";
+    let Ok((list_out, _)) =
+        run_checked_split("/usr/sbin/scutil", &[], Some(list_script.as_bytes()))
+    else {
+        return None;
+    };
+    let mut show_cmd = String::new();
+    for line in list_out.lines() {
+        if let Some((_, key)) = line.split_once("= ") {
+            let key = key.trim();
+            if key.starts_with("State:/Network/Service/") && key.ends_with("/IPv4") {
+                show_cmd.push_str("show ");
+                show_cmd.push_str(key);
+                show_cmd.push('\n');
+            }
+        }
+    }
+    if show_cmd.is_empty() {
+        return None;
+    }
+    show_cmd.push_str("quit\n");
+    let Ok((dicts_out, _)) = run_checked_split("/usr/sbin/scutil", &[], Some(show_cmd.as_bytes()))
+    else {
+        return None;
+    };
+    for block in dicts_out.split("<dictionary> {") {
+        let mut if_match = false;
+        let mut router: Option<Ipv4Addr> = None;
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("InterfaceName :") {
+                if rest.trim() == phys_if {
+                    if_match = true;
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("Router :")
+                && let Ok(ip) = rest.trim().parse::<Ipv4Addr>()
+                && !ip.is_loopback()
+                && !ip.is_unspecified()
+                && ip.to_string() != UTUN_IPV4_ADDR
+            {
+                router = Some(ip);
+            }
+        }
+        if if_match && router.is_some() {
+            return router;
+        }
+    }
+    None
 }
 
 fn list_macos_network_services() -> Result<Vec<String>> {

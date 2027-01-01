@@ -6,7 +6,7 @@ use std::sync::Arc;
 use velum_core_types::{SessionMeta, TargetHost};
 
 use crate::trie::trim_domain;
-use crate::{DomainTrie, GeoAsnLookup, IpCidrNet, PortSpec, ProtocolPredicate, RuleAction};
+use crate::{DomainSetMatcher, GeoAsnLookup, IpCidrNet, PortSpec, ProtocolPredicate, RuleAction};
 
 /// Predicate evaluated by a rule or logical combinator.
 #[derive(Debug, Clone)]
@@ -19,12 +19,12 @@ pub enum Condition {
     DomainKeyword(String),
     /// Linear-time case-insensitive glob domain match (`DOMAIN-WILDCARD`).
     DomainWildcard(String),
-    /// Compiled `DOMAIN-SET` backed by an arena byte-trie.
+    /// Compiled `DOMAIN-SET` backed by a compact slab-indexed hash matcher.
     DomainSet {
         /// Identifier or URL of the domain set.
         name: Arc<str>,
-        /// Arena byte-trie of exact and suffix domain entries.
-        matcher: Arc<DomainTrie>,
+        /// Compact slab-backed matcher of exact and suffix domain entries.
+        matcher: Arc<DomainSetMatcher>,
     },
     /// Destination IPv4 or IPv6 CIDR prefix (`IP-CIDR` / `IP-CIDR6`).
     IpCidr {

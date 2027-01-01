@@ -115,24 +115,9 @@ impl HelperCore {
             let _ = guard.retained_utun_fd.take();
         }
 
-        if effects.teardown_network_stack {
-            let backend = Arc::clone(&self.backend);
-            tokio::task::spawn_blocking(move || {
-                if let Err(err) = backend.unpublish_dns() {
-                    warn!(error = %err, "unpublish_dns returned error during teardown");
-                }
-                if let Err(err) = backend.clear_routes() {
-                    warn!(error = %err, "clear_routes returned error during teardown");
-                }
-                if let Err(err) = backend.clear_system_proxy() {
-                    warn!(error = %err, "clear_system_proxy returned error during teardown");
-                }
-            })
-            .await
-            .context("teardown_network_stack task panicked")?;
-            guard.machine.set_installed_routes(Vec::new());
-        }
-
+        // Apply or disable `pf` before `teardown_network_stack` so fail-open `ArmedFailOpen` crash
+        // recovery clears `com.velum`, `SCDynamicStore` DNS, and split routes in <100 ms ahead of
+        // any `/usr/sbin/networksetup` system-proxy preference commits (V001).
         match effects.pf_effect {
             PfEffect::NoChange => {}
             PfEffect::Apply(rule_mode) => {
@@ -160,6 +145,24 @@ impl HelperCore {
                     .context("disable_pf_anchor task panicked")??;
                 guard.machine.set_pf_token(None);
             }
+        }
+
+        if effects.teardown_network_stack {
+            let backend = Arc::clone(&self.backend);
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = backend.unpublish_dns() {
+                    warn!(error = %err, "unpublish_dns returned error during teardown");
+                }
+                if let Err(err) = backend.clear_routes() {
+                    warn!(error = %err, "clear_routes returned error during teardown");
+                }
+                if let Err(err) = backend.clear_system_proxy() {
+                    warn!(error = %err, "clear_system_proxy returned error during teardown");
+                }
+            })
+            .await
+            .context("teardown_network_stack task panicked")?;
+            guard.machine.set_installed_routes(Vec::new());
         }
 
         if effects.flush_non_velum_states {
@@ -472,15 +475,16 @@ impl HelperCore {
                 dns_servers,
                 ipv6_vif,
             } => {
-                let spec = DnsPublishSpec {
-                    service_uuid,
-                    dns_servers,
-                    ipv6_vif,
-                };
                 let guard = self.state.lock().await;
                 if let Err(resp) = ensure_active_session(&guard, session_id) {
                     return (resp, None);
                 }
+                let spec = DnsPublishSpec {
+                    service_uuid,
+                    dns_servers,
+                    ipv6_vif,
+                    utun_name: guard.machine.active_utun().cloned(),
+                };
                 let backend = Arc::clone(&self.backend);
                 match tokio::task::spawn_blocking(move || backend.publish_dns(&spec)).await {
                     Ok(Ok(())) => (EngineHelperResponse::Ok, None),

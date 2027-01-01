@@ -430,17 +430,34 @@ fn route_and_scutil_generators_cover_ipv4_ipv6_and_override_primary() {
         service_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
         dns_servers: vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))],
         ipv6_vif: false,
+        utun_name: Some(ValidatedIfName::parse("utun7").expect("valid utun7")),
     });
+    assert!(dns_script.contains("d.add InterfaceName utun7"));
     assert!(dns_script.contains("d.add ServerAddresses * 198.18.0.2"));
     assert!(dns_script.contains("d.add SupplementalMatchDomains * \"\""));
     assert!(dns_script.contains("d.add SearchOrder # 1"));
     assert!(dns_script.contains(&format!("set {VELUM_DNS_SERVICE_KEY}/DNS")));
     assert!(dns_script.contains(&format!(
-        "d.add OverridePrimary # 1\nset {VELUM_DNS_SERVICE_KEY}/IPv4"
+        "d.add InterfaceName utun7\n\
+         d.add Addresses * 198.18.0.1\n\
+         d.add DestAddresses * 198.18.0.1\n\
+         d.add SubnetMasks * 255.254.0.0\n\
+         d.add Router 198.18.0.1\n\
+         d.add OverridePrimary # 1\n\
+         set {VELUM_DNS_SERVICE_KEY}/IPv4"
     )));
     assert!(dns_script.contains(&format!(
-        "d.add OverridePrimary # 1\nset {VELUM_DNS_SERVICE_KEY}/IPv6"
+        "d.add InterfaceName utun7\n\
+         d.add OverridePrimary # 1\n\
+         set {VELUM_DNS_SERVICE_KEY}/IPv6"
     )));
+    let dns_script_v6 = render_scutil_publish_script(&DnsPublishSpec {
+        service_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+        dns_servers: vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))],
+        ipv6_vif: true,
+        utun_name: Some(ValidatedIfName::parse("utun7").expect("valid utun7")),
+    });
+    assert!(dns_script_v6.contains("d.add PrefixLength * # 64"));
 
     let unpub = render_scutil_unpublish_script();
     assert!(unpub.contains(&format!("remove {VELUM_DNS_SERVICE_KEY}/DNS")));

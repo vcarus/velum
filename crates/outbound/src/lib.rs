@@ -21,8 +21,8 @@ pub use chain::{
     validate_and_plan_chains,
 };
 pub use direct::{
-    DEFAULT_DIRECT_CONNECT_TIMEOUT, DirectOutbound, InterfaceIndexProvider, RejectOutbound,
-    ip_allowed_by_pref, order_ips_by_pref,
+    DEFAULT_DIRECT_CONNECT_TIMEOUT, DestinationInterfaceResolver, DirectOutbound,
+    InterfaceIndexProvider, RejectOutbound, ip_allowed_by_pref, order_ips_by_pref,
 };
 pub use masque::{
     BAUTA_FEC_TRAILER_OVERHEAD, BautaConfig, BautaOutbound, ChainDatagramTransport,

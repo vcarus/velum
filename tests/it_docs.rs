@@ -530,7 +530,7 @@ fn kani_workflow_and_workspace_proof_counts_match_exactly() {
             "duplicate package {pkg} in kani_matrix"
         );
     }
-    assert_eq!(expected_total, 18, "expected 18 Kani proof harnesses");
+    assert_eq!(expected_total, 20, "expected 20 Kani proof harnesses");
 
     let mut actual_by_pkg = std::collections::BTreeMap::new();
     for group in ["crates", "bins"] {

@@ -22,7 +22,8 @@ pub use batch::{
 pub use device::AsyncTunDevice;
 pub use framing::{
     AF_INET_FAMILY, DARWIN_AF_INET6_FAMILY, IPV4_MIN_HEADER_LEN, IPV6_MIN_HEADER_LEN, IpFamily,
-    LINUX_AF_INET6_FAMILY, UTUN_HEADER_LEN, prepend_utun_header, strip_utun_header,
+    LINUX_AF_INET6_FAMILY, UTUN_HEADER_LEN, classify_l3_packet, prepend_utun_header,
+    strip_utun_header,
 };
 pub use macos::{open_kernel_utun, query_utun_ifname, set_interface_mtu};
 

@@ -21,7 +21,7 @@ use velum_dns_fakeip::{
     DoqClient, HostRuleTarget, PlainDnsUpstream, PreMatchRejectFn, RecordType, ResponseCode,
     TcpSocketBinder, UdpSocketBinder, is_fake_ip, normalize_domain_name, rewrite_packet_id,
 };
-use velum_outbound::InterfaceIndexProvider;
+use velum_outbound::DestinationInterfaceResolver;
 
 /// Default port for RFC 9250 DNS over QUIC (`quic://`).
 const DEFAULT_DOQ_PORT: u16 = 853;
@@ -117,7 +117,7 @@ struct BootstrappedDoqUpstream {
     port: u16,
     bootstrap: Option<Arc<dyn DnsUpstream>>,
     ipv6: bool,
-    iface_provider: InterfaceIndexProvider,
+    iface_resolver: DestinationInterfaceResolver,
     client: AsyncMutex<Option<Arc<DoqClient>>>,
 }
 
@@ -127,14 +127,14 @@ impl BootstrappedDoqUpstream {
         port: u16,
         bootstrap: Option<Arc<dyn DnsUpstream>>,
         ipv6: bool,
-        iface_provider: InterfaceIndexProvider,
+        iface_resolver: DestinationInterfaceResolver,
     ) -> Self {
         Self {
             host,
             port,
             bootstrap,
             ipv6,
-            iface_provider,
+            iface_resolver,
             client: AsyncMutex::new(None),
         }
     }
@@ -146,7 +146,7 @@ impl BootstrappedDoqUpstream {
         }
 
         let ip = self.resolve_bootstrap_ip().await?;
-        let binder = make_dns_udp_binder(ip, Arc::clone(&self.iface_provider));
+        let binder = make_dns_udp_binder(ip, Arc::clone(&self.iface_resolver));
         let client = Arc::new(
             DoqClient::new_direct(SocketAddr::new(ip, self.port), self.host.clone())?
                 .with_udp_binder(binder),
@@ -325,19 +325,19 @@ pub fn parse_etc_hosts(text: &str) -> Vec<(String, Vec<IpAddr>)> {
 /// `tokio::net::lookup_host`, which would recurse back into `mDNSResponder -> 198.18.0.2:53`.
 struct SystemDnsUpstream {
     ipv6: bool,
-    iface_provider: InterfaceIndexProvider,
+    iface_resolver: DestinationInterfaceResolver,
     plain_bootstrap: Option<Arc<dyn DnsUpstream>>,
 }
 
 impl SystemDnsUpstream {
     fn new(
         ipv6: bool,
-        iface_provider: InterfaceIndexProvider,
+        iface_resolver: DestinationInterfaceResolver,
         plain_bootstrap: Option<Arc<dyn DnsUpstream>>,
     ) -> Self {
         Self {
             ipv6,
-            iface_provider,
+            iface_resolver,
             plain_bootstrap,
         }
     }
@@ -359,7 +359,7 @@ impl SystemDnsUpstream {
                 }
             }
         }
-        build_plain_dns_upstreams(&entries, self.ipv6, &self.iface_provider)
+        build_plain_dns_upstreams(&entries, self.ipv6, &self.iface_resolver)
     }
 }
 
@@ -396,16 +396,16 @@ fn build_host_custom_upstream(
     server: &str,
     plain_bootstrap: Option<Arc<dyn DnsUpstream>>,
     ipv6: bool,
-    iface_provider: &InterfaceIndexProvider,
+    iface_resolver: &DestinationInterfaceResolver,
 ) -> Option<Arc<dyn DnsUpstream>> {
     let trimmed = server.trim();
     if trimmed.is_empty() {
         return None;
     }
     if strip_prefix_ci(trimmed, "quic://").is_some() {
-        return build_tier1_upstream(&[trimmed.to_owned()], plain_bootstrap, ipv6, iface_provider);
+        return build_tier1_upstream(&[trimmed.to_owned()], plain_bootstrap, ipv6, iface_resolver);
     }
-    build_plain_dns_upstreams(&[trimmed.to_owned()], ipv6, iface_provider)
+    build_plain_dns_upstreams(&[trimmed.to_owned()], ipv6, iface_resolver)
 }
 
 /// Constructed Tier-1 and Tier-2 DNS upstreams plus compiled [`DnsEngine`].
@@ -427,22 +427,22 @@ pub fn build_dns_stack(
     hosts: &[HostEntry],
     tier2_dialer: Option<Arc<dyn OutboundDialer>>,
     pre_match_reject: Option<PreMatchRejectFn>,
-    iface_provider: InterfaceIndexProvider,
+    iface_resolver: DestinationInterfaceResolver,
 ) -> BuiltDnsStack {
     let plain_bootstrap =
-        build_plain_dns_upstreams(&general.dns_server, general.ipv6, &iface_provider);
+        build_plain_dns_upstreams(&general.dns_server, general.ipv6, &iface_resolver);
     let tier1_upstream = build_tier1_upstream(
         &general.encrypted_dns_server,
         plain_bootstrap.clone(),
         general.ipv6,
-        &iface_provider,
+        &iface_resolver,
     );
     let tier2_upstream =
         tier2_dialer.and_then(|dialer| build_tier2_upstream(&general.rule_dns_server, dialer));
 
     let system_upstream: Arc<dyn DnsUpstream> = Arc::new(SystemDnsUpstream::new(
         general.ipv6 || general.ipv6_vif,
-        Arc::clone(&iface_provider),
+        Arc::clone(&iface_resolver),
         plain_bootstrap.clone(),
     ));
     let mut host_rules: Vec<(String, HostRuleTarget)> = Vec::with_capacity(hosts.len());
@@ -459,7 +459,7 @@ pub fn build_dns_stack(
                     server,
                     plain_bootstrap.clone(),
                     general.ipv6,
-                    &iface_provider,
+                    &iface_resolver,
                 ) {
                     host_rules.push((entry.host.clone(), HostRuleTarget::Upstream(up)));
                 } else {
@@ -514,23 +514,27 @@ pub fn build_dns_stack(
 
 fn make_dns_udp_binder(
     server_ip: IpAddr,
-    iface_provider: InterfaceIndexProvider,
+    iface_resolver: DestinationInterfaceResolver,
 ) -> UdpSocketBinder {
     if server_ip.is_loopback() {
         return Arc::new(std::net::UdpSocket::bind);
     }
     Arc::new(move |bind_addr| {
-        velum_platform_apple::bind_std_udp_socket(bind_addr, iface_provider())
+        velum_platform_apple::bind_std_udp_socket(bind_addr, iface_resolver(server_ip))
     })
 }
 
 fn make_dns_tcp_binder(
     server_ip: IpAddr,
-    iface_provider: InterfaceIndexProvider,
+    iface_resolver: DestinationInterfaceResolver,
 ) -> TcpSocketBinder {
     let is_loopback = server_ip.is_loopback();
     Arc::new(move |server_addr| {
-        let if_idx = if is_loopback { None } else { iface_provider() };
+        let if_idx = if is_loopback {
+            None
+        } else {
+            iface_resolver(server_addr.ip())
+        };
         velum_platform_apple::bind_tokio_tcp_socket(server_addr, if_idx)
     })
 }
@@ -538,7 +542,7 @@ fn make_dns_tcp_binder(
 fn build_plain_dns_upstreams(
     entries: &[String],
     ipv6: bool,
-    iface_provider: &InterfaceIndexProvider,
+    iface_resolver: &DestinationInterfaceResolver,
 ) -> Option<Arc<dyn DnsUpstream>> {
     let mut upstreams: Vec<Arc<dyn DnsUpstream>> = Vec::new();
     for raw in entries {
@@ -558,8 +562,8 @@ fn build_plain_dns_upstreams(
                 );
                 continue;
             }
-            let udp_binder = make_dns_udp_binder(addr.ip(), Arc::clone(iface_provider));
-            let tcp_binder = make_dns_tcp_binder(addr.ip(), Arc::clone(iface_provider));
+            let udp_binder = make_dns_udp_binder(addr.ip(), Arc::clone(iface_resolver));
+            let tcp_binder = make_dns_tcp_binder(addr.ip(), Arc::clone(iface_resolver));
             upstreams.push(Arc::new(
                 PlainDnsUpstream::new(addr)
                     .with_udp_binder(udp_binder)
@@ -576,7 +580,7 @@ fn build_tier1_upstream(
     encrypted_entries: &[String],
     plain_bootstrap: Option<Arc<dyn DnsUpstream>>,
     ipv6: bool,
-    iface_provider: &InterfaceIndexProvider,
+    iface_resolver: &DestinationInterfaceResolver,
 ) -> Option<Arc<dyn DnsUpstream>> {
     let mut upstreams: Vec<Arc<dyn DnsUpstream>> = Vec::new();
     for raw in encrypted_entries {
@@ -592,7 +596,7 @@ fn build_tier1_upstream(
                         );
                         continue;
                     }
-                    let binder = make_dns_udp_binder(ip, Arc::clone(iface_provider));
+                    let binder = make_dns_udp_binder(ip, Arc::clone(iface_resolver));
                     match DoqClient::new_direct(SocketAddr::new(ip, port), ip.to_string()) {
                         Ok(client) => upstreams.push(Arc::new(client.with_udp_binder(binder))),
                         Err(err) => {
@@ -605,7 +609,7 @@ fn build_tier1_upstream(
                         port,
                         plain_bootstrap.clone(),
                         ipv6,
-                        Arc::clone(iface_provider),
+                        Arc::clone(iface_resolver),
                     )));
                 }
             }

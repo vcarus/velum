@@ -2,15 +2,18 @@
 //! `DOMAIN-SUFFIX` lookup preserving top-to-bottom rule precedence (V001).
 
 const NONE_NODE: u32 = u32::MAX;
+const NONE_VALUE: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy)]
 struct TrieNode {
-    byte: u8,
     first_child: u32,
     next_sibling: u32,
-    exact_value: Option<u32>,
-    suffix_value: Option<u32>,
+    exact_value: u32,
+    suffix_value: u32,
+    byte: u8,
 }
+
+const _: () = assert!(std::mem::size_of::<TrieNode>() == 20);
 
 /// Arena-backed reversed byte-trie for fast `DOMAIN`, `DOMAIN-SUFFIX`, and `DOMAIN-SET` matching.
 ///
@@ -60,11 +63,19 @@ impl DomainTrie {
         self.nodes.len()
     }
 
+    /// Releases spare capacity in the backing node arena after trie construction completes.
+    pub fn shrink_to_fit(&mut self) {
+        self.nodes.shrink_to_fit();
+    }
+
     /// Inserts an exact domain match storing the smallest (highest-precedence) `value`.
     ///
-    /// Returns `true` when the entry was indexed, or `false` if `domain` is empty or the arena
-    /// reached its `u32` capacity limit.
+    /// Returns `true` when the entry was indexed, or `false` if `domain` is empty, `value` equals
+    /// the reserved `u32::MAX` sentinel, or the arena reached its `u32` capacity limit.
     pub fn insert_exact(&mut self, domain: &str, value: u32) -> bool {
+        if value == NONE_VALUE {
+            return false;
+        }
         let normalized = trim_domain(domain);
         if normalized.is_empty() {
             return false;
@@ -73,7 +84,9 @@ impl DomainTrie {
             return false;
         };
         let slot = &mut self.nodes[node_idx].exact_value;
-        *slot = Some(slot.map_or(value, |existing| existing.min(value)));
+        if *slot == NONE_VALUE || value < *slot {
+            *slot = value;
+        }
         self.entries += 1;
         true
     }
@@ -81,9 +94,12 @@ impl DomainTrie {
     /// Inserts a label-boundary suffix match storing the smallest (highest-precedence) `value`.
     ///
     /// Leading dots (such as Surge `DOMAIN-SET` `.example.com`) and trailing dots are stripped.
-    /// Returns `true` when the entry was indexed, or `false` if empty or the arena reached its
-    /// `u32` capacity limit.
+    /// Returns `true` when the entry was indexed, or `false` if empty, `value` equals the reserved
+    /// `u32::MAX` sentinel, or the arena reached its `u32` capacity limit.
     pub fn insert_suffix(&mut self, suffix: &str, value: u32) -> bool {
+        if value == NONE_VALUE {
+            return false;
+        }
         let normalized = trim_domain(suffix.trim_start_matches('.'));
         if normalized.is_empty() {
             return false;
@@ -92,7 +108,9 @@ impl DomainTrie {
             return false;
         };
         let slot = &mut self.nodes[node_idx].suffix_value;
-        *slot = Some(slot.map_or(value, |existing| existing.min(value)));
+        if *slot == NONE_VALUE || value < *slot {
+            *slot = value;
+        }
         self.entries += 1;
         true
     }
@@ -116,15 +134,15 @@ impl DomainTrie {
         let mut best: Option<u32> = None;
         loop {
             let node = self.nodes[usize::try_from(cur).ok()?];
-            if let Some(val) = node.suffix_value {
+            if node.suffix_value != NONE_VALUE {
                 // Accept suffix only at the start of the domain or directly after a dot separator.
                 if idx == 0 || bytes[idx - 1] == b'.' {
-                    best = Some(best.map_or(val, |prev| prev.min(val)));
+                    best = Some(best.map_or(node.suffix_value, |prev| prev.min(node.suffix_value)));
                 }
             }
             if idx == 0 {
-                if let Some(val) = node.exact_value {
-                    best = Some(best.map_or(val, |prev| prev.min(val)));
+                if node.exact_value != NONE_VALUE {
+                    best = Some(best.map_or(node.exact_value, |prev| prev.min(node.exact_value)));
                 }
                 return best;
             }
@@ -184,11 +202,11 @@ impl DomainTrie {
             return None;
         }
         self.nodes.push(TrieNode {
-            byte,
             first_child: NONE_NODE,
             next_sibling,
-            exact_value: None,
-            suffix_value: None,
+            exact_value: NONE_VALUE,
+            suffix_value: NONE_VALUE,
+            byte,
         });
         Some(idx)
     }

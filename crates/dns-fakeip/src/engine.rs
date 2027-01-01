@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -35,6 +35,108 @@ const TCP_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum concurrent in-flight UDP queries or TCP connections served per port-53 listener.
 pub const MAX_CONCURRENT_DNS_SERVE: usize = 256;
+
+/// Maximum cached upstream IP resolutions retained across tiers in [`DnsEngine`].
+const MAX_UPSTREAM_CACHE_ENTRIES: usize = 2048;
+
+/// Lower bound on cached positive upstream DNS TTLs (`10 s`).
+const MIN_UPSTREAM_CACHE_TTL: Duration = Duration::from_secs(10);
+
+/// Upper bound on cached positive upstream DNS TTLs (`1 h`).
+const MAX_UPSTREAM_CACHE_TTL: Duration = Duration::from_secs(3600);
+
+/// TTL for cached negative (`NXDOMAIN` or empty `NOERROR`) upstream responses (`10 s`).
+const NEGATIVE_UPSTREAM_CACHE_TTL: Duration = Duration::from_secs(10);
+
+/// Tier-partitioned cache key so `DirectTier1` and `RuleTier2` never share entries (V001).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct UpstreamCacheKey {
+    tier: DnsTier,
+    domain: String,
+    qtype: RecordType,
+}
+
+#[derive(Debug, Clone)]
+struct UpstreamCacheEntry {
+    ips: Vec<IpAddr>,
+    expires_at: Instant,
+    last_used_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct UpstreamDnsCache {
+    entries: HashMap<UpstreamCacheKey, UpstreamCacheEntry>,
+    seq: u64,
+}
+
+impl UpstreamDnsCache {
+    fn get(
+        &mut self,
+        tier: DnsTier,
+        domain: &str,
+        qtype: RecordType,
+        now: Instant,
+    ) -> Option<Vec<IpAddr>> {
+        let key = UpstreamCacheKey {
+            tier,
+            domain: domain.to_owned(),
+            qtype,
+        };
+        let expired = self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.expires_at <= now);
+        if expired {
+            self.entries.remove(&key);
+            return None;
+        }
+        let entry = self.entries.get_mut(&key)?;
+        self.seq = self.seq.saturating_add(1);
+        entry.last_used_seq = self.seq;
+        Some(entry.ips.clone())
+    }
+
+    fn insert(
+        &mut self,
+        tier: DnsTier,
+        domain: String,
+        qtype: RecordType,
+        ips: Vec<IpAddr>,
+        ttl: Duration,
+        now: Instant,
+    ) {
+        let key = UpstreamCacheKey {
+            tier,
+            domain,
+            qtype,
+        };
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_UPSTREAM_CACHE_ENTRIES {
+            self.entries.retain(|_, entry| entry.expires_at > now);
+            if self.entries.len() >= MAX_UPSTREAM_CACHE_ENTRIES
+                && let Some(lru_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_seq)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&lru_key);
+            }
+        }
+        self.seq = self.seq.saturating_add(1);
+        self.entries.insert(
+            key,
+            UpstreamCacheEntry {
+                ips,
+                expires_at: now + ttl,
+                last_used_seq: self.seq,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
 
 /// DNS meta-QTYPE codes intercepted locally to prevent Fake-IP or suppression bypasses.
 const QTYPE_IXFR: u16 = 251;
@@ -221,6 +323,7 @@ pub struct DnsEngine {
     pre_match_reject: Option<PreMatchRejectFn>,
     tier1_upstream: Option<Arc<dyn DnsUpstream>>,
     tier2_upstream: Option<Arc<dyn DnsUpstream>>,
+    upstream_cache: Mutex<UpstreamDnsCache>,
 }
 
 impl std::fmt::Debug for DnsEngine {
@@ -272,6 +375,7 @@ impl DnsEngine {
             pre_match_reject: config.pre_match_reject,
             tier1_upstream: config.tier1_upstream,
             tier2_upstream: config.tier2_upstream,
+            upstream_cache: Mutex::new(UpstreamDnsCache::default()),
         }
     }
 
@@ -281,10 +385,15 @@ impl DnsEngine {
         &self.pool
     }
 
-    /// Clears ephemeral DNS state (all Fake-IP pool mappings), returning the number of cleared
-    /// entries.
+    /// Clears ephemeral DNS state (all Fake-IP pool mappings and cached upstream IP responses),
+    /// returning the number of cleared Fake-IP pool entries.
     pub fn flush_ephemeral_state(&self) -> usize {
-        self.pool.clear()
+        let pool_cleared = self.pool.clear();
+        self.upstream_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        pool_cleared
     }
 
     /// Returns whether upstream IPv6 `AAAA` resolution is enabled on [`DnsResolver::resolve_ips`].
@@ -740,11 +849,11 @@ impl DnsEngine {
         }
     }
 
-    async fn query_ips_on_upstream(
+    async fn query_ips_with_ttl(
         upstream: &dyn DnsUpstream,
         domain: &str,
         qtype: RecordType,
-    ) -> Result<Vec<IpAddr>, DnsResolveError> {
+    ) -> Result<(Vec<IpAddr>, Duration), DnsResolveError> {
         let query = DnsMessage::build_query(0, domain, qtype)
             .map_err(|err| DnsResolveError::Transport(err.to_string()))?;
         let wire = query
@@ -754,7 +863,7 @@ impl DnsEngine {
         let resp = DnsMessage::parse(&resp_wire)
             .map_err(|err| DnsResolveError::Transport(err.to_string()))?;
         if resp.header.rcode == ResponseCode::NxDomain {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), NEGATIVE_UPSTREAM_CACHE_TTL));
         }
         if resp.header.rcode != ResponseCode::NoError {
             return Err(DnsResolveError::Transport(format!(
@@ -762,7 +871,64 @@ impl DnsEngine {
                 resp.header.rcode
             )));
         }
-        Ok(resp.extract_ips())
+
+        let mut ips = Vec::new();
+        let mut min_ttl_secs: Option<u32> = None;
+        for rr in &resp.answers {
+            if rr.rclass != CLASS_IN {
+                continue;
+            }
+            let ip = match rr.rdata {
+                DnsRdata::A(v4) => Some(IpAddr::V4(v4)),
+                DnsRdata::Aaaa(v6) => Some(IpAddr::V6(v6)),
+                _ => None,
+            };
+            if let Some(addr) = ip {
+                ips.push(addr);
+                min_ttl_secs = Some(min_ttl_secs.map_or(rr.ttl, |cur| cur.min(rr.ttl)));
+            }
+        }
+        if ips.is_empty() {
+            return Ok((Vec::new(), NEGATIVE_UPSTREAM_CACHE_TTL));
+        }
+        let ttl = Duration::from_secs(u64::from(min_ttl_secs.unwrap_or(60)))
+            .clamp(MIN_UPSTREAM_CACHE_TTL, MAX_UPSTREAM_CACHE_TTL);
+        Ok((ips, ttl))
+    }
+
+    async fn resolve_qtype_cached(
+        &self,
+        tier: DnsTier,
+        upstream: &dyn DnsUpstream,
+        domain: &str,
+        qtype: RecordType,
+        use_cache: bool,
+    ) -> Result<Vec<IpAddr>, DnsResolveError> {
+        if use_cache {
+            let cached = self
+                .upstream_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(tier, domain, qtype, Instant::now());
+            if let Some(ips) = cached {
+                return Ok(ips);
+            }
+        }
+        let (ips, ttl) = Self::query_ips_with_ttl(upstream, domain, qtype).await?;
+        if use_cache {
+            self.upstream_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    tier,
+                    domain.to_owned(),
+                    qtype,
+                    ips.clone(),
+                    ttl,
+                    Instant::now(),
+                );
+        }
+        Ok(ips)
     }
 }
 
@@ -832,9 +998,11 @@ impl DnsResolver for DnsEngine {
                 .ok_or(DnsResolveError::Disabled)?
             };
 
+            let use_cache = override_upstream.is_none();
             if !self.ipv6 {
-                let ips =
-                    Self::query_ips_on_upstream(upstream, &query_domain, RecordType::A).await?;
+                let ips = self
+                    .resolve_qtype_cached(tier, upstream, &query_domain, RecordType::A, use_cache)
+                    .await?;
                 return if ips.is_empty() {
                     Err(DnsResolveError::Empty)
                 } else {
@@ -843,8 +1011,14 @@ impl DnsResolver for DnsEngine {
             }
 
             let (v4_res, v6_res) = tokio::join!(
-                Self::query_ips_on_upstream(upstream, &query_domain, RecordType::A),
-                Self::query_ips_on_upstream(upstream, &query_domain, RecordType::Aaaa),
+                self.resolve_qtype_cached(tier, upstream, &query_domain, RecordType::A, use_cache),
+                self.resolve_qtype_cached(
+                    tier,
+                    upstream,
+                    &query_domain,
+                    RecordType::Aaaa,
+                    use_cache
+                ),
             );
             let mut ips = Vec::new();
             let mut first_err: Option<DnsResolveError> = None;
