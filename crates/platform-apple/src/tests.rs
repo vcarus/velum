@@ -1233,4 +1233,11 @@ fn interface_index_and_bridge_helpers_roundtrip_and_classify() {
         assert_eq!(interface_name_for_index(lo0_idx).as_deref(), Some("lo0"));
         assert!(!is_virtual_bridge_interface_index(lo0_idx));
     }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let idx = NonZeroU32::new(1).expect("non-zero");
+        assert_eq!(interface_name_for_index(idx), None);
+        assert!(!is_virtual_bridge_interface_index(idx));
+    }
 }
