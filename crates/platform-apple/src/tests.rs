@@ -12,15 +12,12 @@ use crate::{
     AdminHelperRequest, AdminHelperResponse, EngineHelperRequest, EngineHelperResponse,
     HELPER_ADMIN_SOCKET, HELPER_ENGINE_SOCKET, HelperAdminClient, HelperEngineClient,
     HelperIpcError, LockdownModeState, MAX_CAPTIVE_BYPASS_SECS, MAX_HELPER_MTU, MIN_HELPER_MTU,
-    PeerAuthError, PeerAuthPolicy, ValidatedIfName, VerifiedPeer, is_virtual_or_tunnel_interface,
-    recv_frame_with_optional_fd, send_frame_with_optional_fd, verify_cdhash_constant_time,
-    verify_unix_peer,
+    PeerAuthError, PeerAuthPolicy, PhysicalInterfaceMonitor, PrimaryInterface, ValidatedIfName,
+    VerifiedPeer, is_virtual_or_tunnel_interface, recv_frame_with_optional_fd,
+    send_frame_with_optional_fd, verify_cdhash_constant_time, verify_unix_peer,
 };
 #[cfg(target_os = "macos")]
-use crate::{
-    PhysicalInterfaceMonitor, PrimaryInterface, detect_primary_physical_interface,
-    lookup_local_socket_process, udp_socket_binder,
-};
+use crate::{detect_primary_physical_interface, lookup_local_socket_process, udp_socket_binder};
 
 #[test]
 fn virtual_and_tunnel_interface_filter_blocks_non_physical_names() {

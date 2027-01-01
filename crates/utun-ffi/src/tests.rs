@@ -737,9 +737,10 @@ async fn descriptor_eof_returns_ok_zero_in_both_modes_within_one_second() {
 #[tokio::test]
 async fn scatter_gather_l3_batch_roundtrip_mixed_v4_v6_and_oversized_skip() {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let mut modes = vec![BatchIoMode::ReadWriteFallback];
         #[cfg(target_os = "macos")]
-        modes.push(BatchIoMode::SendRecvMsgX);
+        let modes = [BatchIoMode::ReadWriteFallback, BatchIoMode::SendRecvMsgX];
+        #[cfg(not(target_os = "macos"))]
+        let modes = [BatchIoMode::ReadWriteFallback];
 
         for mode in modes {
             let mtu = 1500u16;
