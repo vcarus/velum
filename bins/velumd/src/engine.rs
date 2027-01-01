@@ -2909,11 +2909,12 @@ impl OutboundDialer for FailoverFetchDialer {
 
             let snap = self.policy_lookup.load();
             let mut tried_direct = false;
+            let mut tried_policies: HashSet<String> = HashSet::new();
             let mut last_err: Option<DialError> = None;
             // Per-candidate connect ceiling sized above `SmartGroup`'s 4 s per-member pre-connect
             // timeout so unprobed smart failover across dead candidates completes before outer
             // failover fires (V001).
-            const CANDIDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+            const CANDIDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 
             let primary_action = match self.router_engine.evaluate_phase1(&meta, None) {
                 Phase1Result::Decided(decision) => Some(decision.action),
@@ -2926,8 +2927,12 @@ impl OutboundDialer for FailoverFetchDialer {
                 && !matches!(action, RuleAction::Reject)
                 && let Some((dialer, _, _)) = snap.resolve_with_chain(&action)
             {
-                if matches!(action, RuleAction::Direct) {
-                    tried_direct = true;
+                match &action {
+                    RuleAction::Direct => tried_direct = true,
+                    RuleAction::Policy(p) => {
+                        tried_policies.insert(p.clone());
+                    }
+                    RuleAction::Reject => {}
                 }
                 match tokio::time::timeout(
                     CANDIDATE_CONNECT_TIMEOUT,
@@ -2953,6 +2958,41 @@ impl OutboundDialer for FailoverFetchDialer {
                         );
                         last_err = Some(DialError::PreConnect(
                             "primary resource fetch dial timed out".into(),
+                        ));
+                    }
+                }
+            }
+
+            // Try the profile's primary proxy group (for example `Proxy` / `🍃 Proxy` / `SMART`)
+            // when the matched rule or `FINAL` resolved to `DIRECT` and failed on a blocked CDN.
+            if let Some(proxy_group_name) = pick_tier2_dns_policy(&self.profile)
+                && tried_policies.insert(proxy_group_name.clone())
+                && let Some(group_dialer) = snap.registry.get(&proxy_group_name)
+            {
+                match tokio::time::timeout(
+                    CANDIDATE_CONNECT_TIMEOUT,
+                    group_dialer.dial_tcp(target, early),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(err)) => {
+                        debug!(
+                            policy = %proxy_group_name,
+                            target = %target,
+                            error = %err,
+                            "resource fetch proxy-group failover failed"
+                        );
+                        last_err = Some(err);
+                    }
+                    Err(_) => {
+                        debug!(
+                            policy = %proxy_group_name,
+                            target = %target,
+                            "resource fetch proxy-group failover timed out"
+                        );
+                        last_err = Some(DialError::PreConnect(
+                            "proxy-group resource fetch dial timed out".into(),
                         ));
                     }
                 }
@@ -3966,10 +4006,20 @@ fn build_policy_registry(
 }
 
 fn pick_tier2_dns_policy(profile: &VelumProfile) -> Option<String> {
-    // Prefer an explicit "Proxy" group/policy, then the FINAL rule's non-builtin target, then the
-    // first proxy group, then the first non-builtin proxy.
+    // Prefer an explicit "Proxy" group/policy (including emoji-prefixed Surge groups like
+    // "🍃 Proxy"), then the FINAL rule's non-direct/non-reject target, then the first proxy group,
+    // then the first non-builtin proxy.
     if profile.proxy_group("Proxy").is_some() || profile.proxy("Proxy").is_some() {
         return Some("Proxy".to_owned());
+    }
+    if let Some(grp) = profile.proxy_groups.iter().find(|g| {
+        let stripped = g
+            .name
+            .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+            .trim();
+        stripped.eq_ignore_ascii_case("proxy")
+    }) {
+        return Some(grp.name.clone());
     }
     for rule in &profile.rules {
         if rule.enabled
@@ -3982,6 +4032,9 @@ fn pick_tier2_dns_policy(profile: &VelumProfile) -> Option<String> {
             )
             && !rule.policy.eq_ignore_ascii_case("DIRECT")
             && !rule.policy.eq_ignore_ascii_case("REJECT")
+            && !profile
+                .proxy(&rule.policy)
+                .is_some_and(|p| matches!(p.config, ProxyConfig::BuiltIn(_)))
         {
             return Some(rule.policy.clone());
         }

@@ -17,9 +17,10 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use velum_config_surge::{
     BuiltInPolicy, MtProtoSecret, ProfileDocument, ProfileWarning, ProxyConfig, ProxyGroupConfig,
-    SgModuleInput, SurgeImportOptions, VelumProfile, WarningCode, expand_inline_group_members,
-    expand_surge_includes, import_surge_profile_with_raw_toml_and_options, parse_sgmodule_meta,
-    proxy_underlying_name, tg_proxy_links,
+    ProxyGroupKind, SgModuleInput, SurgeImportOptions, VelumProfile, WarningCode,
+    expand_inline_group_members, expand_surge_includes,
+    import_surge_profile_with_raw_toml_and_options, parse_sgmodule_meta, proxy_underlying_name,
+    tg_proxy_links,
 };
 use velum_control::{
     ConfigMutation, ConnectionFilter, ControlClient, ControlRequest, ControlResponse,
@@ -1069,6 +1070,17 @@ async fn cmd_import_surge(
             )
             .await?;
         }
+        if surge_active_modules && let ControlResponse::CompiledProfile(ref view) = resp {
+            let select_groups: Vec<String> = view
+                .proxy_groups
+                .iter()
+                .filter(|g| g.kind == ProxyGroupKind::Select)
+                .map(|g| g.name.clone())
+                .collect();
+            for (group, member) in load_active_surge_selections(surge_cli, &select_groups) {
+                let _ = rpc_call(socket, ControlRequest::SelectGroupMember { group, member }).await;
+            }
+        }
         return print_response(&resp, json);
     }
 
@@ -1086,20 +1098,34 @@ async fn cmd_import_surge(
     let converted_conf = doc.to_string();
 
     let mut installed_modules: Vec<String> = Vec::new();
+    let mut imported_selections: BTreeMap<String, String> = BTreeMap::new();
     if let Some(dest) = out_path {
         atomic_write_file(dest, converted_conf.as_bytes())?;
+        let out_profile_dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let state_dir = state_dir_opt
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| out_profile_dir.join(".velum-state"));
         if !bake_modules && !module_sources.is_empty() {
-            let out_profile_dir = dest
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let state_dir = state_dir_opt
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| out_profile_dir.join(".velum-state"));
             installed_modules =
                 install_runtime_modules_offline(out_profile_dir, &state_dir, &module_sources)?;
         }
+        if surge_active_modules && let Ok(compiled) = doc.compile() {
+            let select_groups: Vec<String> = compiled
+                .proxy_groups
+                .iter()
+                .filter(|g| g.kind == ProxyGroupKind::Select)
+                .map(|g| g.name.clone())
+                .collect();
+            imported_selections = load_active_surge_selections(surge_cli, &select_groups);
+            if !imported_selections.is_empty() {
+                persist_select_state_offline(&state_dir, &imported_selections)?;
+            }
+        }
     }
+    let _ = &imported_selections;
 
     if json {
         let payload =
@@ -1528,6 +1554,65 @@ fn load_active_surge_modules(surge_cli: &Path) -> Result<Vec<(String, String)>> 
         }
     }
     Ok(modules)
+}
+
+/// Queries `surge-cli policy-group get <group>` for each `select` group name and extracts its
+/// active selected policy so imported profiles preserve live manual group choices (for example
+/// `Others -> Proxy` instead of falling back to position-0 `Direct`).
+fn load_active_surge_selections(
+    surge_cli: &Path,
+    select_groups: &[String],
+) -> BTreeMap<String, String> {
+    let mut selections = BTreeMap::new();
+    if !surge_cli.is_file() {
+        return selections;
+    }
+    for group in select_groups {
+        let Ok(out) = std::process::Command::new(surge_cli)
+            .args(["policy-group", "get", group])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if let Some(selected) = parse_surge_cli_policy_group_selected(&stdout) {
+            selections.insert(group.clone(), selected);
+        }
+    }
+    selections
+}
+
+/// Extracts `<member>` from the `Selected: <member>` line of `surge-cli policy-group get` output.
+fn parse_surge_cli_policy_group_selected(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Selected:") {
+            let candidate = rest.trim();
+            if !candidate.is_empty() {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn persist_select_state_offline(
+    state_dir: &Path,
+    imported: &BTreeMap<String, String>,
+) -> Result<()> {
+    let path = state_dir.join("select-state.json");
+    let mut merged: BTreeMap<String, String> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    for (k, v) in imported {
+        merged.insert(k.clone(), v.clone());
+    }
+    let bytes = serde_json::to_vec_pretty(&merged)?;
+    atomic_write_file(&path, &bytes)
 }
 
 /// Parses enabled module names (`[on] <module_name>`) from `surge-cli module list` stdout.
@@ -2444,6 +2529,20 @@ app.local = 127.0.0.1
             .compile()
             .expect("compile");
         assert!(validate_offline_chains_and_groups(&mut bad_compiled).is_err());
+
+        let pg_out = "Others (Manual Selection Group)\n  Selected: Proxy Group\n  Options:\n    Direct\n    Proxy Group\n";
+        assert_eq!(
+            parse_surge_cli_policy_group_selected(pg_out),
+            Some("Proxy Group".to_owned())
+        );
+        persist_select_state_offline(
+            &state_dir,
+            &BTreeMap::from([("Others".to_owned(), "Proxy Group".to_owned())]),
+        )
+        .expect("persist select-state.json");
+        let sel_text = std::fs::read_to_string(state_dir.join("select-state.json"))
+            .expect("read select-state.json");
+        assert!(sel_text.contains("\"Others\": \"Proxy Group\""));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
