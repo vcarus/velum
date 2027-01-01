@@ -3,10 +3,35 @@
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use velum_platform_apple::ValidatedIfName;
+use velum_platform_apple::{
+    ValidatedIfName, is_apple_coprocessor_ifname, is_local_vm_bridge_ifname,
+};
 
 /// Canonical XNU `pf` anchor name owned exclusively by `velum-helper` (V001).
 pub const PF_ANCHOR_NAME: &str = "com.velum";
+
+/// Baseline Apple Silicon `anpi*` coprocessor interfaces always included alongside `lo0` in Rule 1
+/// even before `getifaddrs` enumerates late-attaching units (V007).
+pub const BASELINE_COPROCESSOR_IFACES: &[&str] = &[
+    "anpi0", "anpi1", "anpi2", "anpi3", "anpi4", "anpi5", "anpi6", "anpi7",
+];
+
+/// Baseline local VM and container bridge interfaces always included in Rule 6 alongside any
+/// dynamically discovered host `bridge1+` / `vmenet*` / `vmnet*` / `vnic*` interfaces (V007).
+pub const BASELINE_VM_BRIDGE_IFACES: &[&str] = &[
+    "bridge100",
+    "bridge101",
+    "bridge102",
+    "bridge103",
+    "vmenet0",
+    "vmenet1",
+    "vmenet2",
+    "vmenet3",
+    "vmnet1",
+    "vmnet8",
+    "vnic0",
+    "vnic1",
+];
 
 /// Operating mode determining which subset of the 7 `com.velum` `pf` rules is emitted (V001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -57,13 +82,40 @@ pub fn validate_pf_user(user: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validates `params` and renders the exact `com.velum` `pf` anchor ruleset (V001).
+/// Validates `params` and renders the exact `com.velum` `pf` anchor ruleset using baseline
+/// interface lists (V001).
 pub fn try_render_pf_anchor_rules(params: &PfAnchorParams<'_>) -> Result<String> {
-    validate_pf_user(params.velum_user)?;
-    Ok(render_pf_anchor_rules(params))
+    try_render_pf_anchor_rules_with_interfaces(params, &[], &[])
 }
 
-/// Renders the exact deterministic `com.velum` `pf` anchor ruleset for `params` (V001).
+/// Validates `params` plus any dynamically discovered `extra_coprocessors` (`anpi*`) and
+/// `extra_vm_bridges` (`bridge1+`, `vmenet*`, `vmnet*`, `vnic*`), then renders the `com.velum`
+/// `pf` anchor ruleset (V007).
+pub fn try_render_pf_anchor_rules_with_interfaces(
+    params: &PfAnchorParams<'_>,
+    extra_coprocessors: &[String],
+    extra_vm_bridges: &[String],
+) -> Result<String> {
+    validate_pf_user(params.velum_user)?;
+    for iface in extra_coprocessors {
+        if !is_apple_coprocessor_ifname(iface) {
+            bail!("invalid Apple coprocessor interface name '{iface}' for pf rule 1");
+        }
+    }
+    for iface in extra_vm_bridges {
+        if !is_local_vm_bridge_ifname(iface) {
+            bail!("invalid local VM bridge interface name '{iface}' for pf rule 6");
+        }
+    }
+    Ok(render_pf_anchor_rules_with_interfaces(
+        params,
+        extra_coprocessors,
+        extra_vm_bridges,
+    ))
+}
+
+/// Renders the exact deterministic `com.velum` `pf` anchor ruleset for `params` using baseline
+/// interface lists (V001).
 ///
 /// # Panics
 ///
@@ -71,22 +123,75 @@ pub fn try_render_pf_anchor_rules(params: &PfAnchorParams<'_>) -> Result<String>
 /// validate beforehand or use [`try_render_pf_anchor_rules`].
 #[must_use]
 pub fn render_pf_anchor_rules(params: &PfAnchorParams<'_>) -> String {
+    render_pf_anchor_rules_with_interfaces(params, &[], &[])
+}
+
+fn merge_ordered_ifaces(baseline: &[&str], extras: &[String]) -> Vec<String> {
+    let mut merged: Vec<String> = baseline.iter().map(|&s| s.to_owned()).collect();
+    let mut sorted_extras: Vec<&str> = extras
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !merged.iter().any(|existing| existing == name))
+        .collect();
+    sorted_extras.sort_unstable();
+    sorted_extras.dedup();
+    for extra in sorted_extras {
+        merged.push(extra.to_owned());
+    }
+    merged
+}
+
+/// Renders the deterministic `com.velum` `pf` anchor ruleset merging baseline and validated
+/// dynamically discovered `anpi*` coprocessor and local VM bridge interfaces (V007).
+///
+/// # Panics
+///
+/// Panics if `params.velum_user`, `extra_coprocessors`, or `extra_vm_bridges` fails validation.
+#[must_use]
+pub fn render_pf_anchor_rules_with_interfaces(
+    params: &PfAnchorParams<'_>,
+    extra_coprocessors: &[String],
+    extra_vm_bridges: &[String],
+) -> String {
     assert!(
         validate_pf_user(params.velum_user).is_ok(),
-        "invalid pf velum_user passed to render_pf_anchor_rules"
+        "invalid pf velum_user passed to render_pf_anchor_rules_with_interfaces"
+    );
+    assert!(
+        extra_coprocessors
+            .iter()
+            .all(|s| is_apple_coprocessor_ifname(s)),
+        "invalid extra_coprocessors passed to render_pf_anchor_rules_with_interfaces"
+    );
+    assert!(
+        extra_vm_bridges
+            .iter()
+            .all(|s| is_local_vm_bridge_ifname(s)),
+        "invalid extra_vm_bridges passed to render_pf_anchor_rules_with_interfaces"
     );
 
-    let mut lines: Vec<String> = Vec::with_capacity(16);
+    let mut lines: Vec<String> = Vec::with_capacity(18);
+    let coprocessors = merge_ordered_ifaces(BASELINE_COPROCESSOR_IFACES, extra_coprocessors);
 
-    // 1. Loopback always remains open for local inbounds, control RPC, and lo0 RTF_REJECT handling.
-    lines.push("pass quick on lo0 all".to_owned());
+    // 1. Loopback and internal Apple coprocessor fabric (`anpi*` on Apple Silicon and `AC:DE:48`
+    // USB-NCM `iBridge` `fe80::aede:48ff:fe00:0/104` to the Apple T2 Security Chip `en5`) stay
+    // open unconditionally with `no state` so `remoted`, `biometrickitd`, and `bosUpdateProxy`
+    // never stall or panic `watchdogd` across early-boot `LockdownHold` or `pfctl -k` (V001, V007).
+    lines.push(format!(
+        "pass quick on {{ lo0, {} }} all no state",
+        coprocessors.join(", ")
+    ));
+    lines.push(
+        "pass quick inet6 from fe80::aede:48ff:fe00:0/104 to { fe80::aede:48ff:fe00:0/104, ff01::/16, ff02::/16 } no state"
+            .to_owned(),
+    );
 
-    // 2. Active Velum utun is permitted ONLY outside LockdownHold so a dead engine's utun name
-    // can never be reused by another VPN/process to bypass fail-closed lockdown (V001).
+    // 2. Active Velum utun is permitted ONLY outside LockdownHold (`no state` avoids duplicate XNU
+    // pf state entries per proxied flow and mid-stream TCP `flags S/SA` drops on reload, V001).
     if params.mode != PfRuleMode::LockdownHold
         && let Some(utun) = params.utun_name
     {
-        lines.push(format!("pass quick on {} all", utun.as_str()));
+        lines.push(format!("pass quick on {} all no state", utun.as_str()));
     }
 
     // 3. Only the dedicated `_velum` engine user may egress physical interfaces on TCP/UDP.
@@ -117,23 +222,50 @@ pub fn render_pf_anchor_rules(params: &PfAnchorParams<'_>) -> String {
     // queries and direct LAN-router `192.168.x.1:53` / `fe80::...:53` probes (V001).
     lines.push("block return out quick proto { tcp, udp } to any port { 53, 853 }".to_owned());
 
-    // When `ipv6_vif` is off, block all remaining non-NDP/DHCPv6 IPv6 egress on physical NICs
-    // even in fail-open mode to close WebRTC `IPV6_BOUND_IF` and SLAAC `/64` leaks (V001).
+    // After port `53`/`853` is blocked, permit non-routable RFC 4291 link-local IPv6 (`fe80::/10`
+    // to link-local unicast/multicast) when local networks are allowed (`identityservicesd` and
+    // `rapportd` on `utun*`/`en0`, `usbmuxd` Wi-Fi sync, `awdl0`/`llw0`/`ap1` Continuity, mDNS), or
+    // restrict strictly to `root` (`remoted` USB-NCM CoreDevice) under `include_local_networks`
+    // (V007).
+    if params.include_local_networks {
+        lines.push(
+            "pass out quick inet6 proto { tcp, udp } from fe80::/10 to fe80::/10 user root no state"
+                .to_owned(),
+        );
+    } else {
+        lines.push(
+            "pass quick inet6 from fe80::/10 to { fe80::/10, ff01::/16, ff02::/16 } no state"
+                .to_owned(),
+        );
+    }
+
+    // When `ipv6_vif` is off, block all routable IPv6 egress (`2000::/3` global, SLAAC `/64`,
+    // `fc00::/7` ULA) on physical NICs even in fail-open mode to close `IPV6_BOUND_IF` leaks.
     if !params.ipv6_vif {
         lines.push("block return out quick inet6 all".to_owned());
     }
 
-    // 6. Local LAN and mDNS pass is emitted ONLY when fail-closed catch-all is active and
-    // `include_local_networks = false`. Rule 5 precedes it so LAN router `:53` remains blocked.
+    // 6. Local LAN, mDNS, and container/VM bridge (`bridge1+` excluding `bridge0`, `vmenet*`,
+    // VMware `vmnet*`, Parallels `vnic*`) pass is emitted ONLY when fail-closed catch-all is
+    // active and `include_local_networks = false`. Rule 5 precedes it so LAN `:53`/`:853` stays
+    // blocked.
     if params.mode != PfRuleMode::ArmedFailOpen && !params.include_local_networks {
+        let vm_bridges = merge_ordered_ifaces(BASELINE_VM_BRIDGE_IFACES, extra_vm_bridges);
+        let bridge_list = vm_bridges.join(", ");
         if params.ipv6_vif {
+            lines.push(format!(
+                "pass out quick on {{ {bridge_list} }} all flags any keep state"
+            ));
             lines.push(
-                "pass out quick to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24, fe80::/10, fc00::/7, ff02::/16 }"
+                "pass out quick to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24, fe80::/10, fc00::/7, ff02::/16 } flags any keep state"
                     .to_owned(),
             );
         } else {
+            lines.push(format!(
+                "pass out quick on {{ {bridge_list} }} inet all flags any keep state"
+            ));
             lines.push(
-                "pass out quick inet to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24 }"
+                "pass out quick inet to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24 } flags any keep state"
                     .to_owned(),
             );
         }
@@ -241,4 +373,29 @@ pub fn parse_pfctl_enable_token(output: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Returns `true` when `token` appears in the active kernel PF reference table printed by
+/// `/sbin/pfctl -s References` (`TOKENS:` section), detecting pre-reboot tokens persisted in
+/// `/var/db/velum/lockdown-state.json` that vanished when XNU rebooted (V001).
+#[must_use]
+pub fn pf_reference_token_is_live(references_output: &str, token: &str) -> bool {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let mut in_tokens = false;
+    for line in references_output.lines() {
+        let trimmed = line.trim();
+        if trimmed == "TOKENS:" {
+            in_tokens = true;
+            continue;
+        }
+        if !in_tokens || trimmed.is_empty() || trimmed.starts_with("PID") {
+            continue;
+        }
+        if trimmed.split_whitespace().any(|field| field == token) {
+            return true;
+        }
+    }
+    false
 }

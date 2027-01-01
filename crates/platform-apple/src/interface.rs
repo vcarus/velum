@@ -245,7 +245,16 @@ fn detect_macos_connected_subnets() -> Vec<ConnectedSubnet> {
         }
     };
 
+    let mut ibridge_ifaces: HashSet<String> = HashSet::new();
     if let Ok(raw_entries) = crate::macos_ffi::enumerate_interfaces() {
+        for entry in &raw_entries {
+            if let Some(IpAddr::V6(v6)) = entry.addr
+                && is_apple_ibridge_ipv6(v6)
+            {
+                ibridge_ifaces.insert(entry.name.clone());
+            }
+        }
+
         let required_flags = u32::try_from(libc::IFF_UP | libc::IFF_RUNNING).unwrap_or(0);
         let excluded_flags = u32::try_from(libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT).unwrap_or(0);
 
@@ -255,7 +264,9 @@ fn detect_macos_connected_subnets() -> Vec<ConnectedSubnet> {
             {
                 continue;
             }
-            if is_tunnel_or_excluded_subnet_interface(&entry.name) {
+            if is_tunnel_or_excluded_subnet_interface(&entry.name)
+                || ibridge_ifaces.contains(&entry.name)
+            {
                 continue;
             }
             let (Some(addr), Some(mask)) = (entry.addr, entry.netmask) else {
@@ -277,7 +288,10 @@ fn detect_macos_connected_subnets() -> Vec<ConnectedSubnet> {
     // subnets behind local bridges (for example OrbStack networks behind `bridge101`) are found
     // even when they are not directly assigned to a host interface via `getifaddrs` (V005).
     for (ifname, index, dst_ip, prefix_len) in crate::macos_ffi::enumerate_routed_subnets() {
-        if is_tunnel_or_excluded_subnet_interface(&ifname) || is_excluded_subnet_ip(dst_ip) {
+        if is_tunnel_or_excluded_subnet_interface(&ifname)
+            || ibridge_ifaces.contains(&ifname)
+            || is_excluded_subnet_ip(dst_ip)
+        {
             continue;
         }
         let min_prefix = if dst_ip.is_ipv6() { 16 } else { 8 };
@@ -322,11 +336,95 @@ pub fn interface_name_for_index(index: NonZeroU32) -> Option<String> {
     }
 }
 
+/// Validates a canonical numeric interface unit suffix (`"0"` or `[1-9][0-9]{0,3}`).
+fn has_canonical_if_unit(suffix: &str, allow_zero: bool) -> bool {
+    if suffix.is_empty() || suffix.len() > 4 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if suffix == "0" {
+        return allow_zero;
+    }
+    !suffix.starts_with('0')
+}
+
+/// Returns `true` when `name` is a canonical Apple Silicon internal coprocessor interface name
+/// (`anpi0`..`anpi9999`, strict lowercase ASCII, safe for direct interpolation into `pf` rules,
+/// V007).
+#[must_use]
+pub fn is_apple_coprocessor_ifname(name: &str) -> bool {
+    name.strip_prefix("anpi")
+        .is_some_and(|unit| has_canonical_if_unit(unit, true))
+}
+
+/// Returns `true` when `name` is a canonical local VM or container bridge interface name
+/// (`bridge1`..`bridge9999` excluding physical Thunderbolt `bridge0`, `vmenet0`..`vmenet9999`,
+/// VMware `vmnet0`..`vmnet9999`, or Parallels `vnic0`..`vnic9999`, strict lowercase ASCII, V007).
+#[must_use]
+pub fn is_local_vm_bridge_ifname(name: &str) -> bool {
+    if let Some(unit) = name.strip_prefix("bridge") {
+        return has_canonical_if_unit(unit, false);
+    }
+    for prefix in ["vmenet", "vmnet", "vnic"] {
+        if let Some(unit) = name.strip_prefix(prefix) {
+            return has_canonical_if_unit(unit, true);
+        }
+    }
+    false
+}
+
+/// Enumerates sorted, deduplicated Apple Silicon `anpi*` coprocessor interface names currently
+/// attached on this macOS host (`Vec::new()` on non-macOS targets, V007).
+#[must_use]
+pub fn detect_apple_coprocessor_interfaces() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        harvest_matching_macos_ifnames(is_apple_coprocessor_ifname)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Enumerates sorted, deduplicated local VM/container bridge interface names (`bridge1+`,
+/// `vmenet*`, `vmnet*`, `vnic*`, excluding physical Thunderbolt `bridge0`) currently attached on
+/// this macOS host (`Vec::new()` on non-macOS targets, V007).
+#[must_use]
+pub fn detect_local_vm_bridge_interfaces() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        harvest_matching_macos_ifnames(is_local_vm_bridge_ifname)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn harvest_matching_macos_ifnames(predicate: fn(&str) -> bool) -> Vec<String> {
+    use std::collections::BTreeSet;
+
+    let Ok(entries) = crate::macos_ffi::enumerate_interfaces() else {
+        return Vec::new();
+    };
+    let mut matched = BTreeSet::new();
+    for entry in entries {
+        if predicate(&entry.name) {
+            matched.insert(entry.name);
+        }
+    }
+    matched.into_iter().collect()
+}
+
 /// Returns `true` when `name` identifies a macOS virtual bridge or VM network interface
-/// (`bridge*` or `vmenet*`, case-insensitive).
+/// (`bridge*`, `vmenet*`, VMware `vmnet*`, or Parallels `vnic*`, case-insensitive).
 pub(crate) fn is_virtual_bridge_interface_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("bridge") || lower.starts_with("vmenet")
+    lower.starts_with("bridge")
+        || lower.starts_with("vmenet")
+        || lower.starts_with("vmnet")
+        || lower.starts_with("vnic")
 }
 
 /// Returns `true` on macOS when `index` resolves to a virtual bridge or VM network interface
@@ -365,18 +463,76 @@ pub fn is_virtual_or_tunnel_interface(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     const BLOCKED_PREFIXES: &[&str] = &[
         "lo", "utun", "tun", "tap", "gif", "stf", "awdl", "llw", "anpi", "bridge", "vmenet",
+        "vmnet", "vnic",
     ];
     BLOCKED_PREFIXES
         .iter()
         .any(|prefix| lower.starts_with(prefix))
 }
 
+/// Returns `true` when `addr` belongs to Apple's internal `AC:DE:48` IEEE Private OUI EUI-64
+/// link-local IPv6 block (`fe80::aede:48ff:fe00:0/104`, ignoring any embedded XNU kernel scope ID
+/// in segment 1), used by `iBridge` USB-NCM links to the Apple T2 Security Chip (`en5`) and
+/// internal USB-NCM companion controllers (V001).
+#[must_use]
+pub const fn is_apple_ibridge_ipv6(addr: Ipv6Addr) -> bool {
+    let segs = addr.segments();
+    (segs[0] & 0xffc0) == 0xfe80
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0xaede
+        && segs[5] == 0x48ff
+        && (segs[6] & 0xff00) == 0xfe00
+}
+
+/// Selects the best physical egress interface from `candidates`, excluding virtual/tunnel names,
+/// Apple `iBridge` T2 USB-NCM coprocessor links (`fe80::aede:48ff:fe00:0/104`), and interfaces
+/// carrying only an auto-assigned IPv6 link-local `fe80::/10` address with zero L3 routability
+/// (V001).
+#[must_use]
+pub fn select_primary_physical_candidate(
+    candidates: Vec<PrimaryInterface>,
+    default_route_if: Option<&str>,
+) -> Option<PrimaryInterface> {
+    let routable: Vec<PrimaryInterface> = candidates
+        .into_iter()
+        .filter(|iface| {
+            if is_virtual_or_tunnel_interface(&iface.name) {
+                return false;
+            }
+            if iface.ipv6.is_some_and(is_apple_ibridge_ipv6) {
+                return false;
+            }
+            let has_v4 = iface.ipv4.is_some_and(|ip| !ip.is_loopback());
+            let has_routable_v6 = iface
+                .ipv6
+                .is_some_and(|v6| !v6.is_loopback() && !is_ipv6_link_local(v6));
+            has_v4 || has_routable_v6
+        })
+        .collect();
+    if routable.is_empty() {
+        return None;
+    }
+
+    // Prefer the BSD default-route interface whenever it is a routable physical interface
+    // (ignoring `utun*` when Enhanced Mode or another VPN holds the default route).
+    if let Some(default_if) = default_route_if
+        && !is_virtual_or_tunnel_interface(default_if)
+        && let Some(matched) = routable.iter().find(|c| c.name == default_if)
+    {
+        return Some(matched.clone());
+    }
+
+    routable.into_iter().min_by_key(interface_rank_key)
+}
+
 /// Discovers the best active physical egress interface on this host.
 ///
 /// On macOS this inspects `getifaddrs` for `IFF_UP | IFF_RUNNING` non-loopback, non-virtual
-/// interfaces, preferring the BSD default-route interface when it is not a tunnel (such as
-/// `utun*`) and otherwise ranking active `en*` interfaces carrying routable IPv4/IPv6 addresses.
-/// Returns `None` on non-macOS targets.
+/// interfaces, excluding internal Apple `iBridge` USB-NCM coprocessor links and IPv6-link-local-only
+/// ports, preferring the BSD default-route interface when it is not a tunnel (such as `utun*`) and
+/// otherwise ranking active `en*` interfaces carrying routable IPv4/IPv6 addresses. Returns `None`
+/// on non-macOS targets.
 #[must_use]
 pub fn detect_primary_physical_interface() -> Option<PrimaryInterface> {
     #[cfg(target_os = "macos")]
@@ -391,19 +547,31 @@ pub fn detect_primary_physical_interface() -> Option<PrimaryInterface> {
 
 #[cfg(target_os = "macos")]
 fn detect_macos_primary_physical_interface() -> Option<PrimaryInterface> {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::net::IpAddr;
 
     let raw_entries = crate::macos_ffi::enumerate_interfaces().ok()?;
     let required_flags = u32::try_from(libc::IFF_UP | libc::IFF_RUNNING).unwrap_or(0);
     let loopback_flag = u32::try_from(libc::IFF_LOOPBACK).unwrap_or(0);
 
+    let mut ibridge_ifaces: BTreeSet<String> = BTreeSet::new();
+    for entry in &raw_entries {
+        if let Some(IpAddr::V6(v6)) = entry.addr
+            && is_apple_ibridge_ipv6(v6)
+        {
+            ibridge_ifaces.insert(entry.name.clone());
+        }
+    }
+
     let mut grouped: BTreeMap<String, PrimaryInterface> = BTreeMap::new();
     for entry in raw_entries {
         if (entry.flags & required_flags) != required_flags {
             continue;
         }
-        if (entry.flags & loopback_flag) != 0 || is_virtual_or_tunnel_interface(&entry.name) {
+        if (entry.flags & loopback_flag) != 0
+            || is_virtual_or_tunnel_interface(&entry.name)
+            || ibridge_ifaces.contains(&entry.name)
+        {
             continue;
         }
         let slot = grouped
@@ -435,33 +603,14 @@ fn detect_macos_primary_physical_interface() -> Option<PrimaryInterface> {
         }
     }
 
-    // Drop interfaces that have neither an IPv4 nor an IPv6 address assigned.
-    let candidates: Vec<PrimaryInterface> = grouped
-        .into_values()
-        .filter(|iface| iface.ipv4.is_some() || iface.ipv6.is_some())
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-
-    // Prefer the BSD default-route interface whenever it is a physical interface (ignoring `utun*`
-    // when Enhanced Mode or another VPN holds the default route).
-    if let Some(default_if) = crate::macos_ffi::default_route_interface_name()
-        && !is_virtual_or_tunnel_interface(&default_if)
-        && let Some(matched) = candidates.iter().find(|c| c.name == default_if)
-    {
-        return Some(matched.clone());
-    }
-
-    candidates.into_iter().min_by_key(interface_rank_key)
+    let default_if = crate::macos_ffi::default_route_interface_name();
+    select_primary_physical_candidate(grouped.into_values().collect(), default_if.as_deref())
 }
 
-#[cfg(target_os = "macos")]
-fn is_ipv6_link_local(addr: Ipv6Addr) -> bool {
+const fn is_ipv6_link_local(addr: Ipv6Addr) -> bool {
     (addr.segments()[0] & 0xffc0) == 0xfe80
 }
 
-#[cfg(target_os = "macos")]
 fn interface_rank_key(iface: &PrimaryInterface) -> (u8, u8, u32, u32) {
     let has_routable_v4 = iface.ipv4.is_some_and(|ip| !ip.is_link_local());
     let has_routable_v6 = iface.ipv6.is_some_and(|ip| !is_ipv6_link_local(ip));

@@ -18,8 +18,9 @@ use velum_platform_apple::{
 
 use crate::pf::{
     PF_ANCHOR_NAME, PfAnchorParams, PfRuleMode, ensure_anchor_in_main_ruleset,
-    extract_pf_filter_rules, parse_pfctl_enable_token, render_pf_anchor_rules,
-    try_render_pf_anchor_rules, validate_pf_user,
+    extract_pf_filter_rules, parse_pfctl_enable_token, pf_reference_token_is_live,
+    render_pf_anchor_rules, try_render_pf_anchor_rules, try_render_pf_anchor_rules_with_interfaces,
+    validate_pf_user,
 };
 use crate::server::{HelperDaemon, HelperServerConfig, bind_unix_socket, remove_socket_if_present};
 use crate::state::{
@@ -27,8 +28,10 @@ use crate::state::{
     STATE_SCHEMA_VERSION, load_persisted_state, save_persisted_state,
 };
 use crate::system::{
-    DnsPublishSpec, MockSystemBackend, RoutePlan, SystemProxySpec, VELUM_DNS_SERVICE_KEY,
-    build_planned_routes, render_scutil_publish_script, render_scutil_unpublish_script,
+    DnsPublishSpec, IPV4_LOCKDOWN_LO0_REJECT_ROUTES, IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES,
+    IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES, MockSystemBackend, PlannedRoute, RoutePlan, SystemProxySpec,
+    VELUM_DNS_SERVICE_KEY, build_planned_routes, networksetup_proxy_matches_endpoint,
+    render_scutil_publish_script, render_scutil_unpublish_script,
 };
 use crate::{HelperCli, parse_cdhash_hex};
 
@@ -84,22 +87,31 @@ fn pf_rules_armed_lockdown_dual_stack_local_bypass() {
     });
 
     let expected = "\
-pass quick on lo0 all
-pass quick on utun3 all
+pass quick on { lo0, anpi0, anpi1, anpi2, anpi3, anpi4, anpi5, anpi6, anpi7 } all no state
+pass quick inet6 from fe80::aede:48ff:fe00:0/104 to { fe80::aede:48ff:fe00:0/104, ff01::/16, ff02::/16 } no state
+pass quick on utun3 all no state
 pass out quick proto { tcp, udp } user _velum flags any keep state
 pass out quick proto udp from any port 68 to any port 67
 pass out quick inet6 proto udp from fe80::/10 port 546 to ff02::1:2 port 547
 pass quick inet6 proto icmp6 all icmp6-type { routersol, routeradv, neighbrsol, neighbradv }
 block return out quick proto { tcp, udp } to any port { 53, 853 }
-pass out quick to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24, fe80::/10, fc00::/7, ff02::/16 }
+pass quick inet6 from fe80::/10 to { fe80::/10, ff01::/16, ff02::/16 } no state
+pass out quick on { bridge100, bridge101, bridge102, bridge103, vmenet0, vmenet1, vmenet2, vmenet3, vmnet1, vmnet8, vnic0, vnic1 } all flags any keep state
+pass out quick to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24, fe80::/10, fc00::/7, ff02::/16 } flags any keep state
 block return out quick all
 ";
     assert_eq!(rules, expected);
 
-    // Rule 5 (port 53/853 block) must strictly precede Rule 6 (LAN bypass) so LAN router DNS stays
-    // blocked.
+    // Rule 5 (port 53/853 block) must strictly precede link-local, vmnet bridge, and LAN bypass
+    // rules so LAN router DNS stays blocked.
     let dns_pos = rules.find("port { 53, 853 }").expect("rule 5 present");
+    let ll_pos = rules
+        .find("from fe80::/10 to { fe80::/10")
+        .expect("link-local rule present");
+    let bridge_pos = rules.find("bridge100").expect("vmnet bridge rule present");
     let lan_pos = rules.find("192.168.0.0/16").expect("rule 6 present");
+    assert!(dns_pos < ll_pos);
+    assert!(dns_pos < bridge_pos);
     assert!(dns_pos < lan_pos);
 }
 
@@ -115,17 +127,20 @@ fn pf_rules_armed_lockdown_include_local_networks_omits_rule_6() {
     });
 
     let expected = "\
-pass quick on lo0 all
-pass quick on utun1 all
+pass quick on { lo0, anpi0, anpi1, anpi2, anpi3, anpi4, anpi5, anpi6, anpi7 } all no state
+pass quick inet6 from fe80::aede:48ff:fe00:0/104 to { fe80::aede:48ff:fe00:0/104, ff01::/16, ff02::/16 } no state
+pass quick on utun1 all no state
 pass out quick proto { tcp, udp } user _velum flags any keep state
 pass out quick proto udp from any port 68 to any port 67
 pass out quick inet6 proto udp from fe80::/10 port 546 to ff02::1:2 port 547
 pass quick inet6 proto icmp6 all icmp6-type { routersol, routeradv, neighbrsol, neighbradv }
 block return out quick proto { tcp, udp } to any port { 53, 853 }
+pass out quick inet6 proto { tcp, udp } from fe80::/10 to fe80::/10 user root no state
 block return out quick all
 ";
     assert_eq!(rules, expected);
     assert!(!rules.contains("192.168.0.0/16"));
+    assert!(!rules.contains("bridge100"));
 }
 
 #[test]
@@ -140,15 +155,18 @@ fn pf_rules_ipv6_disabled_blocks_all_non_ndp_inet6_and_restricts_velum_to_inet()
     });
 
     let expected = "\
-pass quick on lo0 all
-pass quick on utun2 all
+pass quick on { lo0, anpi0, anpi1, anpi2, anpi3, anpi4, anpi5, anpi6, anpi7 } all no state
+pass quick inet6 from fe80::aede:48ff:fe00:0/104 to { fe80::aede:48ff:fe00:0/104, ff01::/16, ff02::/16 } no state
+pass quick on utun2 all no state
 pass out quick inet proto { tcp, udp } user _velum flags any keep state
 pass out quick proto udp from any port 68 to any port 67
 pass out quick inet6 proto udp from fe80::/10 port 546 to ff02::1:2 port 547
 pass quick inet6 proto icmp6 all icmp6-type { routersol, routeradv, neighbrsol, neighbradv }
 block return out quick proto { tcp, udp } to any port { 53, 853 }
+pass quick inet6 from fe80::/10 to { fe80::/10, ff01::/16, ff02::/16 } no state
 block return out quick inet6 all
-pass out quick inet to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24 }
+pass out quick on { bridge100, bridge101, bridge102, bridge103, vmenet0, vmenet1, vmenet2, vmenet3, vmnet1, vmnet8, vnic0, vnic1 } inet all flags any keep state
+pass out quick inet to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24 } flags any keep state
 block return out quick all
 ";
     assert_eq!(rules, expected);
@@ -169,7 +187,12 @@ fn pf_rules_lockdown_hold_omits_utun_rule_even_when_utun_name_provided() {
         !rules.contains("pass quick on utun"),
         "LockdownHold MUST NEVER emit rule 2: {rules}"
     );
-    assert!(rules.contains("pass quick on lo0 all"));
+    assert!(rules.contains(
+        "pass quick on { lo0, anpi0, anpi1, anpi2, anpi3, anpi4, anpi5, anpi6, anpi7 } all no state"
+    ));
+    assert!(rules.contains(
+        "pass quick inet6 from fe80::aede:48ff:fe00:0/104 to { fe80::aede:48ff:fe00:0/104, ff01::/16, ff02::/16 } no state"
+    ));
     assert!(rules.contains("block return out quick proto { tcp, udp } to any port { 53, 853 }"));
     assert!(rules.contains("block return out quick inet6 all"));
     assert!(rules.contains("block return out quick all"));
@@ -185,8 +208,13 @@ fn pf_rules_armed_fail_open_omits_catch_all_and_retains_dns_and_ipv6_guards() {
         ipv6_vif: false,
         utun_name: Some(&u),
     });
-    assert!(v4_only.contains("pass quick on lo0 all"));
-    assert!(v4_only.contains("pass quick on utun0 all"));
+    assert!(v4_only.contains(
+        "pass quick on { lo0, anpi0, anpi1, anpi2, anpi3, anpi4, anpi5, anpi6, anpi7 } all no state"
+    ));
+    assert!(v4_only.contains(
+        "pass quick inet6 from fe80::aede:48ff:fe00:0/104 to { fe80::aede:48ff:fe00:0/104, ff01::/16, ff02::/16 } no state"
+    ));
+    assert!(v4_only.contains("pass quick on utun0 all no state"));
     assert!(
         v4_only.contains("pass out quick inet proto { tcp, udp } user _velum flags any keep state")
     );
@@ -301,6 +329,22 @@ anchor \"com.apple/*\" all
         Some("98765432101234".to_owned())
     );
     assert_eq!(parse_pfctl_enable_token("pf already enabled\n"), None);
+
+    let refs_out = "\
+TOKENS:
+PID      Process Name                 TOKEN                    TIMESTAMP
+230      socketfilterfw               6338296539120469028      0 days 00:11:50
+254      velum-helper                 98765432101234           0 days 00:01:02
+";
+    assert!(pf_reference_token_is_live(refs_out, "98765432101234"));
+    assert!(pf_reference_token_is_live(refs_out, "6338296539120469028"));
+    // Stale pre-reboot token from `lockdown-state.json` must report false.
+    assert!(!pf_reference_token_is_live(
+        refs_out,
+        "17981883867203875197"
+    ));
+    assert!(!pf_reference_token_is_live(refs_out, ""));
+    assert!(!pf_reference_token_is_live(refs_out, "bad token"));
 }
 
 #[cfg(target_os = "macos")]
@@ -353,26 +397,121 @@ fn pf_anchor_rules_pass_unprivileged_pfctl_parse_syntax_check() {
     }
 }
 
+fn lpm_lookup_v4(routes: &[PlannedRoute], probe: Ipv4Addr) -> Option<&PlannedRoute> {
+    let ip_bits = u32::from(probe);
+    routes
+        .iter()
+        .filter(|r| !r.is_ipv6)
+        .filter_map(|r| {
+            let (ip_str, plen_str) = r.cidr.split_once('/')?;
+            let net: Ipv4Addr = ip_str.parse().ok()?;
+            let plen: u8 = plen_str.parse().ok()?;
+            let mask = if plen == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(plen))
+            };
+            ((ip_bits & mask) == (u32::from(net) & mask)).then_some((plen, r))
+        })
+        .max_by_key(|(plen, _)| *plen)
+        .map(|(_, r)| r)
+}
+
 #[test]
 fn route_and_scutil_generators_cover_ipv4_ipv6_and_override_primary() {
+    // 1. Fail-closed `vif_lockdown = true`: 17 `+1-bit` utun shadow routes precede 8 `lo0`
+    // `RTF_REJECT` backstops, and short `/8` `tun-excluded-routes` override overlapping `/9`
+    // shadow slices cleanly.
     let plan_v4 = RoutePlan::from_request(
         utun("utun0"),
         false,
         true,
         false,
-        vec!["198.51.100.0/24".to_owned(), "2001:db8::/32".to_owned()],
+        vec![
+            "1.0.0.0/8".to_owned(),
+            "198.51.100.0/24".to_owned(),
+            "2001:db8::/32".to_owned(),
+        ],
     )
-    .expect("valid v4 route plan");
+    .expect("valid v4 lockdown route plan");
     let routes_v4 = build_planned_routes(&plan_v4, Some("en0"));
-    assert!(
-        routes_v4
-            .iter()
-            .any(|r| r.cidr == "0.0.0.0/1" && r.target_interface == "utun0" && !r.reject)
+    for &shadow in IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES {
+        let expected_if = if shadow.starts_with("1.") {
+            "en0"
+        } else {
+            "utun0"
+        };
+        assert!(
+            routes_v4
+                .iter()
+                .any(|r| r.cidr == shadow && r.target_interface == expected_if && !r.reject),
+            "missing or misrouted shadow route {shadow}"
+        );
+    }
+    for &blackhole in IPV4_LOCKDOWN_LO0_REJECT_ROUTES {
+        assert!(
+            routes_v4
+                .iter()
+                .any(|r| r.cidr == blackhole && r.target_interface == "lo0" && r.reject),
+            "missing lo0 reject route {blackhole}"
+        );
+    }
+    // Verify forward install ordering: last utun shadow route strictly precedes first lo0 reject.
+    let last_shadow_idx = routes_v4
+        .iter()
+        .rposition(|r| !r.is_ipv6 && r.target_interface == "utun0")
+        .expect("utun shadow present");
+    let first_lo0_idx = routes_v4
+        .iter()
+        .position(|r| !r.is_ipv6 && r.target_interface == "lo0" && r.reject)
+        .expect("lo0 reject present");
+    assert!(last_shadow_idx < first_lo0_idx);
+
+    // Exhaustive LPM check across all unicast `/8` first octets `1..=223` (excluding 127 loopback):
+    // while `utun0` lives, non-LAN/non-excluded destinations hit `utun0` (`!reject`), and the
+    // instant `utun0` vanishes on `velumd` SIGKILL, every public IPv4 hits `lo0` (`reject`).
+    let crashed_v4: Vec<PlannedRoute> = routes_v4
+        .iter()
+        .filter(|r| r.target_interface != "utun0")
+        .cloned()
+        .collect();
+    for first_octet in 1u8..=223u8 {
+        if first_octet == 127 {
+            continue;
+        }
+        let sample = Ipv4Addr::new(first_octet, 200, 10, 1);
+        let is_bypassed_or_excluded = first_octet == 1
+            || first_octet == 10
+            || (first_octet == 172 && (16..=31).contains(&200u8))
+            || (first_octet == 192 && 200u8 == 168);
+        let alive_hit = lpm_lookup_v4(&routes_v4, sample).expect("alive LPM match");
+        let crash_hit = lpm_lookup_v4(&crashed_v4, sample).expect("crash LPM match");
+        if is_bypassed_or_excluded {
+            assert_eq!(alive_hit.target_interface, "en0", "sample={sample}");
+            assert!(!alive_hit.reject);
+            assert_eq!(crash_hit.target_interface, "en0", "sample={sample}");
+            assert!(!crash_hit.reject);
+        } else {
+            assert_eq!(alive_hit.target_interface, "utun0", "sample={sample}");
+            assert!(!alive_hit.reject);
+            assert_eq!(crash_hit.target_interface, "lo0", "sample={sample}");
+            assert!(
+                crash_hit.reject,
+                "expected lo0 RTF_REJECT on crash for {sample}"
+            );
+        }
+    }
+    assert_eq!(
+        lpm_lookup_v4(&routes_v4, Ipv4Addr::new(192, 168, 123, 11))
+            .unwrap()
+            .target_interface,
+        "en0"
     );
-    assert!(
-        routes_v4
-            .iter()
-            .any(|r| r.cidr == "128.0.0.0/1" && r.target_interface == "utun0" && !r.reject)
+    assert_eq!(
+        lpm_lookup_v4(&routes_v4, Ipv4Addr::new(198, 51, 100, 42))
+            .unwrap()
+            .target_interface,
+        "en0"
     );
     assert!(
         routes_v4
@@ -384,18 +523,10 @@ fn route_and_scutil_generators_cover_ipv4_ipv6_and_override_primary() {
             .iter()
             .any(|r| r.cidr == "8000::/1" && r.target_interface == "lo0" && r.reject)
     );
-    assert!(
-        routes_v4
-            .iter()
-            .any(|r| r.cidr == "192.168.0.0/16" && r.target_interface == "en0")
-    );
-    assert!(
-        routes_v4
-            .iter()
-            .any(|r| r.cidr == "198.51.100.0/24" && r.target_interface == "en0")
-    );
     assert!(!routes_v4.iter().any(|r| r.cidr == "2001:db8::/32"));
 
+    // 2. Dual-stack lockdown (`ipv6_vif = true, vif_lockdown = true`): 4 `/2` utun shadow routes
+    // precede `::/1` and `8000::/1` `lo0` `RTF_REJECT` backstops.
     let plan_v6 = RoutePlan::from_request(
         utun("utun0"),
         true,
@@ -403,28 +534,61 @@ fn route_and_scutil_generators_cover_ipv4_ipv6_and_override_primary() {
         false,
         vec!["2001:db8::/32".to_owned()],
     )
-    .expect("valid v6 route plan");
+    .expect("valid v6 lockdown route plan");
     let routes_v6 = build_planned_routes(&plan_v6, Some("en0"));
+    for &shadow6 in IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES {
+        assert!(
+            routes_v6
+                .iter()
+                .any(|r| r.cidr == shadow6 && r.target_interface == "utun0" && !r.reject)
+        );
+    }
     assert!(
         routes_v6
             .iter()
-            .any(|r| r.cidr == "::/1" && r.target_interface == "utun0" && !r.reject)
+            .any(|r| r.cidr == "::/1" && r.target_interface == "lo0" && r.reject)
     );
     assert!(
         routes_v6
             .iter()
-            .any(|r| r.cidr == "8000::/1" && r.target_interface == "utun0" && !r.reject)
+            .any(|r| r.cidr == "8000::/1" && r.target_interface == "lo0" && r.reject)
     );
     assert!(
         routes_v6
             .iter()
-            .any(|r| r.cidr == "fe80::/10" && r.target_interface == "en0")
+            .any(|r| r.cidr == "fc00::/7" && r.target_interface == "en0")
+    );
+    assert!(
+        !routes_v6.iter().any(|r| r.cidr == "fe80::/10"),
+        "unscoped fe80::/10 must never be pointed at en0"
     );
     assert!(
         routes_v6
             .iter()
             .any(|r| r.cidr == "2001:db8::/32" && r.target_interface == "en0")
     );
+
+    // 3. Fail-open (`vif_lockdown = false`): lightweight `/1` split defaults on `utun0` with zero
+    // IPv4 `lo0` `RTF_REJECT` routes so host networking falls back immediately on `velumd` death.
+    let plan_fail_open =
+        RoutePlan::from_request(utun("utun0"), true, false, false, Vec::new()).unwrap();
+    let routes_fail_open = build_planned_routes(&plan_fail_open, Some("en0"));
+    assert!(
+        routes_fail_open
+            .iter()
+            .any(|r| r.cidr == "0.0.0.0/1" && r.target_interface == "utun0" && !r.reject)
+    );
+    assert!(
+        routes_fail_open
+            .iter()
+            .any(|r| r.cidr == "128.0.0.0/1" && r.target_interface == "utun0" && !r.reject)
+    );
+    assert!(
+        routes_fail_open
+            .iter()
+            .any(|r| r.cidr == "::/1" && r.target_interface == "utun0" && !r.reject)
+    );
+    assert!(!routes_fail_open.iter().any(|r| r.reject));
 
     let dns_script = render_scutil_publish_script(&DnsPublishSpec {
         service_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
@@ -564,6 +728,7 @@ fn model_check_helper_lockdown_machine_captive_expiry_and_boot_recovery() {
             ipv6_vif,
             pf_token: Some("777777".to_owned()),
             installed_routes: Vec::new(),
+            owned_system_proxy: None,
             updated_unix_secs: 100,
         };
 
@@ -983,8 +1148,9 @@ async fn end_to_end_ipc_lockdown_crash_recovery_bypass_and_disarm() {
         }
     );
 
-    // 5. Drop engine again -> enter `LockdownHold` -> trigger 1-second `CaptivePortalBypass`
-    // -> verify rule 7 suspended and automatic rearm to `LockdownHold` after expiry.
+    // 5. Drop engine again -> enter `LockdownHold` -> trigger 2-second `CaptivePortalBypass`
+    // (2s guarantees >= 1s of slack across integer UNIX-second boundaries) -> verify rule 7
+    // suspended and automatic rearm to `LockdownHold` after expiry.
     drop(engine2);
     let _ = wait_for_state(&daemon, Duration::from_secs(2), |s| {
         matches!(s, LockdownModeState::LockdownHold)
@@ -992,9 +1158,9 @@ async fn end_to_end_ipc_lockdown_crash_recovery_bypass_and_disarm() {
     .await;
 
     let bypass_mode = admin
-        .captive_portal_bypass(1)
+        .captive_portal_bypass(2)
         .await
-        .expect("captive_portal_bypass(1)");
+        .expect("captive_portal_bypass(2)");
     assert!(matches!(
         bypass_mode,
         LockdownModeState::CaptivePortalBypass { .. }
@@ -1006,7 +1172,7 @@ async fn end_to_end_ipc_lockdown_crash_recovery_bypass_and_disarm() {
     });
 
     // Wait for automatic background expiry timer to rearm `LockdownHold`.
-    let rearmed = wait_for_state(&daemon, Duration::from_secs(3), |s| {
+    let rearmed = wait_for_state(&daemon, Duration::from_secs(4), |s| {
         matches!(s, LockdownModeState::LockdownHold)
     })
     .await;
@@ -1054,6 +1220,7 @@ async fn boot_crash_recovery_enforces_lockdown_hold_before_any_client_connects()
         ipv6_vif: false,
         pf_token: Some("424242".to_owned()),
         installed_routes: Vec::new(),
+        owned_system_proxy: None,
         updated_unix_secs: 1_700_000_000,
     };
     save_persisted_state(&cfg.state_file, &persisted).expect("seed persisted state");
@@ -1228,6 +1395,7 @@ async fn socket_toctou_refuses_regular_file_symlink_and_symlinked_parent() {
         ipv6_vif: false,
         pf_token: None,
         installed_routes: Vec::new(),
+        owned_system_proxy: None,
         updated_unix_secs: 1_700_000_000,
     };
     assert!(save_persisted_state(&link_parent.join("state.json"), &persisted).is_err());
@@ -1329,6 +1497,113 @@ async fn engine_status_captive_bypass_session_fencing_and_route_persistence() {
         .expect("state present");
     assert!(saved_cleared.installed_routes.is_empty());
     engine2.disarm_pf().await.expect("engine 2 disarm_pf");
+
+    // Verify dynamic `anpi*` and local VM bridge discovery merges validated host interfaces into
+    // Rules 1 and 6 while strictly rejecting `bridge0` and injection payloads.
+    let u = utun("utun4");
+    let params = PfAnchorParams {
+        mode: PfRuleMode::ArmedLockdown,
+        velum_user: "_velum",
+        include_local_networks: false,
+        ipv6_vif: false,
+        utun_name: Some(&u),
+    };
+    let dynamic_rendered = try_render_pf_anchor_rules_with_interfaces(
+        &params,
+        &["anpi9".to_owned(), "anpi0".to_owned()],
+        &[
+            "bridge108".to_owned(),
+            "vmnet12".to_owned(),
+            "vnic4".to_owned(),
+            "bridge100".to_owned(),
+        ],
+    )
+    .expect("valid dynamic pf interfaces");
+    assert!(dynamic_rendered.contains("anpi7, anpi9 } all no state"));
+    assert!(dynamic_rendered.contains("vnic1, bridge108, vmnet12, vnic4 } inet all"));
+    assert!(
+        try_render_pf_anchor_rules_with_interfaces(&params, &[], &["bridge0".to_owned()]).is_err()
+    );
+    assert!(try_render_pf_anchor_rules_with_interfaces(&params, &["en0".to_owned()], &[]).is_err());
+
+    backend.set_dynamic_pf_interfaces(vec!["anpi11".to_owned()], vec!["bridge109".to_owned()]);
+    engine2
+        .arm_pf(true, false, false, Some(utun_name))
+        .await
+        .expect("re-arm with dynamic interfaces");
+    backend.inspect(|log| {
+        let latest = log
+            .applied_pf_rules
+            .last()
+            .expect("latest dynamic pf rules");
+        assert!(latest.contains("anpi11"));
+        assert!(latest.contains("bridge109"));
+    });
+    engine2
+        .disarm_pf()
+        .await
+        .expect("disarm after dynamic re-arm");
+
+    // Verify `owned_system_proxy` persistence and non-clobbering `networksetup` endpoint matching.
+    let active_web =
+        "Enabled: Yes\nServer: 127.0.0.1\nPort: 23333\nAuthenticated Proxy Enabled: 0\n";
+    let disabled_web =
+        "Enabled: No\nServer: 127.0.0.1\nPort: 23333\nAuthenticated Proxy Enabled: 0\n";
+    let other_proxy =
+        "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n";
+    assert!(networksetup_proxy_matches_endpoint(
+        active_web,
+        "127.0.0.1",
+        23333
+    ));
+    assert!(!networksetup_proxy_matches_endpoint(
+        disabled_web,
+        "127.0.0.1",
+        23333
+    ));
+    assert!(!networksetup_proxy_matches_endpoint(
+        other_proxy,
+        "127.0.0.1",
+        23333
+    ));
+
+    engine2
+        .set_system_proxy(Some(23333), Some(1080), vec!["localhost".to_owned()])
+        .await
+        .expect("set_system_proxy");
+    let saved_proxy = load_persisted_state(&state_file)
+        .expect("load state")
+        .expect("state present");
+    assert_eq!(
+        saved_proxy
+            .owned_system_proxy
+            .as_ref()
+            .and_then(|s| s.http_port),
+        Some(23333)
+    );
+    engine2
+        .clear_system_proxy()
+        .await
+        .expect("clear_system_proxy");
+    let cleared_proxy = load_persisted_state(&state_file)
+        .expect("load state")
+        .expect("state present");
+    assert!(cleared_proxy.owned_system_proxy.is_none());
+
+    // Backward-compatible schema v1 JSON lacking `owned_system_proxy` must deserialize cleanly.
+    let legacy_json = r#"{
+      "schema_version": 1,
+      "mode": { "mode": "disarmed" },
+      "desired_lockdown": false,
+      "include_local_networks": false,
+      "ipv6_vif": false,
+      "pf_token": null,
+      "installed_routes": [],
+      "updated_unix_secs": 1700000000
+    }"#;
+    let legacy_parsed: PersistedLockdownState =
+        serde_json::from_str(legacy_json).expect("legacy lockdown-state.json parses");
+    assert!(legacy_parsed.owned_system_proxy.is_none());
 
     drop(engine1);
     drop(engine2);

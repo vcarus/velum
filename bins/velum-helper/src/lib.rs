@@ -21,9 +21,10 @@ use clap::Parser;
 use velum_platform_apple::{HELPER_ADMIN_SOCKET, HELPER_ENGINE_SOCKET, PeerAuthPolicy};
 
 pub use pf::{
-    PF_ANCHOR_NAME, PfAnchorParams, PfRuleMode, ensure_anchor_in_main_ruleset,
-    extract_pf_filter_rules, parse_pfctl_enable_token, render_pf_anchor_rules,
-    try_render_pf_anchor_rules, validate_pf_user,
+    BASELINE_COPROCESSOR_IFACES, BASELINE_VM_BRIDGE_IFACES, PF_ANCHOR_NAME, PfAnchorParams,
+    PfRuleMode, ensure_anchor_in_main_ruleset, extract_pf_filter_rules, parse_pfctl_enable_token,
+    pf_reference_token_is_live, render_pf_anchor_rules, render_pf_anchor_rules_with_interfaces,
+    try_render_pf_anchor_rules, try_render_pf_anchor_rules_with_interfaces, validate_pf_user,
 };
 pub use server::{DEFAULT_CAPTIVE_POLL_INTERVAL, HelperDaemon, HelperServerConfig};
 pub use state::{
@@ -32,11 +33,13 @@ pub use state::{
     save_persisted_state,
 };
 pub use system::{
-    DnsPublishSpec, LOCAL_IPV4_BYPASS_CIDRS, LOCAL_IPV6_BYPASS_CIDRS, MacOsSystemBackend,
-    MockBackendLog, MockSystemBackend, PlannedRoute, PrivilegedSystemBackend, RoutePlan,
-    SPLIT_DEFAULT_ROUTES, SystemProxySpec, UTUN_IPV4_ADDR, UTUN_IPV4_NETMASK, UTUN_IPV6_ADDR,
-    UTUN_IPV6_PREFIX_LEN, VELUM_DNS_SERVICE_KEY, build_planned_routes,
-    render_scutil_publish_script, render_scutil_unpublish_script,
+    DnsPublishSpec, IPV4_LOCKDOWN_LO0_REJECT_ROUTES, IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES,
+    IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES, LOCAL_IPV4_BYPASS_CIDRS, LOCAL_IPV6_BYPASS_CIDRS,
+    MacOsSystemBackend, MockBackendLog, MockSystemBackend, PlannedRoute, PrivilegedSystemBackend,
+    RoutePlan, SPLIT_DEFAULT_ROUTES, SystemProxySpec, UTUN_IPV4_ADDR, UTUN_IPV4_NETMASK,
+    UTUN_IPV6_ADDR, UTUN_IPV6_PREFIX_LEN, VELUM_DNS_SERVICE_KEY, build_planned_routes,
+    networksetup_proxy_matches_endpoint, render_scutil_publish_script,
+    render_scutil_unpublish_script,
 };
 
 /// Default installed path of the hardened `velumd` engine binary (V001).

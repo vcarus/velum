@@ -316,6 +316,47 @@ impl DaemonState {
         enabled: bool,
     ) -> std::result::Result<(), EnhancedModeError> {
         let bound = self.bound_addrs().await;
+        if enabled {
+            if bound.http.is_none() && bound.socks5.is_none() {
+                return Err(EnhancedModeError::Internal(
+                    "cannot enable system proxy without an active local HTTP or SOCKS5 listener"
+                        .to_owned(),
+                ));
+            }
+            // Verify pre-flight loopback TCP reachability on every advertised local listener
+            // before publishing macOS `SCDynamicStore` proxy keys so applications are never pointed
+            // at a dead or unbound port (V007).
+            for addr in [bound.http, bound.socks5].into_iter().flatten() {
+                let probe_ip = if addr.ip().is_unspecified() {
+                    if addr.is_ipv4() {
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    } else {
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                    }
+                } else {
+                    addr.ip()
+                };
+                let probe_target = std::net::SocketAddr::new(probe_ip, addr.port());
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    tokio::net::TcpStream::connect(probe_target),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => drop(stream),
+                    Ok(Err(err)) => {
+                        return Err(EnhancedModeError::Internal(format!(
+                            "local proxy listener {probe_target} failed pre-flight connect check: {err}"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(EnhancedModeError::Internal(format!(
+                            "local proxy listener {probe_target} timed out during pre-flight connect check"
+                        )));
+                    }
+                }
+            }
+        }
         let (mut skip_hosts, exclude_simple) = {
             let guard = self
                 .active_profile
@@ -401,6 +442,12 @@ impl DaemonState {
         let mut enhanced_guard = self.enhanced_session.lock().await;
         if let Some(session) = enhanced_guard.as_mut() {
             let utun = session.utun_name.clone();
+            let excluded = session.snapshot.tun_excluded_routes.clone();
+            session
+                .helper_client
+                .set_routes(utun.clone(), ipv6_vif, enabled, include_local, excluded)
+                .await
+                .map_err(|err| EnhancedModeError::Internal(err.to_string()))?;
             session
                 .helper_client
                 .arm_pf(enabled, include_local, ipv6_vif, Some(utun))
@@ -540,13 +587,61 @@ impl DaemonState {
             .unwrap_or_else(|p| p.into_inner())
             .profile
             .clone();
-        let system_proxy_enabled = self
-            .telemetry
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .system_proxy_enabled;
+        let (system_proxy_enabled, in_captive_bypass) = {
+            let tel = self.telemetry.read().unwrap_or_else(|p| p.into_inner());
+            (
+                tel.system_proxy_enabled,
+                matches!(
+                    tel.lockdown_state,
+                    LockdownState::CaptivePortalBypass { .. }
+                ),
+            )
+        };
 
-        // 2. Close pooled Tier-1/Tier-2 DoQ sessions bound to the old physical interface while
+        // 2. Refresh Enhanced Mode physical bypass routes and dynamically discovered VM bridge /
+        // coprocessor `pf` interfaces when an Enhanced Mode session is active (for example after
+        // early-boot Wi-Fi association or when OrbStack/VMware attaches a new `bridge*`/`vmnet*`).
+        {
+            let mut enhanced_guard = self.enhanced_session.lock().await;
+            if let Some(session) = enhanced_guard.as_mut() {
+                let utun = session.utun_name.clone();
+                let snap = session.snapshot.clone();
+                if let Err(err) = session
+                    .helper_client
+                    .set_routes(
+                        utun.clone(),
+                        snap.ipv6_vif,
+                        session.vif_lockdown,
+                        snap.include_local_networks,
+                        snap.tun_excluded_routes,
+                    )
+                    .await
+                {
+                    warn!(
+                        error = %err,
+                        "failed to refresh Enhanced Mode routes after host network transition"
+                    );
+                }
+                if !in_captive_bypass
+                    && let Err(err) = session
+                        .helper_client
+                        .arm_pf(
+                            session.vif_lockdown,
+                            snap.include_local_networks,
+                            snap.ipv6_vif,
+                            Some(utun),
+                        )
+                        .await
+                {
+                    warn!(
+                        error = %err,
+                        "failed to refresh pf anchor interfaces after host network transition"
+                    );
+                }
+            }
+        }
+
+        // 3. Close pooled Tier-1/Tier-2 DoQ sessions bound to the old physical interface while
         // preserving active Fake-IP allocations and still-valid upstream DNS TTL entries.
         dns_engine.notify_network_changed().await;
 

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use velum_platform_apple::{LockdownModeState, MAX_CAPTIVE_BYPASS_SECS, ValidatedIfName};
 
 use crate::pf::PfRuleMode;
-use crate::system::PlannedRoute;
+use crate::system::{PlannedRoute, SystemProxySpec};
 
 /// Default root-owned `0600` crash-recovery state file persisted by `velum-helper` (V001).
 pub const DEFAULT_STATE_FILE: &str = "/var/db/velum/lockdown-state.json";
@@ -165,6 +165,10 @@ pub struct PersistedLockdownState {
     /// Routes installed by Velum so boot/crash recovery and emergency disarm can remove them.
     #[serde(default)]
     pub installed_routes: Vec<PlannedRoute>,
+    /// System proxy endpoint owned by Velum so teardown only clears proxy services still pointing
+    /// at Velum's listener rather than clobbering third-party proxy tools (V007).
+    #[serde(default)]
+    pub owned_system_proxy: Option<SystemProxySpec>,
     /// Last write timestamp in UNIX seconds.
     pub updated_unix_secs: u64,
 }
@@ -183,6 +187,7 @@ pub struct HelperLockdownMachine {
     engine_connected: bool,
     pf_token: Option<String>,
     installed_routes: Vec<PlannedRoute>,
+    owned_system_proxy: Option<SystemProxySpec>,
 }
 
 impl Default for HelperLockdownMachine {
@@ -203,6 +208,7 @@ impl HelperLockdownMachine {
             engine_connected: false,
             pf_token: None,
             installed_routes: Vec::new(),
+            owned_system_proxy: None,
         }
     }
 
@@ -229,6 +235,7 @@ impl HelperLockdownMachine {
                 engine_connected: false,
                 pf_token: saved.pf_token,
                 installed_routes: saved.installed_routes,
+                owned_system_proxy: saved.owned_system_proxy,
             };
             let effects = TransitionEffects {
                 pf_effect: PfEffect::Apply(PfRuleMode::LockdownHold),
@@ -241,9 +248,11 @@ impl HelperLockdownMachine {
         }
 
         // If the previous process crashed while fail-open, held a stale `pfctl -E` token, or left
-        // persisted routes behind, disarm cleanly at boot and normalize persisted state.
+        // persisted routes or owned system proxy behind, disarm cleanly at boot and normalize
+        // persisted state.
         let had_pf = saved.pf_token.is_some() || saved.mode.pf_anchor_loaded();
         let had_routes = !saved.installed_routes.is_empty();
+        let had_proxy = saved.owned_system_proxy.is_some();
         let machine = Self {
             mode: HelperMode::Disarmed,
             active_utun: None,
@@ -252,8 +261,9 @@ impl HelperLockdownMachine {
             engine_connected: false,
             pf_token: saved.pf_token,
             installed_routes: saved.installed_routes,
+            owned_system_proxy: saved.owned_system_proxy,
         };
-        let effects = if had_pf || had_routes {
+        let effects = if had_pf || had_routes || had_proxy {
             TransitionEffects {
                 pf_effect: if had_pf {
                     PfEffect::Disable
@@ -330,6 +340,17 @@ impl HelperLockdownMachine {
         self.installed_routes = routes;
     }
 
+    /// Returns the currently persisted system proxy endpoint owned by Velum, if any (V007).
+    #[must_use]
+    pub fn owned_system_proxy(&self) -> Option<&SystemProxySpec> {
+        self.owned_system_proxy.as_ref()
+    }
+
+    /// Updates the persisted system proxy endpoint owned by Velum (V007).
+    pub fn set_owned_system_proxy(&mut self, spec: Option<SystemProxySpec>) {
+        self.owned_system_proxy = spec;
+    }
+
     /// Converts internal machine state into the public IPC [`LockdownModeState`] schema.
     #[must_use]
     pub fn to_ipc_state(&self, now_unix_secs: u64) -> LockdownModeState {
@@ -362,6 +383,7 @@ impl HelperLockdownMachine {
             ipv6_vif: self.ipv6_vif,
             pf_token: self.pf_token.clone(),
             installed_routes: self.installed_routes.clone(),
+            owned_system_proxy: self.owned_system_proxy.clone(),
             updated_unix_secs: now_unix_secs,
         }
     }

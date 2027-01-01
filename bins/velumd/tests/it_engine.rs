@@ -1189,6 +1189,10 @@ impl PrivilegedSystemBackend for TestDatagramHelperBackend {
         self.inner.unpublish_dns()
     }
 
+    fn discover_dynamic_pf_interfaces(&self) -> (Vec<String>, Vec<String>) {
+        self.inner.discover_dynamic_pf_interfaces()
+    }
+
     fn apply_pf_anchor(
         &self,
         ruleset: &str,

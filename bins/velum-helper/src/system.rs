@@ -13,12 +13,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
-use velum_platform_apple::{ValidatedIfName, detect_primary_physical_interface};
+use velum_platform_apple::{
+    ValidatedIfName, detect_apple_coprocessor_interfaces, detect_local_vm_bridge_interfaces,
+    detect_primary_physical_interface,
+};
 use velum_utun_ffi::{MAX_UTUN_MTU, MIN_UTUN_MTU};
 
 use crate::pf::{
     PF_ANCHOR_NAME, ensure_anchor_in_main_ruleset, extract_pf_filter_rules,
-    parse_pfctl_enable_token,
+    parse_pfctl_enable_token, pf_reference_token_is_live,
 };
 
 /// IPv4 address assigned to Velum's `utun` interface (`198.18.0.1/15`, V001).
@@ -44,16 +47,61 @@ pub const LOCAL_IPV4_BYPASS_CIDRS: &[&str] = &[
     "169.254.0.0/16",
 ];
 
-/// IPv6 link-local and ULA prefixes excluded from `utun` when `include-local-networks = false`.
-pub const LOCAL_IPV6_BYPASS_CIDRS: &[&str] = &["fe80::/10", "fc00::/7"];
+/// IPv6 ULA prefix excluded from `utun` when `include-local-networks = false` (XNU already
+/// installs per-interface scoped `fe80::%<if>/64` link-local routes automatically, so unscoped
+/// `fe80::/10` must never be pointed at `en0`).
+pub const LOCAL_IPV6_BYPASS_CIDRS: &[&str] = &["fc00::/7"];
 
-/// Velum's four split-default route prefixes (`(is_ipv6, cidr)`) owned exclusively by Velum.
+/// Velum's four split-default route prefixes (`(is_ipv6, cidr)`) used in fail-open mode and as
+/// IPv6 `lo0` `RTF_REJECT` backstops.
 pub const SPLIT_DEFAULT_ROUTES: &[(bool, &str)] = &[
     (false, "0.0.0.0/1"),
     (false, "128.0.0.0/1"),
     (true, "::/1"),
     (true, "8000::/1"),
 ];
+
+/// Eight `lo0` `RTF_REJECT` IPv4 blackhole prefixes covering `1.0.0.0..=255.255.255.255` under
+/// `vif-lockdown = true`. Shadowed by `+1-bit` [`IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES`] while `utun`
+/// is up, and exposed in 0 us inside XNU `exit1()` the instant `velumd` dies (V007).
+pub const IPV4_LOCKDOWN_LO0_REJECT_ROUTES: &[&str] = &[
+    "1.0.0.0/8",
+    "2.0.0.0/7",
+    "4.0.0.0/6",
+    "8.0.0.0/5",
+    "16.0.0.0/4",
+    "32.0.0.0/3",
+    "64.0.0.0/2",
+    "128.0.0.0/1",
+];
+
+/// Seventeen `+1-bit` `utun` IPv4 shadow prefixes partitioning `0.0.0.0/0` so every public IPv4
+/// destination outranks [`IPV4_LOCKDOWN_LO0_REJECT_ROUTES`] while `velumd`'s `utun` is alive
+/// (V007).
+pub const IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES: &[&str] = &[
+    "0.0.0.0/8",
+    "1.0.0.0/9",
+    "1.128.0.0/9",
+    "2.0.0.0/8",
+    "3.0.0.0/8",
+    "4.0.0.0/7",
+    "6.0.0.0/7",
+    "8.0.0.0/6",
+    "12.0.0.0/6",
+    "16.0.0.0/5",
+    "24.0.0.0/5",
+    "32.0.0.0/4",
+    "48.0.0.0/4",
+    "64.0.0.0/3",
+    "96.0.0.0/3",
+    "128.0.0.0/2",
+    "192.0.0.0/2",
+];
+
+/// Four `+1-bit` `utun` IPv6 `/2` shadow prefixes partitioning `::/0` when both `ipv6-vif = true`
+/// and `vif-lockdown = true`, outranking `::/1` and `8000::/1` `lo0` `RTF_REJECT` backstops while
+/// `utun` is up (V007).
+pub const IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES: &[&str] = &["::/2", "4000::/2", "8000::/2", "c000::/2"];
 
 /// Validated routing plan installed onto `utun` and `lo0` (V001).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +172,75 @@ pub struct PlannedRoute {
     pub reject: bool,
 }
 
-/// Computes the exact list of BSD route entries for `plan` (V001).
+fn parse_v4_cidr_bits(cidr: &str) -> Option<(u32, u8)> {
+    let (ip_str, prefix_str) = cidr.split_once('/')?;
+    let ip: Ipv4Addr = ip_str.parse().ok()?;
+    let prefix: u8 = prefix_str.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    };
+    Some((u32::from(ip) & mask, prefix))
+}
+
+fn parse_v6_cidr_bits(cidr: &str) -> Option<(u128, u8)> {
+    let (ip_str, prefix_str) = cidr.split_once('/')?;
+    let ip: Ipv6Addr = ip_str.parse().ok()?;
+    let prefix: u8 = prefix_str.parse().ok()?;
+    if prefix > 128 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(prefix))
+    };
+    Some((u128::from(ip) & mask, prefix))
+}
+
+fn v4_cidr_contains(outer: &str, inner: &str) -> bool {
+    let (Some((outer_net, outer_len)), Some((inner_net, inner_len))) =
+        (parse_v4_cidr_bits(outer), parse_v4_cidr_bits(inner))
+    else {
+        return false;
+    };
+    if outer_len > inner_len {
+        return false;
+    }
+    let outer_mask = if outer_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(outer_len))
+    };
+    (inner_net & outer_mask) == outer_net
+}
+
+fn v6_cidr_contains(outer: &str, inner: &str) -> bool {
+    let (Some((outer_net, outer_len)), Some((inner_net, inner_len))) =
+        (parse_v6_cidr_bits(outer), parse_v6_cidr_bits(inner))
+    else {
+        return false;
+    };
+    if outer_len > inner_len {
+        return false;
+    }
+    let outer_mask = if outer_len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(outer_len))
+    };
+    (inner_net & outer_mask) == outer_net
+}
+
+/// Computes the exact list of BSD route entries for `plan` (V001, V007).
+///
+/// Under `vif_lockdown = true`, `utun` shadow prefixes are emitted ahead of `lo0` `RTF_REJECT`
+/// backstops so forward installation covers every block before arming `RTF_REJECT` and reverse
+/// teardown removes `RTF_REJECT` before uncovering `utun`.
 #[must_use]
 pub fn build_planned_routes(
     plan: &RoutePlan,
@@ -133,31 +249,86 @@ pub fn build_planned_routes(
     let mut routes = Vec::new();
     let utun = plan.utun_name.as_str();
 
-    // Split IPv4 default route captures all unicast IPv4 into `utun` without replacing the host's
-    // underlying default route entry.
-    for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
-        routes.push(PlannedRoute {
-            is_ipv6: false,
-            cidr: cidr.to_owned(),
-            target_interface: utun.to_owned(),
-            reject: false,
-        });
+    if plan.vif_lockdown {
+        for &shadow in IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES {
+            let target = match physical_interface {
+                Some(phys_if)
+                    if plan
+                        .excluded_v4
+                        .iter()
+                        .any(|excl| v4_cidr_contains(excl, shadow)) =>
+                {
+                    phys_if
+                }
+                _ => utun,
+            };
+            routes.push(PlannedRoute {
+                is_ipv6: false,
+                cidr: shadow.to_owned(),
+                target_interface: target.to_owned(),
+                reject: false,
+            });
+        }
+        for &blackhole in IPV4_LOCKDOWN_LO0_REJECT_ROUTES {
+            routes.push(PlannedRoute {
+                is_ipv6: false,
+                cidr: blackhole.to_owned(),
+                target_interface: "lo0".to_owned(),
+                reject: true,
+            });
+        }
+    } else {
+        for cidr in ["0.0.0.0/1", "128.0.0.0/1"] {
+            routes.push(PlannedRoute {
+                is_ipv6: false,
+                cidr: cidr.to_owned(),
+                target_interface: utun.to_owned(),
+                reject: false,
+            });
+        }
     }
 
-    // Dual-stack IPv6 routes to `utun` when `ipv6_vif = true`, or installs kernel `lo0`
-    // `RTF_REJECT` routes (`::/1` and `8000::/1`) when `ipv6_vif = false` (survives `velumd`
-    // death with 0-us `EHOSTUNREACH`, V001).
-    for cidr in ["::/1", "8000::/1"] {
-        routes.push(PlannedRoute {
-            is_ipv6: true,
-            cidr: cidr.to_owned(),
-            target_interface: if plan.ipv6_vif {
-                utun.to_owned()
-            } else {
-                "lo0".to_owned()
-            },
-            reject: !plan.ipv6_vif,
-        });
+    if plan.ipv6_vif && plan.vif_lockdown {
+        for &shadow6 in IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES {
+            let target = match physical_interface {
+                Some(phys_if)
+                    if plan
+                        .excluded_v6
+                        .iter()
+                        .any(|excl| v6_cidr_contains(excl, shadow6)) =>
+                {
+                    phys_if
+                }
+                _ => utun,
+            };
+            routes.push(PlannedRoute {
+                is_ipv6: true,
+                cidr: shadow6.to_owned(),
+                target_interface: target.to_owned(),
+                reject: false,
+            });
+        }
+        for cidr in ["::/1", "8000::/1"] {
+            routes.push(PlannedRoute {
+                is_ipv6: true,
+                cidr: cidr.to_owned(),
+                target_interface: "lo0".to_owned(),
+                reject: true,
+            });
+        }
+    } else {
+        for cidr in ["::/1", "8000::/1"] {
+            routes.push(PlannedRoute {
+                is_ipv6: true,
+                cidr: cidr.to_owned(),
+                target_interface: if plan.ipv6_vif {
+                    utun.to_owned()
+                } else {
+                    "lo0".to_owned()
+                },
+                reject: !plan.ipv6_vif,
+            });
+        }
     }
 
     if let Some(phys_if) = physical_interface {
@@ -394,6 +565,12 @@ pub trait PrivilegedSystemBackend: Send + Sync {
     /// Removes temporary `SCDynamicStore` keys published by Velum.
     fn unpublish_dns(&self) -> Result<()>;
 
+    /// Returns sorted, validated host `(apple_coprocessor_ifaces, local_vm_bridge_ifaces)` to
+    /// merge dynamically into `com.velum` Rules 1 and 6 on each `pf` apply (V007).
+    fn discover_dynamic_pf_interfaces(&self) -> (Vec<String>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
+
     /// Ensures `pf` is enabled (`-E`), registers `anchor "com.velum"` ahead of `com.apple/*`
     /// without clobbering existing anchors, loads `ruleset` into `com.velum`, and returns the
     /// active `pfctl -E` reference token.
@@ -415,6 +592,41 @@ pub trait PrivilegedSystemBackend: Send + Sync {
 
     /// Disables macOS system HTTP and SOCKS5 proxy settings configured by Velum.
     fn clear_system_proxy(&self) -> Result<()>;
+
+    /// Seeds the backend's owned system proxy endpoint from persisted crash-recovery state at
+    /// startup so `clear_system_proxy` only clears services still pointing at Velum (V007).
+    fn restore_owned_system_proxy(&self, _spec: Option<SystemProxySpec>) {}
+}
+
+/// Returns `true` when `networksetup -getwebproxy` / `-getsecurewebproxy` /
+/// `-getsocksfirewallproxy` output indicates the proxy is currently enabled (`Enabled: Yes`) and
+/// points to `(expected_host, expected_port)` (V007).
+#[must_use]
+pub fn networksetup_proxy_matches_endpoint(
+    output: &str,
+    expected_host: &str,
+    expected_port: u16,
+) -> bool {
+    let mut enabled = false;
+    let mut server: Option<&str> = None;
+    let mut port: Option<u16> = None;
+    for line in output.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("Enabled") {
+            enabled = val.eq_ignore_ascii_case("Yes") || val == "1";
+        } else if key.eq_ignore_ascii_case("Server") {
+            server = Some(val);
+        } else if key.eq_ignore_ascii_case("Port") {
+            port = val.parse::<u16>().ok();
+        }
+    }
+    enabled
+        && server.is_some_and(|s| s.eq_ignore_ascii_case(expected_host))
+        && port == Some(expected_port)
 }
 
 /// Production root macOS backend invoking `/sbin/ifconfig`, `/sbin/route`, `/usr/sbin/scutil`,
@@ -423,6 +635,7 @@ pub trait PrivilegedSystemBackend: Send + Sync {
 pub struct MacOsSystemBackend {
     installed_routes: Mutex<Vec<PlannedRoute>>,
     proxy_services: Mutex<Vec<String>>,
+    owned_system_proxy: Mutex<Option<SystemProxySpec>>,
     physical_v4_gateway: Mutex<Option<(String, Ipv4Addr)>>,
 }
 
@@ -539,6 +752,10 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
         if let Some(ref phys_if) = physical {
             let _ = self.capture_physical_v4_gateway(phys_if);
         }
+        // Install the physical NIC's `RTF_IFSCOPE` default route BEFORE directing host traffic
+        // into `utun` so `_velum`'s `IP_BOUND_IF` outbound sockets never see a transient
+        // `ENETUNREACH` window during tunnel bring-up (V007).
+        self.ensure_physical_scoped_default_route();
         let planned = build_planned_routes(plan, physical.as_deref());
         let mut installed = Vec::with_capacity(planned.len());
 
@@ -552,13 +769,18 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
             args.push(&entry.target_interface);
             match run_checked("/sbin/route", &args, None) {
                 Ok(_) => installed.push(entry),
-                Err(err) if is_split_default_route(&entry) => {
-                    // Only Velum's four split-default prefixes may be updated in place via `change`.
-                    let mut change_args = args;
-                    change_args[1] = "change";
-                    run_checked("/sbin/route", &change_args, None).with_context(|| {
+                Err(err) if is_velum_owned_global_route(&entry) => {
+                    // Delete and re-add Velum's owned global/shadow/reject prefixes because BSD
+                    // `route change` ORs `rtm_flags` without clearing `RTF_REJECT` when switching
+                    // a prefix such as `128.0.0.0/1` or `::/1` between `lo0 -reject` and `utun`.
+                    let _ = run_checked(
+                        "/sbin/route",
+                        &["-n", "delete", family, "-net", &entry.cidr],
+                        None,
+                    );
+                    run_checked("/sbin/route", &args, None).with_context(|| {
                         format!(
-                            "failed to install or update split-default route {} -> {} (initial add error: {err})",
+                            "failed to replace Velum route {} -> {} (initial add error: {err})",
                             entry.cidr, entry.target_interface
                         )
                     })?;
@@ -591,11 +813,47 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
             installed_count = installed.len(),
             "installed utun route plan"
         );
-        let mut guard = self
-            .installed_routes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = installed;
+        let stale_previous: Vec<PlannedRoute> = {
+            let mut guard = self
+                .installed_routes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = std::mem::replace(&mut *guard, installed.clone());
+            prev.into_iter()
+                .filter(|old| {
+                    !installed
+                        .iter()
+                        .any(|cur| cur.is_ipv6 == old.is_ipv6 && cur.cidr == old.cidr)
+                })
+                .collect()
+        };
+        // Remove prefixes from the prior plan that are no longer part of the new plan (for
+        // example when toggling live between 17+8 lockdown shadow routes and 2 fail-open routes)
+        // in reverse order so `lo0 -reject` backstops clear before uncovering `utun`.
+        for old in stale_previous.into_iter().rev() {
+            let family = if old.is_ipv6 { "-inet6" } else { "-inet" };
+            if old.target_interface.is_empty() {
+                let _ = run_checked(
+                    "/sbin/route",
+                    &["-n", "delete", family, "-net", &old.cidr],
+                    None,
+                );
+            } else {
+                let _ = run_checked(
+                    "/sbin/route",
+                    &[
+                        "-n",
+                        "delete",
+                        family,
+                        "-net",
+                        &old.cidr,
+                        "-ifp",
+                        &old.target_interface,
+                    ],
+                    None,
+                );
+            }
+        }
         self.ensure_physical_scoped_default_route();
         Ok(())
     }
@@ -609,8 +867,30 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
             std::mem::take(&mut *guard)
         };
         if routes.is_empty() {
-            // Even when persisted route state is empty, run best-effort cleanup of Velum's four
-            // split-default prefixes so orphaned routes never strand host networking (V001).
+            // Even when persisted route state is empty, sweep all Velum split-default, `lo0`
+            // `RTF_REJECT` backstop, and `utun` shadow prefixes so orphaned routes never strand
+            // host networking (V001, V007).
+            for &cidr in IPV4_LOCKDOWN_LO0_REJECT_ROUTES {
+                let _ = run_checked(
+                    "/sbin/route",
+                    &["-n", "delete", "-inet", "-net", cidr, "-ifp", "lo0"],
+                    None,
+                );
+            }
+            for &cidr in IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES {
+                let _ = run_checked(
+                    "/sbin/route",
+                    &["-n", "delete", "-inet", "-net", cidr],
+                    None,
+                );
+            }
+            for &cidr in IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES {
+                let _ = run_checked(
+                    "/sbin/route",
+                    &["-n", "delete", "-inet6", "-net", cidr],
+                    None,
+                );
+            }
             for &(is_ipv6, cidr) in SPLIT_DEFAULT_ROUTES {
                 let family = if is_ipv6 { "-inet6" } else { "-inet" };
                 let args = ["-n", "delete", family, "-net", cidr];
@@ -626,12 +906,35 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
         }
         for entry in routes.into_iter().rev() {
             let family = if entry.is_ipv6 { "-inet6" } else { "-inet" };
-            let args = ["-n", "delete", family, "-net", entry.cidr.as_str()];
-            if let Err(err) = run_checked("/sbin/route", &args, None) {
+            let res = if entry.target_interface.is_empty() {
+                run_checked(
+                    "/sbin/route",
+                    &["-n", "delete", family, "-net", entry.cidr.as_str()],
+                    None,
+                )
+            } else {
+                // Verify `-ifp <target_interface>` in the live kernel routing table so teardown
+                // never removes a prefix subsequently claimed by another VPN or physical NIC (V007).
+                run_checked(
+                    "/sbin/route",
+                    &[
+                        "-n",
+                        "delete",
+                        family,
+                        "-net",
+                        entry.cidr.as_str(),
+                        "-ifp",
+                        entry.target_interface.as_str(),
+                    ],
+                    None,
+                )
+            };
+            if let Err(err) = res {
                 debug!(
                     cidr = %entry.cidr,
+                    target = %entry.target_interface,
                     error = %err,
-                    "ignoring missing route during clear_routes"
+                    "ignoring missing or reassigned route during clear_routes"
                 );
             }
         }
@@ -673,13 +976,37 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
         Ok(())
     }
 
+    fn discover_dynamic_pf_interfaces(&self) -> (Vec<String>, Vec<String>) {
+        (
+            detect_apple_coprocessor_interfaces(),
+            detect_local_vm_bridge_interfaces(),
+        )
+    }
+
     fn apply_pf_anchor(
         &self,
         ruleset: &str,
         existing_token: Option<&str>,
     ) -> Result<Option<String>> {
-        let token = match existing_token {
-            Some(tok) => Some(tok.to_owned()),
+        let verified_existing = existing_token.and_then(|tok| {
+            let Ok((refs_stdout, _)) =
+                run_checked_split("/sbin/pfctl", &["-s", "References"], None)
+            else {
+                return None;
+            };
+            if pf_reference_token_is_live(&refs_stdout, tok) {
+                Some(tok.to_owned())
+            } else {
+                info!(
+                    stale_token = tok,
+                    "persisted pfctl -E token is no longer present in kernel; acquiring fresh token"
+                );
+                None
+            }
+        });
+
+        let token = match verified_existing {
+            Some(tok) => Some(tok),
             None => {
                 let enable_out = run_checked("/sbin/pfctl", &["-E"], None)?;
                 let parsed = parse_pfctl_enable_token(&enable_out);
@@ -724,7 +1051,15 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
         let _ = run_checked("/sbin/pfctl", &["-a", PF_ANCHOR_NAME, "-F", "all"], None)?;
         if let Some(tok) = token {
             if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                let _ = run_checked("/sbin/pfctl", &["-X", tok], None)?;
+                if let Err(err) = run_checked("/sbin/pfctl", &["-X", tok], None) {
+                    // Kernel PF reference tokens vanish across macOS reboots or external `pfctl -d`
+                    // resets; once `com.velum` is flushed, never fail disarm on a stale token.
+                    warn!(
+                        token = tok,
+                        error = %err,
+                        "ignoring stale or invalid pfctl -X token after flushing com.velum anchor"
+                    );
+                }
             } else {
                 warn!(token = tok, "skipping malformed pfctl -X token");
             }
@@ -798,47 +1133,105 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
                 let _ = run_checked("/usr/sbin/networksetup", &args, None)?;
             }
         }
-        let mut guard = self
-            .proxy_services
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = services;
+        {
+            let mut guard = self
+                .proxy_services
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = services;
+        }
+        {
+            let mut owned = self
+                .owned_system_proxy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *owned = Some(spec.clone());
+        }
         Ok(())
     }
 
     fn clear_system_proxy(&self) -> Result<()> {
+        let owned = {
+            let mut guard = self
+                .owned_system_proxy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
         let services = {
             let mut guard = self
                 .proxy_services
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.is_empty() {
+            let tracked = std::mem::take(&mut *guard);
+            let Some(ref spec) = owned else {
+                // Velum does not own any active system proxy configuration; return immediately
+                // without spawning `networksetup` or clobbering third-party proxy settings (V007).
+                return Ok(());
+            };
+            let _ = spec;
+            if tracked.is_empty() {
                 if !macos_any_system_proxy_enabled() {
                     return Ok(());
                 }
                 list_macos_network_services().unwrap_or_default()
             } else {
-                std::mem::take(&mut *guard)
+                tracked
             }
         };
+        let Some(spec) = owned else {
+            return Ok(());
+        };
+
         for svc in services {
-            let _ = run_checked(
-                "/usr/sbin/networksetup",
-                &["-setwebproxystate", &svc, "off"],
-                None,
-            );
-            let _ = run_checked(
-                "/usr/sbin/networksetup",
-                &["-setsecurewebproxystate", &svc, "off"],
-                None,
-            );
-            let _ = run_checked(
-                "/usr/sbin/networksetup",
-                &["-setsocksfirewallproxystate", &svc, "off"],
-                None,
-            );
+            if let Some(http_port) = spec.http_port {
+                if let Ok((web_out, _)) =
+                    run_checked_split("/usr/sbin/networksetup", &["-getwebproxy", &svc], None)
+                    && networksetup_proxy_matches_endpoint(&web_out, &spec.bind_host, http_port)
+                {
+                    let _ = run_checked(
+                        "/usr/sbin/networksetup",
+                        &["-setwebproxystate", &svc, "off"],
+                        None,
+                    );
+                }
+                if let Ok((sec_out, _)) = run_checked_split(
+                    "/usr/sbin/networksetup",
+                    &["-getsecurewebproxy", &svc],
+                    None,
+                ) && networksetup_proxy_matches_endpoint(&sec_out, &spec.bind_host, http_port)
+                {
+                    let _ = run_checked(
+                        "/usr/sbin/networksetup",
+                        &["-setsecurewebproxystate", &svc, "off"],
+                        None,
+                    );
+                }
+            }
+            if let Some(socks_port) = spec.socks_port
+                && let Ok((socks_out, _)) = run_checked_split(
+                    "/usr/sbin/networksetup",
+                    &["-getsocksfirewallproxy", &svc],
+                    None,
+                )
+                && networksetup_proxy_matches_endpoint(&socks_out, &spec.bind_host, socks_port)
+            {
+                let _ = run_checked(
+                    "/usr/sbin/networksetup",
+                    &["-setsocksfirewallproxystate", &svc, "off"],
+                    None,
+                );
+            }
         }
         Ok(())
+    }
+
+    fn restore_owned_system_proxy(&self, spec: Option<SystemProxySpec>) {
+        let mut guard = self
+            .owned_system_proxy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = spec;
     }
 }
 
@@ -852,10 +1245,19 @@ fn macos_any_system_proxy_enabled() -> bool {
     })
 }
 
-fn is_split_default_route(entry: &PlannedRoute) -> bool {
-    SPLIT_DEFAULT_ROUTES
+fn is_velum_owned_global_route(entry: &PlannedRoute) -> bool {
+    if SPLIT_DEFAULT_ROUTES
         .iter()
         .any(|&(is_ipv6, cidr)| entry.is_ipv6 == is_ipv6 && entry.cidr == cidr)
+    {
+        return true;
+    }
+    if !entry.is_ipv6 {
+        IPV4_LOCKDOWN_LO0_REJECT_ROUTES.contains(&entry.cidr.as_str())
+            || IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES.contains(&entry.cidr.as_str())
+    } else {
+        IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES.contains(&entry.cidr.as_str())
+    }
 }
 
 /// Clears any stale `SCDynamicStore` `IPv4`/`IPv6` service keys and orphaned `198.18.0.1`,
@@ -1086,6 +1488,8 @@ pub struct MockBackendLog {
     pub clear_system_proxy_count: usize,
     /// Peer ends of mock `utun` socketpairs so tests can verify `SCM_RIGHTS` I/O end to end.
     pub utun_peer_ends: Vec<(ValidatedIfName, StdUnixStream)>,
+    /// Optional dynamic `(coprocessors, vm_bridges)` injected into `discover_dynamic_pf_interfaces`.
+    pub dynamic_pf_interfaces: (Vec<String>, Vec<String>),
 }
 
 /// Deterministic, host-safe mock implementation of [`PrivilegedSystemBackend`] for unprivileged
@@ -1121,6 +1525,16 @@ impl MockSystemBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(&guard)
+    }
+
+    /// Configures mock dynamic `(apple_coprocessors, local_vm_bridges)` returned to `velum-helper`
+    /// during `pf` anchor rendering in tests (V007).
+    pub fn set_dynamic_pf_interfaces(&self, coprocessors: Vec<String>, vm_bridges: Vec<String>) {
+        let mut guard = self
+            .log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.dynamic_pf_interfaces = (coprocessors, vm_bridges);
     }
 
     /// Takes the peer end of the most recently created mock `utun` socketpair for I/O verification.
@@ -1228,6 +1642,14 @@ impl PrivilegedSystemBackend for MockSystemBackend {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.unpublish_dns_count += 1;
         Ok(())
+    }
+
+    fn discover_dynamic_pf_interfaces(&self) -> (Vec<String>, Vec<String>) {
+        self.log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dynamic_pf_interfaces
+            .clone()
     }
 
     fn apply_pf_anchor(

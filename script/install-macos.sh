@@ -383,13 +383,29 @@ cmd_uninstall() {
     echo "[2/3] Stopping LaunchDaemons and clearing temporary network state..."
     /bin/launchctl bootout "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
     /bin/launchctl bootout "system/${HELPER_LABEL}" >/dev/null 2>&1 || true
+    /bin/launchctl disable "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
+    /bin/launchctl disable "system/${HELPER_LABEL}" >/dev/null 2>&1 || true
     /sbin/pfctl -a com.velum -F all >/dev/null 2>&1 || true
+    if [[ -f /etc/pf.conf ]]; then
+        /sbin/pfctl -R -f /etc/pf.conf >/dev/null 2>&1 || true
+    fi
+    for blk in 1.0.0.0/8 2.0.0.0/7 4.0.0.0/6 8.0.0.0/5 16.0.0.0/4 32.0.0.0/3 64.0.0.0/2 128.0.0.0/1; do
+        /sbin/route -n delete -inet -net "${blk}" -ifp lo0 >/dev/null 2>&1 || true
+    done
+    for cidr in 0.0.0.0/1 128.0.0.0/1 0.0.0.0/8 1.0.0.0/9 1.128.0.0/9 2.0.0.0/8 3.0.0.0/8 4.0.0.0/7 6.0.0.0/7 8.0.0.0/6 12.0.0.0/6 16.0.0.0/5 24.0.0.0/5 32.0.0.0/4 48.0.0.0/4 64.0.0.0/3 96.0.0.0/3 128.0.0.0/2 192.0.0.0/2; do
+        /sbin/route -n delete -inet -net "${cidr}" >/dev/null 2>&1 || true
+    done
+    for cidr6 in ::/1 8000::/1 ::/2 4000::/2 8000::/2 c000::/2; do
+        /sbin/route -n delete -inet6 -net "${cidr6}" >/dev/null 2>&1 || true
+    done
     /usr/sbin/scutil <<'SC' >/dev/null 2>&1 || true
 remove State:/Network/Service/com.velum.dns/DNS
 remove State:/Network/Service/com.velum.dns/IPv4
 remove State:/Network/Service/com.velum.dns/IPv6
 quit
 SC
+    /bin/rm -rf "${RUN_DIR}"
+    /bin/rm -f "${LOCKDOWN_STATE_DIR}/lockdown-state.json"
 
     echo "[3/3] Removing LaunchDaemon plists and installed binaries..."
     /bin/rm -f \

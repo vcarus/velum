@@ -23,7 +23,7 @@ use velum_platform_apple::{
     recv_frame_with_optional_fd, send_frame_with_optional_fd, verify_unix_peer,
 };
 
-use crate::pf::{PfAnchorParams, render_pf_anchor_rules, validate_pf_user};
+use crate::pf::{PfAnchorParams, render_pf_anchor_rules_with_interfaces, validate_pf_user};
 use crate::state::{
     DEFAULT_STATE_FILE, HelperLockdownMachine, MachineEvent, PfEffect, TransitionEffects,
     current_unix_secs, load_persisted_state, save_persisted_state,
@@ -121,16 +121,26 @@ impl HelperCore {
         match effects.pf_effect {
             PfEffect::NoChange => {}
             PfEffect::Apply(rule_mode) => {
-                let ruleset = render_pf_anchor_rules(&PfAnchorParams {
-                    mode: rule_mode,
-                    velum_user: &self.config.velum_user,
-                    include_local_networks: guard.machine.include_local_networks(),
-                    ipv6_vif: guard.machine.ipv6_vif(),
-                    utun_name: guard.machine.active_utun(),
-                });
+                let velum_user = self.config.velum_user.clone();
+                let include_local_networks = guard.machine.include_local_networks();
+                let ipv6_vif = guard.machine.ipv6_vif();
+                let utun_name = guard.machine.active_utun().cloned();
                 let existing_token = guard.machine.pf_token().map(str::to_owned);
                 let backend = Arc::clone(&self.backend);
                 let new_token = tokio::task::spawn_blocking(move || {
+                    let (extra_coprocessors, extra_vm_bridges) =
+                        backend.discover_dynamic_pf_interfaces();
+                    let ruleset = render_pf_anchor_rules_with_interfaces(
+                        &PfAnchorParams {
+                            mode: rule_mode,
+                            velum_user: &velum_user,
+                            include_local_networks,
+                            ipv6_vif,
+                            utun_name: utun_name.as_ref(),
+                        },
+                        &extra_coprocessors,
+                        &extra_vm_bridges,
+                    );
                     backend.apply_pf_anchor(&ruleset, existing_token.as_deref())
                 })
                 .await
@@ -163,6 +173,7 @@ impl HelperCore {
             .await
             .context("teardown_network_stack task panicked")?;
             guard.machine.set_installed_routes(Vec::new());
+            guard.machine.set_owned_system_proxy(None);
         }
 
         if effects.flush_non_velum_states {
@@ -605,13 +616,26 @@ impl HelperCore {
                         None,
                     );
                 }
-                let guard = self.state.lock().await;
+                let mut guard = self.state.lock().await;
                 if let Err(resp) = ensure_active_session(&guard, session_id) {
                     return (resp, None);
                 }
                 let backend = Arc::clone(&self.backend);
+                let persisted_spec = spec.clone();
                 match tokio::task::spawn_blocking(move || backend.set_system_proxy(&spec)).await {
-                    Ok(Ok(())) => (EngineHelperResponse::Ok, None),
+                    Ok(Ok(())) => {
+                        guard.machine.set_owned_system_proxy(Some(persisted_spec));
+                        let snapshot = guard.machine.to_persisted(current_unix_secs());
+                        let state_path = self.config.state_file.clone();
+                        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                            save_persisted_state(&state_path, &snapshot)
+                        })
+                        .await
+                        {
+                            warn!(error = %err, "failed to persist owned_system_proxy state");
+                        }
+                        (EngineHelperResponse::Ok, None)
+                    }
                     Ok(Err(err)) => (
                         EngineHelperResponse::Error {
                             message: format!("SetSystemProxy failed: {err:#}"),
@@ -627,13 +651,25 @@ impl HelperCore {
                 }
             }
             EngineHelperRequest::ClearSystemProxy => {
-                let guard = self.state.lock().await;
+                let mut guard = self.state.lock().await;
                 if let Err(resp) = ensure_active_session(&guard, session_id) {
                     return (resp, None);
                 }
                 let backend = Arc::clone(&self.backend);
                 match tokio::task::spawn_blocking(move || backend.clear_system_proxy()).await {
-                    Ok(Ok(())) => (EngineHelperResponse::Ok, None),
+                    Ok(Ok(())) => {
+                        guard.machine.set_owned_system_proxy(None);
+                        let snapshot = guard.machine.to_persisted(current_unix_secs());
+                        let state_path = self.config.state_file.clone();
+                        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                            save_persisted_state(&state_path, &snapshot)
+                        })
+                        .await
+                        {
+                            warn!(error = %err, "failed to persist cleared owned_system_proxy state");
+                        }
+                        (EngineHelperResponse::Ok, None)
+                    }
                     Ok(Err(err)) => (
                         EngineHelperResponse::Error {
                             message: format!("ClearSystemProxy failed: {err:#}"),
@@ -817,10 +853,13 @@ impl HelperDaemon {
         }
 
         let persisted = load_persisted_state(&config.state_file)?;
-        if let Some(saved) = persisted.as_ref()
-            && !saved.installed_routes.is_empty()
-        {
-            backend.restore_installed_routes(saved.installed_routes.clone());
+        if let Some(saved) = persisted.as_ref() {
+            if !saved.installed_routes.is_empty() {
+                backend.restore_installed_routes(saved.installed_routes.clone());
+            }
+            if saved.owned_system_proxy.is_some() {
+                backend.restore_owned_system_proxy(saved.owned_system_proxy.clone());
+            }
         }
         let (machine, boot_effects) = HelperLockdownMachine::recover_from_persisted(persisted);
 

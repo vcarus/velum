@@ -13,7 +13,8 @@ use crate::{
     HELPER_ADMIN_SOCKET, HELPER_ENGINE_SOCKET, HelperAdminClient, HelperEngineClient,
     HelperIpcError, LockdownModeState, MAX_CAPTIVE_BYPASS_SECS, MAX_HELPER_MTU, MIN_HELPER_MTU,
     PeerAuthError, PeerAuthPolicy, PhysicalInterfaceMonitor, PrimaryInterface, ValidatedIfName,
-    VerifiedPeer, is_virtual_or_tunnel_interface, recv_frame_with_optional_fd,
+    VerifiedPeer, is_apple_coprocessor_ifname, is_apple_ibridge_ipv6, is_local_vm_bridge_ifname,
+    is_virtual_or_tunnel_interface, recv_frame_with_optional_fd, select_primary_physical_candidate,
     send_frame_with_optional_fd, verify_cdhash_constant_time, verify_unix_peer,
 };
 #[cfg(target_os = "macos")]
@@ -23,7 +24,7 @@ use crate::{detect_primary_physical_interface, lookup_local_socket_process, udp_
 fn virtual_and_tunnel_interface_filter_blocks_non_physical_names() {
     for blocked in [
         "lo0", "utun0", "utun4", "tun0", "tap1", "gif0", "stf0", "awdl0", "llw0", "anpi0",
-        "bridge0", "vmenet0", "UTUN7",
+        "bridge0", "vmenet0", "vmnet1", "vmnet8", "vnic0", "UTUN7",
     ] {
         assert!(
             is_virtual_or_tunnel_interface(blocked),
@@ -1660,4 +1661,104 @@ fn pcb_process_cache_coalesces_bursts_refreshes_on_miss_and_bounds_pid_cache() {
         assert!(handle.join().expect("thread join").is_some());
     }
     assert_eq!(concurrent_fetches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn apple_ibridge_t2_and_link_local_only_interfaces_are_excluded_from_primary_selection() {
+    use std::num::NonZeroU32;
+
+    let t2_host: Ipv6Addr = "fe80::aede:48ff:fe00:1122".parse().unwrap();
+    let t2_scoped: Ipv6Addr = "fe80:4::aede:48ff:fe00:1122".parse().unwrap();
+    let t2_peer: Ipv6Addr = "fe80::aede:48ff:fe33:4455".parse().unwrap();
+    let wifi_ll: Ipv6Addr = "fe80::1865:a105:61ac:b307".parse().unwrap();
+    let global_v6: Ipv6Addr = "2001:db8::42".parse().unwrap();
+
+    assert!(is_apple_ibridge_ipv6(t2_host));
+    assert!(is_apple_ibridge_ipv6(t2_scoped));
+    assert!(is_apple_ibridge_ipv6(t2_peer));
+    assert!(!is_apple_ibridge_ipv6(wifi_ll));
+    assert!(!is_apple_ibridge_ipv6(global_v6));
+
+    let en5_t2 = PrimaryInterface {
+        name: "en5".to_owned(),
+        index: NonZeroU32::new(4).unwrap(),
+        ipv4: None,
+        ipv6: Some(t2_host),
+    };
+    let en1_ll_only = PrimaryInterface {
+        name: "en1".to_owned(),
+        index: NonZeroU32::new(7).unwrap(),
+        ipv4: None,
+        ipv6: Some(wifi_ll),
+    };
+
+    // Early boot / offline T2 Mac before Wi-Fi associates must return None rather than en5.
+    assert_eq!(
+        select_primary_physical_candidate(vec![en5_t2.clone(), en1_ll_only.clone()], Some("en5")),
+        None
+    );
+
+    // Even if en5 carried an unexpected IPv4 address alongside its AC:DE:48 iBridge IPv6, it must
+    // still be excluded.
+    let en5_with_v4 = PrimaryInterface {
+        ipv4: Some(Ipv4Addr::new(169, 254, 1, 2)),
+        ..en5_t2.clone()
+    };
+    assert_eq!(
+        select_primary_physical_candidate(vec![en5_with_v4], None),
+        None
+    );
+
+    // Once Wi-Fi en0 acquires a routable IPv4 (or global IPv6), en0 is selected cleanly.
+    let en0_wifi = PrimaryInterface {
+        name: "en0".to_owned(),
+        index: NonZeroU32::new(6).unwrap(),
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 11)),
+        ipv6: Some(wifi_ll),
+    };
+    assert_eq!(
+        select_primary_physical_candidate(
+            vec![en5_t2, en1_ll_only, en0_wifi.clone()],
+            Some("utun0")
+        ),
+        Some(en0_wifi)
+    );
+}
+
+#[test]
+fn dynamic_coprocessor_and_vm_bridge_validators_reject_bridge0_and_injection() {
+    for valid_anpi in ["anpi0", "anpi1", "anpi8", "anpi12"] {
+        assert!(is_apple_coprocessor_ifname(valid_anpi), "{valid_anpi}");
+    }
+    for bad_anpi in ["", "anpi", "anpi01", "ANPI0", "en0", "anpi0\npass all"] {
+        assert!(!is_apple_coprocessor_ifname(bad_anpi), "{bad_anpi}");
+    }
+
+    for valid_vm in [
+        "bridge1",
+        "bridge100",
+        "bridge108",
+        "vmenet0",
+        "vmenet12",
+        "vmnet1",
+        "vmnet8",
+        "vmnet15",
+        "vnic0",
+        "vnic3",
+    ] {
+        assert!(is_local_vm_bridge_ifname(valid_vm), "{valid_vm}");
+    }
+    for bad_vm in [
+        "",
+        "bridge0",
+        "bridge00",
+        "bridge01",
+        "BRIDGE100",
+        "en0",
+        "utun0",
+        "vmnet8; pass all",
+        "vnic0\n",
+    ] {
+        assert!(!is_local_vm_bridge_ifname(bad_vm), "{bad_vm}");
+    }
 }
