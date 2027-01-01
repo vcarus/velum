@@ -21,6 +21,7 @@ public final class VelumStore {
     public var rawProfileText: String = ""
     public var rawProfileDirty: Bool = false
     public var externalResources: [ExternalResourceStatus] = []
+    public var modules: [ModuleView] = []
     public var telegramLinks: TelegramLinksResponse?
     public var surgeImportPreview: SurgeImportPreview?
     public var dryRunResult: DryRunRuleResult?
@@ -482,6 +483,7 @@ public final class VelumStore {
                 await refreshOverview()
                 await refreshPolicies()
                 await refreshExternalResources(name: nil, fetchRemote: false)
+                await refreshModules()
                 await refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
             case let .error(code, message):
                 lastError = "Failed to switch profile (\(code.rawValue)): \(message)"
@@ -529,7 +531,34 @@ public final class VelumStore {
         await refreshCompiledProfile()
         await refreshRawProfile(force: !rawProfileDirty)
         await refreshExternalResources(fetchRemote: false)
+        await refreshModules()
         await refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
+    }
+
+    public func refreshModules() async {
+        do {
+            let response = try await controlTransport.send(.listModules)
+            switch response {
+            case let .modules(list):
+                modules = list
+            case let .error(code, message):
+                lastError = "Failed to load modules (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func setModuleEnabled(id: String, enabled: Bool) async {
+        isBusy = true
+        defer { isBusy = false }
+        await performControlMutation(.setModuleEnabled(id: id, enabled: enabled))
+        await refreshModules()
+        await refreshCompiledProfile()
+        await refreshPolicies()
+        await refreshOverview()
     }
 
     public func refreshCompiledProfile() async {

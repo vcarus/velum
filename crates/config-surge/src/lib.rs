@@ -27,9 +27,10 @@ pub use import::{
 pub use model::{
     BautaDatapath, BautaProxyConfig, BlockQuicMode, BuiltInPolicy, DEFAULT_TEST_TIMEOUT_SECS,
     GeneralConfig, HostEntry, HostValue, IpVersionPref, MODULE_OVERLAY_CST_INDEX,
-    MasqueProxyConfig, MlDsaAlgorithm, NamedProxy, ParsedRuleLine, ProxyConfig, ProxyGroupConfig,
-    ProxyGroupKind, RuleExpr, RuleKind, RuleOptions, ShadowsocksCipher, ShadowsocksProxyConfig,
-    UdpUnsupportedBehaviour, VelumProfile, expand_inline_group_members, matches_policy_filter,
+    MasqueProxyConfig, MlDsaAlgorithm, NamedProxy, ParsedRuleLine, ProxyBlockQuic, ProxyConfig,
+    ProxyGroupConfig, ProxyGroupKind, RuleExpr, RuleKind, RuleOptions, ShadowsocksCipher,
+    ShadowsocksProxyConfig, UdpUnsupportedBehaviour, VelumProfile,
+    compute_policy_priority_multiplier, expand_inline_group_members, matches_policy_filter,
     proxy_underlying_name,
 };
 pub use mtproto::{MtProtoSecret, MtProtoSecretMode, tg_proxy_links};

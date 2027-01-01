@@ -1077,3 +1077,87 @@ FINAL,DIRECT
     };
     assert_eq!(d_comment.action, RuleAction::Policy("PROXY".to_owned()));
 }
+
+#[test]
+fn rule_hit_counters_and_explain_evaluation_trace_skipped_reasons_and_sources() {
+    let rules_text = "\
+IN-PORT,1089,PROXY
+PROCESS-NAME,safari,DIRECT
+IP-CIDR,192.0.2.0/24,DIRECT,no-resolve
+DOMAIN,hit.example.com,PROXY
+FINAL,DIRECT
+";
+    let (rules, warnings) =
+        crate::parse_rules_text(rules_text, &RuleResources::new()).expect("parse");
+    let sources = vec![
+        crate::RuleSource::Temp,
+        crate::RuleSource::Profile,
+        crate::RuleSource::Module(Arc::from("lan-bypass")),
+        crate::RuleSource::Profile,
+        crate::RuleSource::Profile,
+    ];
+    let snap = RouterSnapshot::new_with_sources(rules, sources, Arc::new(EmptyGeoAsn), warnings);
+
+    // Explain evaluation traces notable skipped rules without mutating hit counters.
+    let meta = domain_meta("hit.example.com", 443);
+    let trace = snap.explain_evaluation(&meta, Some(6152), None, false);
+    assert_eq!(trace.winning_source, crate::RuleSource::Profile);
+    assert_eq!(
+        trace.decision.action,
+        RuleAction::Policy("PROXY".to_owned())
+    );
+    assert_eq!(trace.skipped.len(), 3);
+    assert!(trace.skipped[0].reason.contains("IN-PORT"));
+    assert!(trace.skipped[1].reason.contains("PROCESS-NAME"));
+    assert!(trace.skipped[2].reason.contains("no-resolve"));
+    assert_eq!(trace.skipped[0].source, crate::RuleSource::Temp);
+    assert_eq!(
+        trace.skipped[2].source,
+        crate::RuleSource::Module(Arc::from("lan-bypass"))
+    );
+    assert!(snap.rule_hit_counts().iter().all(|s| s.hits == 0));
+
+    // Real evaluations increment per-rule hit counts and reset_hit_counts zeroes them.
+    let _ = snap.evaluate_phase1(&meta, Some(6152));
+    let _ = snap.evaluate_phase1(&meta, Some(1089));
+    let stats = snap.rule_hit_counts();
+    assert_eq!(stats[0].hits, 1);
+    assert_eq!(stats[3].hits, 1);
+
+    snap.reset_hit_counts();
+    assert!(snap.rule_hit_counts().iter().all(|s| s.hits == 0));
+
+    // [M2] Readonly evaluation does NOT increment hit counters, and `explain_evaluation` with
+    // `tier2_dns_failed = true` short-circuits to `FINAL,...,dns-failed`.
+    let _ = snap.evaluate_phase1_readonly(&meta, Some(6152));
+    assert!(snap.rule_hit_counts().iter().all(|s| s.hits == 0));
+
+    let dns_fail_rules = "\
+IP-CIDR,203.0.113.0/24,DIRECT
+DOMAIN,after-ip.example.com,REJECT
+FINAL,PROXY,dns-failed
+";
+    let dns_fail_snap = RouterSnapshot::from_rules_text(
+        dns_fail_rules,
+        &RuleResources::new(),
+        Arc::new(EmptyGeoAsn),
+    )
+    .expect("dns-failed snap");
+    let fail_trace = dns_fail_snap.explain_evaluation(
+        &domain_meta("after-ip.example.com", 443),
+        None,
+        None,
+        true,
+    );
+    assert_eq!(
+        fail_trace.decision.action,
+        RuleAction::Policy("PROXY".to_owned())
+    );
+    assert!(
+        fail_trace
+            .decision
+            .attribution
+            .rule_summary
+            .contains("dns-failed")
+    );
+}

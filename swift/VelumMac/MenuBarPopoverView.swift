@@ -52,14 +52,9 @@ public struct MenuBarPopoverView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.white)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("LockdownHold Active")
-                            .font(.caption.bold())
-                            .foregroundStyle(.white)
-                        Text("velumd offline; egress blocked by pf")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.9))
-                    }
+                    Text("Traffic Locked")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
                     Spacer()
                     Button("Unlock") {
                         Task { await store.emergencyDisarmViaHelper() }
@@ -73,13 +68,29 @@ public struct MenuBarPopoverView: View {
                 .background(Color.red, in: RoundedRectangle(cornerRadius: 8))
             }
 
+            if let reloadErr = store.overview?.lastReloadError, !reloadErr.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("Reload Failed:")
+                        .font(.caption.weight(.semibold))
+                    Text(reloadErr)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(6)
+                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             if case let .captivePortalBypass(remaining) = store.effectiveLockdownState {
                 HStack {
-                    Label("Captive Bypass: \(remaining)s left", systemImage: "wifi.exclamationmark")
+                    Label("Wi-Fi Bypass (\(remaining)s)", systemImage: "wifi.exclamationmark")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.orange)
                     Spacer()
-                    Button("Re-Arm") {
+                    Button("End") {
                         Task { await store.setLockdown(true) }
                     }
                     .buttonStyle(.bordered)
@@ -113,17 +124,24 @@ public struct MenuBarPopoverView: View {
                 .controlSize(.small)
             }
 
-            HStack {
+            if store.overview?.enhancedModeEnabled == true && !isCaptiveBypassActive {
                 Button {
                     Task { await store.triggerCaptiveBypass(durationSecs: 300) }
                 } label: {
-                    Label("5-min Wi-Fi Login Bypass", systemImage: "wifi")
+                    Label("Wi-Fi Login Bypass", systemImage: "wifi")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
         }
+    }
+
+    private var isCaptiveBypassActive: Bool {
+        if case .captivePortalBypass = store.effectiveLockdownState {
+            return true
+        }
+        return false
     }
 
     private var liveTelemetryStrip: some View {
@@ -145,12 +163,14 @@ public struct MenuBarPopoverView: View {
             .frame(height: 44)
 
             HStack(spacing: 10) {
-                Text("TCP \(ov?.activeTcpFlows ?? 0) | UDP \(ov?.activeUdpFlows ?? 0)")
+                Text("TCP \(ov?.activeTcpFlows ?? 0) · UDP \(ov?.activeUdpFlows ?? 0)")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Spacer()
                 if let iface = ov?.primaryInterface {
-                    CapabilityChip(iface, tint: .indigo)
+                    Text(iface)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -208,12 +228,11 @@ public struct MenuBarPopoverView: View {
             if isExpanded {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        CapabilityChip(
-                            group.kind.surgeValue.uppercased(),
-                            tint: group.kind == .smart ? .purple : .blue
-                        )
+                        Text(group.kind.surgeValue.uppercased())
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Re-test Latency") {
+                        Button("Test") {
                             Task { _ = await store.testGroupLatency(group: group.name, udp: false) }
                         }
                         .buttonStyle(.bordered)
@@ -240,7 +259,10 @@ public struct MenuBarPopoverView: View {
                                     .font(.caption)
                                     .lineLimit(1)
                                 if let via = member.underlyingProxy {
-                                    CapabilityChip("via \(via)", tint: .indigo)
+                                    Text("via \(via)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
                                 Spacer()
                                 RttPillView(rttMs: member.tcpRttMs)

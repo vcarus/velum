@@ -28,9 +28,6 @@ public struct LogsDashboardView: View {
 
     private var toolbar: some View {
         HStack(spacing: 10) {
-            Text("Logs")
-                .font(.title2.bold())
-
             Picker(
                 "Level",
                 selection: Binding(
@@ -48,7 +45,7 @@ public struct LogsDashboardView: View {
             }
             .frame(maxWidth: 140)
 
-            TextField("Subsystem prefix (e.g. dns)", text: $store.logSubsystemFilter)
+            TextField("Subsystem (e.g. dns)", text: $store.logSubsystemFilter)
                 .frame(maxWidth: 200)
                 .onSubmit {
                     Task { await store.refreshLogs(reset: true) }
@@ -72,7 +69,7 @@ public struct LogsDashboardView: View {
                     }
                 }
             } label: {
-                Label("Export Redacted Diagnostics Bundle", systemImage: "square.and.arrow.up")
+                Label("Export Diagnostics…", systemImage: "square.and.arrow.up")
             }
             .buttonStyle(.borderedProminent)
         }
@@ -84,8 +81,7 @@ public struct LogsDashboardView: View {
             if store.logs.isEmpty {
                 ContentUnavailableView(
                     "No Log Entries",
-                    systemImage: "doc.plaintext",
-                    description: Text("Secret-redacted velumd log entries appear here.")
+                    systemImage: "doc.plaintext"
                 )
             } else {
                 List(store.logs.reversed()) { entry in
@@ -127,7 +123,7 @@ public struct LogsDashboardView: View {
                 Button("Close") { showExportSheet = false }
                     .buttonStyle(.borderedProminent)
             }
-            Text("Copied to clipboard. Credentials, keys, and subscription tokens are scrubbed by velumd.")
+            Text("Copied to clipboard.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             ScrollView {

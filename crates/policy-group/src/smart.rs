@@ -1,16 +1,52 @@
 //! Latency- and failure-aware `smart` policy group with `PreConnect` failover (V001, volto D170).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use tokio::task::JoinSet;
 use tracing::debug;
 use velum_core_types::{
     BoxFuture, DialError, OutboundDialer, ProxyDatagram, ProxyStream, TargetAddr,
 };
 
-use crate::GroupError;
+use crate::{GroupError, ProbeTarget, probe_tcp_http, probe_udp_dns_domain};
+
+/// Maximum backoff ceiling between consecutive failed background half-open recovery probes (`5 m`).
+const MAX_RECOVERY_PROBE_BACKOFF: Duration = Duration::from_secs(300);
+
+/// Lower bound for a `policy-priority` scoring multiplier.
+const MIN_PRIORITY_MULTIPLIER: f64 = 0.05;
+
+/// Upper bound for a `policy-priority` scoring multiplier.
+const MAX_PRIORITY_MULTIPLIER: f64 = 20.0;
+
+fn sanitize_priority(mult: f64) -> f64 {
+    if mult.is_finite() {
+        mult.clamp(MIN_PRIORITY_MULTIPLIER, MAX_PRIORITY_MULTIPLIER)
+    } else {
+        1.0
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecoveryProbeConfig {
+    target: ProbeTarget,
+    timeout: Duration,
+    stale_interval: Duration,
+}
+
+struct InFlightResetGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for InFlightResetGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
 
 /// Configuration knobs governing EWMA smoothing, incumbent stickiness, and failure backoff inside
 /// [`SmartGroup`].
@@ -75,7 +111,10 @@ pub struct MemberStats {
     pub ewma_rtt_ms: Option<f64>,
     /// Most recently observed round-trip time in milliseconds, if measured.
     pub last_rtt_ms: Option<u64>,
-    /// Effective ranking score combining EWMA RTT (or unknown baseline) with failure penalty.
+    /// Priority scoring multiplier configured via `policy-priority` (`1.0` default).
+    pub priority_multiplier: f64,
+    /// Effective ranking score combining EWMA RTT (or unknown baseline), failure penalty, and
+    /// `priority_multiplier`.
     pub effective_score_ms: f64,
     /// Number of consecutive dial or probe failures since the last success.
     pub consecutive_failures: u32,
@@ -87,25 +126,71 @@ pub struct MemberStats {
     pub total_failures: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct MemberTelemetry {
     ewma_rtt_ms: Option<f64>,
     last_rtt_ms: Option<u64>,
+    priority_multiplier: f64,
     consecutive_failures: u32,
     cooldown_until: Option<Instant>,
+    last_probe_at: Option<Instant>,
+    reprobe_failures: u32,
     total_successes: u64,
     total_failures: u64,
+}
+
+impl Default for MemberTelemetry {
+    fn default() -> Self {
+        Self {
+            ewma_rtt_ms: None,
+            last_rtt_ms: None,
+            priority_multiplier: 1.0,
+            consecutive_failures: 0,
+            cooldown_until: None,
+            last_probe_at: None,
+            reprobe_failures: 0,
+            total_successes: 0,
+            total_failures: 0,
+        }
+    }
 }
 
 impl MemberTelemetry {
     fn effective_score(&self, config: &SmartConfig) -> f64 {
         let base = self.ewma_rtt_ms.unwrap_or(config.unknown_rtt_ms);
         let penalty = f64::from(self.consecutive_failures) * config.failure_penalty_ms;
-        base + penalty
+        (base + penalty) * self.priority_multiplier
     }
 
     fn is_cooling(&self, now: Instant) -> bool {
         self.cooldown_until.is_some_and(|until| until > now)
+    }
+
+    fn reprobe_backoff(&self, config: &SmartConfig) -> Duration {
+        let shift = self.reprobe_failures.min(6);
+        let factor = 1u32 << shift;
+        config
+            .base_cooldown
+            .saturating_mul(factor)
+            .min(MAX_RECOVERY_PROBE_BACKOFF)
+    }
+
+    fn is_eligible_for_reprobe(&self, now: Instant, config: &SmartConfig, stale: Duration) -> bool {
+        if self.is_cooling(now) {
+            return false;
+        }
+        let needs_probe = self.consecutive_failures > 0
+            || self.ewma_rtt_ms.is_none()
+            || self
+                .last_probe_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= stale);
+        if !needs_probe {
+            return false;
+        }
+        match self.last_probe_at {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.reprobe_backoff(config),
+        }
     }
 
     fn record_rtt(&mut self, rtt: Duration, alpha: f64) {
@@ -118,7 +203,13 @@ impl MemberTelemetry {
         self.last_rtt_ms = Some(u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX));
         self.consecutive_failures = 0;
         self.cooldown_until = None;
+        self.reprobe_failures = 0;
         self.total_successes = self.total_successes.saturating_add(1);
+    }
+
+    fn record_probe_success(&mut self, rtt: Duration, now: Instant, alpha: f64) {
+        self.record_rtt(rtt, alpha);
+        self.last_probe_at = Some(now);
     }
 
     fn record_failure(&mut self, now: Instant, config: &SmartConfig) {
@@ -137,6 +228,12 @@ impl MemberTelemetry {
             Some(now + backoff)
         };
     }
+
+    fn record_probe_failure(&mut self, now: Instant, config: &SmartConfig) {
+        self.reprobe_failures = self.reprobe_failures.saturating_add(1);
+        self.last_probe_at = Some(now);
+        self.record_failure(now, config);
+    }
 }
 
 /// Exported per-member telemetry snapshot preserved across `SmartGroup` hot reloads.
@@ -146,10 +243,16 @@ pub struct SmartMemberState {
     pub ewma_rtt_ms: Option<f64>,
     /// Most recently observed RTT in milliseconds, if measured.
     pub last_rtt_ms: Option<u64>,
+    /// Configured `policy-priority` scoring multiplier.
+    pub priority_multiplier: f64,
     /// Consecutive failures recorded since the last success.
     pub consecutive_failures: u32,
     /// Active failure cooldown deadline, if cooling down.
     pub cooldown_until: Option<Instant>,
+    /// Timestamp of the last completed background or manual health probe.
+    pub last_probe_at: Option<Instant>,
+    /// Consecutive background recovery probe failures for exponential reprobe backoff.
+    pub reprobe_failures: u32,
     /// Total successful dials and probes recorded.
     pub total_successes: u64,
     /// Total failed dials and probes recorded.
@@ -178,8 +281,10 @@ struct SmartState {
 pub struct SmartGroup {
     name: Arc<str>,
     config: SmartConfig,
-    members: ArcSwap<Vec<Arc<dyn OutboundDialer>>>,
-    state: Mutex<SmartState>,
+    members: Arc<ArcSwap<Vec<Arc<dyn OutboundDialer>>>>,
+    state: Arc<Mutex<SmartState>>,
+    recovery_probe: Option<RecoveryProbeConfig>,
+    reprobe_in_flight: Arc<AtomicBool>,
 }
 
 impl SmartGroup {
@@ -203,12 +308,45 @@ impl SmartGroup {
         Ok(Self {
             name,
             config: config.sanitized(),
-            members: ArcSwap::from_pointee(members),
-            state: Mutex::new(SmartState {
+            members: Arc::new(ArcSwap::from_pointee(members)),
+            state: Arc::new(Mutex::new(SmartState {
                 incumbent,
                 telemetry,
-            }),
+            })),
+            recovery_probe: None,
+            reprobe_in_flight: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Configures per-member `policy-priority` scoring multipliers (clamped to `[0.05, 20.0]`).
+    #[must_use]
+    pub fn with_member_priorities(self, priorities: HashMap<String, f64>) -> Self {
+        {
+            let mut state = self.lock_state();
+            for (name, tel) in &mut state.telemetry {
+                if let Some(&mult) = priorities.get(name.as_ref()) {
+                    tel.priority_multiplier = sanitize_priority(mult);
+                }
+            }
+        }
+        self
+    }
+
+    /// Enables traffic-driven single-flight half-open recovery and staleness probing without any
+    /// idle background timers (V001).
+    #[must_use]
+    pub fn with_recovery_probe(
+        mut self,
+        target: ProbeTarget,
+        timeout: Duration,
+        stale_interval: Duration,
+    ) -> Self {
+        self.recovery_probe = Some(RecoveryProbeConfig {
+            target,
+            timeout: timeout.max(Duration::from_millis(50)),
+            stale_interval,
+        });
+        self
     }
 
     /// Returns the sanitized configuration governing this group.
@@ -288,8 +426,11 @@ impl SmartGroup {
                     SmartMemberState {
                         ewma_rtt_ms: tel.ewma_rtt_ms,
                         last_rtt_ms: tel.last_rtt_ms,
+                        priority_multiplier: tel.priority_multiplier,
                         consecutive_failures: tel.consecutive_failures,
                         cooldown_until: tel.cooldown_until,
+                        last_probe_at: tel.last_probe_at,
+                        reprobe_failures: tel.reprobe_failures,
                         total_successes: tel.total_successes,
                         total_failures: tel.total_failures,
                     },
@@ -311,6 +452,8 @@ impl SmartGroup {
                 tel.last_rtt_ms = prev.last_rtt_ms;
                 tel.consecutive_failures = prev.consecutive_failures;
                 tel.cooldown_until = prev.cooldown_until;
+                tel.last_probe_at = prev.last_probe_at;
+                tel.reprobe_failures = prev.reprobe_failures;
                 tel.total_successes = prev.total_successes;
                 tel.total_failures = prev.total_failures;
             }
@@ -325,9 +468,10 @@ impl SmartGroup {
     /// Records a measured handshake or probe RTT for `member_name` and clears any active failure
     /// streak or cooldown.
     pub fn record_probe_rtt(&self, member_name: &str, rtt: Duration) {
+        let now = Instant::now();
         let mut state = self.lock_state();
         if let Some(entry) = state.telemetry.get_mut(member_name) {
-            entry.record_rtt(rtt, self.config.ewma_alpha);
+            entry.record_probe_success(rtt, now, self.config.ewma_alpha);
         }
     }
 
@@ -354,6 +498,7 @@ impl SmartGroup {
                         name,
                         ewma_rtt_ms: t.ewma_rtt_ms,
                         last_rtt_ms: t.last_rtt_ms,
+                        priority_multiplier: t.priority_multiplier,
                         effective_score_ms: t.effective_score(&self.config),
                         consecutive_failures: t.consecutive_failures,
                         in_cooldown: t.is_cooling(now),
@@ -364,6 +509,7 @@ impl SmartGroup {
                         name,
                         ewma_rtt_ms: None,
                         last_rtt_ms: None,
+                        priority_multiplier: 1.0,
                         effective_score_ms: self.config.unknown_rtt_ms,
                         consecutive_failures: 0,
                         in_cooldown: false,
@@ -455,6 +601,122 @@ impl SmartGroup {
         }
     }
 
+    fn maybe_trigger_recovery_probe(&self) {
+        let Some(probe_cfg) = self.recovery_probe.as_ref() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let now = Instant::now();
+        let members = self.members.load();
+        let to_probe: Vec<Arc<dyn OutboundDialer>> = {
+            let state = self.lock_state();
+            let mut list: Vec<Arc<dyn OutboundDialer>> = Vec::new();
+            for m in members.iter() {
+                if let Some(tel) = state.telemetry.get(m.name())
+                    && tel.is_eligible_for_reprobe(now, &self.config, probe_cfg.stale_interval)
+                {
+                    list.push(Arc::clone(m));
+                }
+            }
+            if list.is_empty() {
+                return;
+            }
+            // Include the incumbent if its probe sample is stale so rankings stay balanced.
+            if let Some(inc) = state.incumbent.as_deref()
+                && !list.iter().any(|m| m.name() == inc)
+                && let Some(tel) = state.telemetry.get(inc)
+                && tel
+                    .last_probe_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= probe_cfg.stale_interval)
+                && let Some(inc_dialer) = members.iter().find(|m| m.name() == inc)
+            {
+                list.push(Arc::clone(inc_dialer));
+            }
+            list
+        };
+
+        if self
+            .reprobe_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let guard = InFlightResetGuard {
+            flag: Arc::clone(&self.reprobe_in_flight),
+        };
+        let state_arc = Arc::clone(&self.state);
+        let config = self.config;
+        let group_name = Arc::clone(&self.name);
+        let target = probe_cfg.target.clone();
+        let timeout = probe_cfg.timeout;
+
+        handle.spawn(async move {
+            let _reset_guard = guard;
+            let mut join_set = JoinSet::new();
+            for dialer in to_probe {
+                let probe_target = target.clone();
+                join_set.spawn(async move {
+                    let member_name: Arc<str> = Arc::from(dialer.name());
+                    let res = match &probe_target {
+                        ProbeTarget::TcpHttp { url } => {
+                            probe_tcp_http(dialer.as_ref(), url, timeout).await
+                        }
+                        ProbeTarget::UdpDns {
+                            target,
+                            query_domain,
+                        } => {
+                            probe_udp_dns_domain(
+                                dialer.as_ref(),
+                                target,
+                                query_domain.as_deref(),
+                                timeout,
+                            )
+                            .await
+                        }
+                    };
+                    (member_name, res)
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                let Ok((member_name, outcome)) = joined else {
+                    continue;
+                };
+                let finished_at = Instant::now();
+                let mut state = state_arc
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(entry) = state.telemetry.get_mut(member_name.as_ref()) else {
+                    continue;
+                };
+                match outcome {
+                    Ok(rtt) => {
+                        entry.record_probe_success(rtt, finished_at, config.ewma_alpha);
+                        debug!(
+                            group = %group_name,
+                            member = %member_name,
+                            rtt_ms = rtt.as_millis(),
+                            "smart group half-open recovery probe succeeded"
+                        );
+                    }
+                    Err(err) => {
+                        entry.record_probe_failure(finished_at, &config);
+                        debug!(
+                            group = %group_name,
+                            member = %member_name,
+                            error = %err,
+                            "smart group half-open recovery probe failed; backing off"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     fn lock_state(&self) -> std::sync::MutexGuard<'_, SmartState> {
         self.state
             .lock()
@@ -473,6 +735,7 @@ impl OutboundDialer for SmartGroup {
         early: &'a [u8],
     ) -> BoxFuture<'a, Result<Box<dyn ProxyStream>, DialError>> {
         Box::pin(async move {
+            self.maybe_trigger_recovery_probe();
             let candidates = self.rank_candidates();
             let mut last_err = None;
 
@@ -523,6 +786,7 @@ impl OutboundDialer for SmartGroup {
         target: &'a TargetAddr,
     ) -> BoxFuture<'a, Result<Box<dyn ProxyDatagram>, DialError>> {
         Box::pin(async move {
+            self.maybe_trigger_recovery_probe();
             let candidates = self.rank_candidates();
             let mut last_err = None;
 

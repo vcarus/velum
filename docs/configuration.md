@@ -23,7 +23,7 @@ The `[General]` section configures local inbound listeners, Enhanced Mode routin
 | `mtproto-ipv6` | boolean | inherits `ipv6` | Optional IPv6 toggle dedicated to the local Telegram MTProto inbound. |
 | `allow-wifi-access` | boolean | `false` | Permits LAN peers to connect to local inbound listeners when set to `true`. |
 | `ipv6` | boolean | `false` | Enables underlay IPv6 outbound resolution and connectivity. |
-| `ipv6-vif` | boolean | `false` | Assigns IPv6 Fake-IP (`fd00:198:18::/48`) and IPv6 routes (`::/1`, `8000::/1`) to the virtual `utun` interface. |
+| `ipv6-vif` | `always` / `auto` / `disable` (or boolean) | `false` | Assigns IPv6 Fake-IP (`fd00:198:18::/48`) and IPv6 routes (`::/1`, `8000::/1`) to the virtual `utun` interface (`auto` enables IPv6 VIF strictly when `ipv6 = true`). |
 | `vif-lockdown` | boolean | `true` | Enables fail-closed `pf` `com.velum` lockdown under Enhanced Mode. |
 | `include-all-networks` | boolean | `false` | Routes all system networks through the virtual interface. |
 | `include-local-networks` | boolean | `false` | Routes RFC 1918 and link-local prefixes through `utun` and omits `pf` rule 6 LAN bypass when `true`. |
@@ -37,10 +37,10 @@ The `[General]` section configures local inbound listeners, Enhanced Mode routin
 | `always-real-ip` | CSV of domain patterns | empty | Domains exempt from Fake-IP synthesis that receive real resolved IP addresses. |
 | `read-etc-hosts` | boolean | `false` | Loads local `/etc/hosts` entries into the DNS resolver when `true`. |
 | `use-local-host-item-for-proxy` | boolean | `false` | Applies `[Host]` overrides to proxied targets as well as `DIRECT` targets. |
-| `block-quic` | `off` / `on` / `all` | `off` | Blocks UDP/443 QUIC flows (`false`/`off`/`0` allows QUIC; `true`/`on`/`1`/`auto`/`all-proxy` blocks QUIC on proxied policies; `all` blocks QUIC on all policies including `DIRECT`). |
+| `block-quic` | `per-policy` / `adaptive` / `all-proxy` / `always-allow` / `all` | `adaptive` | Controls UDP/443 QUIC blocking (`adaptive` blocks initial proxied QUIC and permits retries if no TCP fallback occurs within 1 second; `per-policy` defers to each proxy's `block-quic=auto\|adaptive\|on\|off`; `all-proxy`/`on` blocks proxied QUIC; `always-allow`/`off` allows QUIC; `all` blocks all QUIC including `DIRECT`). |
 | `udp-policy-not-supported-behaviour` | `REJECT` / `DIRECT` | `REJECT` | Action when a UDP flow matches a policy without UDP relay support; defaults to `REJECT` and never silently falls back to `DIRECT`. |
 | `geoip-maxmind-url` | URL | none | Download URL for the MaxMind GeoLite2 Country MMDB database. |
-| `internet-test-url` | URL | none | HTTP URL used to verify direct Internet reachability. |
+| `internet-test-url` | URL | none | HTTP URL used to verify direct Internet reachability and to test the `DIRECT` policy. |
 | `proxy-test-url` | URL | none | HTTP URL used by `velumctl test-policy`, `velumctl test-group`, and `smart` TCP latency probes (daemon runtime fallback `http://cp.cloudflare.com/generate_204`). |
 | `proxy-test-udp` | `host:port`, `ip`, or `domain@server[:port]` | none | UDP DNS target used when probing UDP latency (`--udp`; daemon runtime fallback `1.1.1.1:53`). |
 | `test-timeout` | integer seconds (`> 0`) | `5` | Timeout in seconds for policy and group latency probes. |
@@ -128,6 +128,7 @@ backup-masque = masque, edge.example.com, 443, username=alice, password=REPLACE_
 |---|---|---|
 | `policy-path` | URL | External subscription URL providing additional proxy definitions (repeatable; redacted in logs and `Debug` output). |
 | `policy-regex-filter` | regex | Regular expression filtering imported members from `policy-path` and `include-all-proxies`. |
+| `policy-priority` | semicolon-separated `pattern:factor` pairs | Multiplies `smart` effective latency scores (`0.05..=20.0`) for matching member names (for example `"HK:0.8;JP:1.2"`). |
 | `include-all-proxies` | boolean (default `false`) | Includes all non-built-in `[Proxy]` entries (filtered by `policy-regex-filter` when set). |
 | `include-other-group` | CSV of group names | Includes members from one or more other defined proxy groups. |
 | `update-interval` | integer seconds (default `43200`) | Periodic conditional refresh interval for `policy-path` subscriptions. |

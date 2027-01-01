@@ -277,6 +277,28 @@ fn redact_key_values_and_headers(input: &str) -> String {
             continue;
         }
 
+        // Redact any embedded `http://` or `https://` URL path/query tokens (V001).
+        if (match_prefix_ci(input, i, "https://").is_some()
+            || match_prefix_ci(input, i, "http://").is_some())
+            && is_key_boundary(bytes, i)
+        {
+            let mut end = i;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b'"' | b'\'' | b',' | b';' | b')' | b']' | b'>')
+            {
+                end += 1;
+            }
+            let raw_url = &input[i..end];
+            if raw_url.ends_with("/[REDACTED]") {
+                out.push_str(raw_url);
+            } else {
+                out.push_str(&redact_url_token(raw_url));
+            }
+            i = end;
+            continue;
+        }
+
         // Redact `key = value` / `key=value` / `key: value` for sensitive key names.
         let mut matched_kv = false;
         if is_key_boundary(bytes, i) {

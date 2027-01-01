@@ -232,6 +232,63 @@ impl FakeIpPool {
         guard.lookup_slot(slot)
     }
 
+    /// Searches the Fake-IP LRU pool from most-recent to least-recent, returning up to `limit`
+    /// `(ipv4, domain)` pairs matching an exact IP query (`O(1)` via `extract_slot`, covering IPv4,
+    /// IPv6, IPv4-mapped, and NAT64 Fake-IPs) or a case-insensitive domain substring (or all
+    /// recent entries when `query` is `None` or empty).
+    #[must_use]
+    pub fn search_entries(&self, query: Option<&str>, limit: usize) -> Vec<(IpAddr, String)> {
+        let cap = limit.max(1);
+        let q_clean = query.map(str::trim).filter(|s| !s.is_empty());
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ip) = q_clean.and_then(|s| s.parse::<IpAddr>().ok()) {
+            return extract_slot(ip)
+                .and_then(|slot| {
+                    guard
+                        .slot_to_entry
+                        .get(&slot)
+                        .map(|e| vec![(IpAddr::V4(pair_from_slot(slot).v4), e.domain.to_string())])
+                })
+                .unwrap_or_default();
+        }
+        let q_lower = q_clean.map(str::to_ascii_lowercase);
+        let mut out = Vec::new();
+        let mut cursor = guard.head;
+        while let Some(slot) = cursor {
+            let Some(entry) = guard.slot_to_entry.get(&slot) else {
+                break;
+            };
+            // Domains inserted via `allocate` are already normalized lowercase.
+            let matched = q_lower
+                .as_deref()
+                .is_none_or(|sub| entry.domain.contains(sub));
+            if matched {
+                out.push((
+                    IpAddr::V4(pair_from_slot(slot).v4),
+                    entry.domain.to_string(),
+                ));
+                if out.len() >= cap {
+                    break;
+                }
+            }
+            cursor = entry.next;
+        }
+        out
+    }
+
+    /// Clears every entry from the Fake-IP pool and resets slot allocation, returning the number
+    /// of evicted mappings.
+    pub fn clear(&self) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = guard.slot_to_entry.len();
+        guard.domain_to_slot.clear();
+        guard.slot_to_entry.clear();
+        guard.head = None;
+        guard.tail = None;
+        guard.next_fresh_slot = FAKE_IP_SLOT_MIN;
+        count
+    }
+
     /// Returns the number of domains currently stored in the pool.
     #[must_use]
     pub fn len(&self) -> usize {

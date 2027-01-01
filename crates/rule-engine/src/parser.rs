@@ -770,7 +770,7 @@ fn filter_and_strip_platform_tag(raw_line: &str) -> Option<String> {
                 .unwrap_or(rest.len());
             let token = &rest[..token_end];
             let target_matches = if token.eq_ignore_ascii_case("#!macos-only") {
-                Some(cfg!(target_os = "macos"))
+                Some(!cfg!(any(target_os = "ios", target_os = "tvos")))
             } else if token.eq_ignore_ascii_case("#!ios-only") {
                 Some(cfg!(target_os = "ios"))
             } else if token.eq_ignore_ascii_case("#!tvos-only") {

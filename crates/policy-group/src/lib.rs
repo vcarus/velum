@@ -16,7 +16,7 @@ pub use error::{GroupError, ProbeError};
 pub use probe::{DEFAULT_UDP_PROBE_DOMAIN, probe_tcp_http, probe_udp_dns, probe_udp_dns_domain};
 pub use registry::{
     GroupProbeReport, GroupSnapshot, GroupSpec, MemberProbeOutcome, MemberScoreSnapshot,
-    PolicyNode, PolicyRegistry, ProbeTarget,
+    PolicyNode, PolicyRegistry, PriorityMultiplierFn, ProbeTarget,
 };
 pub use select::{SelectGroup, SelectionPersistence};
 pub use smart::{MemberStats, SmartConfig, SmartGroup, SmartGroupState, SmartMemberState};

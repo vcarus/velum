@@ -14,7 +14,10 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{Phase1Result, RouterEngine, RouterSnapshot};
+pub use engine::{
+    Phase1Result, RouterEngine, RouterSnapshot, RuleExplainStep, RuleExplainTrace, RuleHitStat,
+    RuleSource,
+};
 pub use mmdb::{EmptyGeoAsn, GeoAsnLookup, MaxMindGeoAsn, MmdbReader, StaticGeoAsnMap};
 pub use parser::{
     MAX_RULE_NESTING_DEPTH, ParsedRuleLine, RuleResources, builtin_rule_set_text, parse_domain_set,

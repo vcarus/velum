@@ -20,7 +20,7 @@ pub const DEFAULT_TEST_TIMEOUT_SECS: u64 = 5;
 pub const MODULE_OVERLAY_CST_INDEX: usize = 0xFFFF_FFFF;
 
 /// Compiled semantic representation of a Velum Surge-grammar profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VelumProfile {
     /// Parsed `[General]` section settings.
     pub general: GeneralConfig,
@@ -96,6 +96,22 @@ pub fn expand_inline_group_members(
         }
     }
     members
+}
+
+/// Computes the effective `smart` priority multiplier for `member_name` from `policy-priority`
+/// `(pattern, multiplier)` rules, multiplying all matching factors and clamping to `[0.05, 20.0]`.
+#[must_use]
+pub fn compute_policy_priority_multiplier(member_name: &str, rules: &[(String, f64)]) -> f64 {
+    let mut factor = 1.0f64;
+    for (pattern, mult) in rules {
+        if mult.is_finite()
+            && (0.05..=20.0).contains(mult)
+            && matches_policy_filter(member_name, pattern)
+        {
+            factor *= *mult;
+        }
+    }
+    factor.clamp(0.05, 20.0)
 }
 
 /// Evaluates a Surge `policy-regex-filter` pattern against `candidate` without an external regex
@@ -272,16 +288,33 @@ fn eval_filter_tokens(
     }
 }
 
-/// QUIC blocking policy controlled by `[General]` `block-quic`.
+/// QUIC blocking policy controlled by `[General]` `block-quic` (Surge 6.13.1 parity, V001).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlockQuicMode {
-    /// Allow QUIC UDP/443 traffic (`false` / `off`).
-    #[default]
+    /// Allow QUIC UDP/443 traffic (`always-allow` / `off` / `false`).
     Off,
-    /// Block QUIC on proxied policies (`true` / `on` / `auto` / `all-proxy`).
+    /// Defer to each proxy's `block-quic` option (`per-policy`, defaulting to `Adaptive`).
+    PerPolicy,
+    /// Block QUIC initially on proxied flows and allow if the client does not fall back to TCP
+    /// within 1 second (`adaptive`, Surge 6.13.1 default).
+    #[default]
+    Adaptive,
+    /// Block QUIC on all proxied policies while allowing `DIRECT` (`all-proxy` / `on` / `true`).
     On,
-    /// Block QUIC across all policies including `DIRECT` (`all`).
+    /// Block QUIC across all policies including `DIRECT` (`all` / `always`).
     All,
+}
+
+/// Per-proxy QUIC blocking override configured via `[Proxy] ..., block-quic=...` (Surge 6.13.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProxyBlockQuic {
+    /// Adaptive 1-second TCP-fallback detection (`auto` / `adaptive`, default).
+    #[default]
+    Adaptive,
+    /// Always block QUIC through this proxy (`on` / `true` / `all-proxy`).
+    On,
+    /// Always allow QUIC through this proxy (`off` / `false` / `always-allow`).
+    Off,
 }
 
 /// Fallback behaviour when a UDP flow matches a policy that does not support UDP.
@@ -392,7 +425,7 @@ impl Default for GeneralConfig {
             always_real_ip: Vec::new(),
             read_etc_hosts: false,
             use_local_host_item_for_proxy: false,
-            block_quic: BlockQuicMode::Off,
+            block_quic: BlockQuicMode::Adaptive,
             udp_policy_not_supported_behaviour: UdpUnsupportedBehaviour::Reject,
             geoip_maxmind_url: None,
             internet_test_url: None,
@@ -560,6 +593,9 @@ pub struct BautaProxyConfig {
     pub datapath: BautaDatapath,
     /// IP version preference (`ip-version`).
     pub ip_version: IpVersionPref,
+    /// Per-proxy QUIC blocking override (`block-quic = auto | adaptive | on | off`).
+    #[serde(default)]
+    pub block_quic: ProxyBlockQuic,
     /// Optional chained upstream policy name (`underlying-proxy`).
     pub underlying_proxy: Option<String>,
 }
@@ -589,6 +625,7 @@ impl fmt::Debug for BautaProxyConfig {
             .field("initial_rtt_ms", &self.initial_rtt_ms)
             .field("datapath", &self.datapath)
             .field("ip_version", &self.ip_version)
+            .field("block_quic", &self.block_quic)
             .field("underlying_proxy", &self.underlying_proxy)
             .finish()
     }
@@ -620,6 +657,9 @@ pub struct MasqueProxyConfig {
     pub ech_config: Option<String>,
     /// IP version preference (`ip-version`).
     pub ip_version: IpVersionPref,
+    /// Per-proxy QUIC blocking override (`block-quic = auto | adaptive | on | off`).
+    #[serde(default)]
+    pub block_quic: ProxyBlockQuic,
     /// Optional chained upstream policy name (`underlying-proxy`).
     pub underlying_proxy: Option<String>,
 }
@@ -643,6 +683,7 @@ impl fmt::Debug for MasqueProxyConfig {
             .field("ml_dsa_algorithm", &self.ml_dsa_algorithm)
             .field("ech_config", &self.ech_config)
             .field("ip_version", &self.ip_version)
+            .field("block_quic", &self.block_quic)
             .field("underlying_proxy", &self.underlying_proxy)
             .finish()
     }
@@ -668,6 +709,9 @@ pub struct ShadowsocksProxyConfig {
     pub eih: Vec<Zeroizing<String>>,
     /// IP version preference (`ip-version`).
     pub ip_version: IpVersionPref,
+    /// Per-proxy QUIC blocking override (`block-quic = auto | adaptive | on | off`).
+    #[serde(default)]
+    pub block_quic: ProxyBlockQuic,
     /// Optional chained upstream policy name (`underlying-proxy`).
     pub underlying_proxy: Option<String>,
 }
@@ -682,6 +726,7 @@ impl fmt::Debug for ShadowsocksProxyConfig {
             .field("udp_relay", &self.udp_relay)
             .field("eih", &format_args!("[REDACTED; len={}]", self.eih.len()))
             .field("ip_version", &self.ip_version)
+            .field("block_quic", &self.block_quic)
             .field("underlying_proxy", &self.underlying_proxy)
             .finish()
     }
@@ -698,7 +743,7 @@ pub enum ProxyGroupKind {
 
 /// Compiled `[Proxy Group]` definition (redacting `policy_paths` URLs in `Debug` because
 /// subscription URLs commonly carry provider authentication tokens).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProxyGroupConfig {
     /// Group name on the left-hand side of `=`.
     pub name: String,
@@ -712,6 +757,9 @@ pub struct ProxyGroupConfig {
     pub policy_paths: Vec<String>,
     /// Optional regex filter applied to imported policies (`policy-regex-filter`).
     pub policy_regex_filter: Option<String>,
+    /// Optional `smart` scoring multipliers (`policy-priority="pat1:0.8;pat2:1.2"`).
+    #[serde(default)]
+    pub policy_priorities: Vec<(String, f64)>,
     /// Other proxy group names whose members are included (`include-other-group`).
     pub include_other_groups: Vec<String>,
     /// Include all defined `[Proxy]` entries matching `policy_regex_filter`
@@ -745,6 +793,7 @@ impl fmt::Debug for ProxyGroupConfig {
             .field("members", &self.members)
             .field("policy_paths", &redacted_paths)
             .field("policy_regex_filter", &self.policy_regex_filter)
+            .field("policy_priorities", &self.policy_priorities)
             .field("include_other_groups", &self.include_other_groups)
             .field("include_all_proxies", &self.include_all_proxies)
             .field("hidden", &self.hidden)

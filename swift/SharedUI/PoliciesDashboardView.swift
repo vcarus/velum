@@ -31,15 +31,11 @@ public struct PoliciesDashboardView: View {
 
     private var headerBar: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Policies & Groups")
-                    .font(.largeTitle.bold())
-                Text(
-                    "\(store.policies.groups.count) groups, \(store.policies.proxies.count) standalone proxies"
-                )
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            }
+            Text(
+                "\(store.policies.groups.count) groups · \(store.policies.proxies.count) proxies"
+            )
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
             Spacer()
             Toggle("Show Hidden Groups", isOn: $store.showHiddenGroups)
                 .toggleStyle(.switch)
@@ -84,10 +80,7 @@ public struct PoliciesDashboardView: View {
                     HStack(spacing: 6) {
                         Text(group.name)
                             .font(.headline)
-                        CapabilityChip(
-                            group.kind.surgeValue.uppercased(),
-                            tint: group.kind == .smart ? .purple : .blue
-                        )
+                        CapabilityChip(group.kind.surgeValue.uppercased(), tint: .secondary)
                         if group.hidden {
                             CapabilityChip("HIDDEN", tint: .secondary)
                         }
@@ -151,7 +144,7 @@ public struct PoliciesDashboardView: View {
                             .font(.subheadline.weight(isSelected ? .semibold : .regular))
                             .foregroundStyle(.primary)
                         if let via = member.underlyingProxy {
-                            CapabilityChip("via \(via)", tint: .indigo)
+                            CapabilityChip("via \(via)", tint: .secondary)
                         }
                         if member.inCooldown {
                             CapabilityChip("COOLDOWN", tint: .red)
@@ -178,7 +171,7 @@ public struct PoliciesDashboardView: View {
                     if let ewma = member.ewmaScoreMs {
                         Text("EWMA \(ewma) ms")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.purple)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -216,7 +209,7 @@ public struct PoliciesDashboardView: View {
                                 CapabilityChip(chip, tint: chipColor(chip))
                             }
                             if let via = proxy.underlyingProxy {
-                                CapabilityChip("via \(via)", tint: .indigo)
+                                CapabilityChip("via \(via)", tint: .secondary)
                             }
                             if !proxy.supportsUdp {
                                 CapabilityChip("NO UDP", tint: .orange)
@@ -269,14 +262,8 @@ public struct PoliciesDashboardView: View {
 
     private func chipColor(_ chip: String) -> Color {
         switch chip.lowercased() {
-        case "bauta": return .blue
-        case "fec": return .teal
-        case "ech": return .purple
-        case "ss", "ss-2022": return .orange
-        case "masque": return .indigo
-        case "direct": return .green
         case "reject": return .red
-        default: return chip.uppercased().hasPrefix("ML-DSA") ? .pink : .secondary
+        default: return .secondary
         }
     }
 }

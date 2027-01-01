@@ -218,9 +218,68 @@ impl ControlHandler for MockControlHandler {
                 ControlRequest::ListModules => ControlResponse::Modules {
                     modules: Vec::new(),
                 },
-                ControlRequest::SetModuleEnabled { .. } | ControlRequest::RemoveModule { .. } => {
-                    ControlResponse::Ok
+                ControlRequest::RemoveModule { .. }
+                | ControlRequest::ClearTempRules
+                | ControlRequest::FlushDns => ControlResponse::Ok,
+                ControlRequest::ListTempRules
+                | ControlRequest::AddTempRule { .. }
+                | ControlRequest::RemoveTempRule { .. } => ControlResponse::TempRules {
+                    rules: Vec::new(),
+                },
+                ControlRequest::ExplainRule {
+                    host,
+                    port,
+                    protocol,
+                    ..
+                } => ControlResponse::RuleExplain(crate::RuleExplainReport {
+                    host,
+                    port,
+                    protocol,
+                    tier2_dns_ran: false,
+                    resolved_ips: Vec::new(),
+                    winning_source: "profile".to_owned(),
+                    winning_index: 0,
+                    winning_line: 1,
+                    winning_summary: "FINAL,DIRECT".to_owned(),
+                    winning_action: "DIRECT".to_owned(),
+                    outbound_chain: vec!["DIRECT".to_owned()],
+                    eval_micros: 2,
+                    skipped: Vec::new(),
+                }),
+                ControlRequest::RuleStats { .. } => ControlResponse::RuleStats {
+                    stats: Vec::new(),
+                },
+                ControlRequest::ConfigDiff => ControlResponse::ConfigDiff(crate::ConfigDiffReport {
+                    profile_name: "default".to_owned(),
+                    active_modules: Vec::new(),
+                    temp_rule_count: 0,
+                    overlays: Vec::new(),
+                }),
+                ControlRequest::RollbackProfile => {
+                    let doc = ProfileDocument::parse(sample_profile_conf()).expect("parse");
+                    let compiled = doc.compile().expect("compile");
+                    ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled))
                 }
+                ControlRequest::QueryFakeIp { .. } => ControlResponse::FakeIpEntries {
+                    entries: Vec::new(),
+                },
+                ControlRequest::HttpProbe { url, method, .. } => {
+                    ControlResponse::HttpProbe(crate::HttpProbeReport {
+                        url_redacted: redact_url_token(&url),
+                        method: method.unwrap_or_else(|| "HEAD".to_owned()),
+                        resolved_policy: "DIRECT".to_owned(),
+                        outbound_chain: vec!["DIRECT".to_owned()],
+                        tcp_connect_ms: Some(1),
+                        tls_handshake_ms: None,
+                        ttfb_ms: Some(2),
+                        total_ms: 3,
+                        status_code: Some(200),
+                        status_line: Some("HTTP/1.1 200 OK".to_owned()),
+                        alpn: None,
+                        error: None,
+                    })
+                }
+                ControlRequest::SetModuleEnabled { .. } => ControlResponse::Ok,
                 ControlRequest::InstallModule { id, enabled, .. } => {
                     ControlResponse::ModuleInstalled {
                         module: crate::ModuleView {
@@ -324,6 +383,7 @@ fn sample_overview() -> OverviewSnapshot {
         tier2_dns_rtt_ms: Some(44),
         pf_anchor_active: true,
         clock_skew_warning: None,
+        last_reload_error: None,
     }
 }
 
@@ -781,6 +841,22 @@ fn redact_secrets_scrubs_json_keys_trailing_periods_and_128bit_base64_psks() {
     assert!(
         scrubbed_psk.contains("example.org."),
         "scrubbed_psk: {scrubbed_psk}"
+    );
+
+    // 4. [M5] Arbitrary `http://` and `https://` URLs have path/query tokens scrubbed.
+    let url_err = "reload failed fetching https://sub.example.com/api/v1?token=supersecret999 and http://127.0.0.1:8080/sub?key=abc.";
+    let scrubbed_url = redact_secrets(url_err);
+    assert!(
+        !scrubbed_url.contains("supersecret999") && !scrubbed_url.contains("key=abc"),
+        "scrubbed_url: {scrubbed_url}"
+    );
+    assert!(
+        scrubbed_url.contains("https://sub.example.com/[REDACTED]"),
+        "scrubbed_url: {scrubbed_url}"
+    );
+    assert!(
+        scrubbed_url.contains("http://127.0.0.1:8080/[REDACTED]"),
+        "scrubbed_url: {scrubbed_url}"
     );
 }
 

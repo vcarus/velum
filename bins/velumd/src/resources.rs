@@ -561,6 +561,7 @@ fn parse_ss_uri_line(uri: &str, line_no: usize) -> Option<NamedProxy> {
             udp_relay: true,
             eih: Vec::new(),
             ip_version: IpVersionPref::Dual,
+            block_quic: velum_config_surge::ProxyBlockQuic::Adaptive,
             underlying_proxy: None,
         }),
     })

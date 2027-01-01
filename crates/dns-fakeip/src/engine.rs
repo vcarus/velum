@@ -257,6 +257,12 @@ impl DnsEngine {
         &self.pool
     }
 
+    /// Clears ephemeral DNS state (all Fake-IP pool mappings), returning the number of cleared
+    /// entries.
+    pub fn flush_ephemeral_state(&self) -> usize {
+        self.pool.clear()
+    }
+
     /// Returns whether upstream IPv6 `AAAA` resolution is enabled on [`DnsResolver::resolve_ips`].
     #[must_use]
     pub const fn ipv6(&self) -> bool {

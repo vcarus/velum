@@ -146,14 +146,13 @@ pub fn sgmodule_system_matches_current_os(raw_system: &str) -> bool {
     let has_mac = tokens.iter().any(|t| t == "mac" || t == "macos");
     let has_ios = tokens.iter().any(|t| t == "ios");
     let has_tvos = tokens.iter().any(|t| t == "tvos");
-    if cfg!(target_os = "macos") {
-        !((has_ios || has_tvos) && !has_mac)
-    } else if cfg!(target_os = "ios") {
+    if cfg!(target_os = "ios") {
         has_ios || (!has_mac && !has_tvos)
     } else if cfg!(target_os = "tvos") {
         has_tvos || (!has_mac && !has_ios)
     } else {
-        true
+        // Desktop targets (macOS and Linux CI/lab) share Surge's macOS module target model.
+        !((has_ios || has_tvos) && !has_mac)
     }
 }
 

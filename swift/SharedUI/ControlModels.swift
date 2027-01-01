@@ -159,16 +159,20 @@ public enum ProxyGroupKind: String, Codable, Sendable, Equatable, Hashable, Case
     }
 }
 
-/// QUIC blocking mode matching `velum_config_surge::BlockQuicMode`.
+/// QUIC blocking mode matching `velum_config_surge::BlockQuicMode` (Surge 6.13.1 parity).
 public enum BlockQuicMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case off = "Off"
+    case perPolicy = "PerPolicy"
+    case adaptive = "Adaptive"
     case on = "On"
     case all = "All"
 
     public var surgeValue: String {
         switch self {
-        case .off: return "off"
-        case .on: return "on"
+        case .off: return "always-allow"
+        case .perPolicy: return "per-policy"
+        case .adaptive: return "adaptive"
+        case .on: return "all-proxy"
         case .all: return "all"
         }
     }
@@ -1079,6 +1083,7 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
     public var tier2DnsRttMs: UInt64?
     public var pfAnchorActive: Bool
     public var clockSkewWarning: String?
+    public var lastReloadError: String?
 
     public init(
         daemonVersion: String,
@@ -1100,7 +1105,8 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
         tier1DnsRttMs: UInt64? = nil,
         tier2DnsRttMs: UInt64? = nil,
         pfAnchorActive: Bool = false,
-        clockSkewWarning: String? = nil
+        clockSkewWarning: String? = nil,
+        lastReloadError: String? = nil
     ) {
         self.daemonVersion = daemonVersion
         self.uptimeSecs = uptimeSecs
@@ -1122,6 +1128,7 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
         self.tier2DnsRttMs = tier2DnsRttMs
         self.pfAnchorActive = pfAnchorActive
         self.clockSkewWarning = clockSkewWarning
+        self.lastReloadError = lastReloadError
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1145,6 +1152,7 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
         case tier2DnsRttMs = "tier2_dns_rtt_ms"
         case pfAnchorActive = "pf_anchor_active"
         case clockSkewWarning = "clock_skew_warning"
+        case lastReloadError = "last_reload_error"
     }
 }
 
@@ -1484,7 +1492,7 @@ public struct GeneralView: Codable, Sendable, Equatable {
         alwaysRealIp: [String] = [],
         readEtcHosts: Bool = false,
         useLocalHostItemForProxy: Bool = false,
-        blockQuic: BlockQuicMode = .off,
+        blockQuic: BlockQuicMode = .adaptive,
         udpPolicyNotSupportedBehaviour: UdpUnsupportedBehaviour = .reject,
         testTimeoutSecs: UInt64 = 5
     ) {
@@ -2247,6 +2255,232 @@ extension ConfigMutation: Codable {
     }
 }
 
+// MARK: - Wave 2 Diagnostic & Overlay Models
+
+/// Skipped/near-miss rule step matching `velum_control::RuleExplainStepView`.
+public struct RuleExplainStepView: Codable, Sendable, Equatable, Identifiable {
+    public var index: Int
+    public var source: String
+    public var line: UInt32
+    public var summary: String
+    public var reason: String
+
+    public var id: String { "\(source)-\(index)-\(line)" }
+
+    public init(index: Int, source: String, line: UInt32, summary: String, reason: String) {
+        self.index = index
+        self.source = source
+        self.line = line
+        self.summary = summary
+        self.reason = reason
+    }
+}
+
+/// Complete rule explanation trace matching `velum_control::RuleExplainReport`.
+public struct RuleExplainReport: Codable, Sendable, Equatable {
+    public var host: String
+    public var port: UInt16
+    public var protocolKind: TransportProtocol
+    public var tier2DnsRan: Bool
+    public var resolvedIps: [String]
+    public var winningSource: String
+    public var winningIndex: Int
+    public var winningLine: UInt32
+    public var winningSummary: String
+    public var winningAction: String
+    public var outboundChain: [String]
+    public var evalMicros: UInt64
+    public var skipped: [RuleExplainStepView]
+
+    public init(
+        host: String,
+        port: UInt16,
+        protocolKind: TransportProtocol,
+        tier2DnsRan: Bool = false,
+        resolvedIps: [String] = [],
+        winningSource: String,
+        winningIndex: Int,
+        winningLine: UInt32,
+        winningSummary: String,
+        winningAction: String,
+        outboundChain: [String] = [],
+        evalMicros: UInt64 = 0,
+        skipped: [RuleExplainStepView] = []
+    ) {
+        self.host = host
+        self.port = port
+        self.protocolKind = protocolKind
+        self.tier2DnsRan = tier2DnsRan
+        self.resolvedIps = resolvedIps
+        self.winningSource = winningSource
+        self.winningIndex = winningIndex
+        self.winningLine = winningLine
+        self.winningSummary = winningSummary
+        self.winningAction = winningAction
+        self.outboundChain = outboundChain
+        self.evalMicros = evalMicros
+        self.skipped = skipped
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case host
+        case port
+        case protocolKind = "protocol"
+        case tier2DnsRan = "tier2_dns_ran"
+        case resolvedIps = "resolved_ips"
+        case winningSource = "winning_source"
+        case winningIndex = "winning_index"
+        case winningLine = "winning_line"
+        case winningSummary = "winning_summary"
+        case winningAction = "winning_action"
+        case outboundChain = "outbound_chain"
+        case evalMicros = "eval_micros"
+        case skipped
+    }
+}
+
+/// Per-rule hit count row matching `velum_control::RuleHitStatView`.
+public struct RuleHitStatView: Codable, Sendable, Equatable, Identifiable {
+    public var index: Int
+    public var source: String
+    public var line: UInt32
+    public var summary: String
+    public var action: String
+    public var hits: UInt64
+
+    public var id: String { "\(source)-\(index)-\(line)" }
+
+    public init(
+        index: Int,
+        source: String,
+        line: UInt32,
+        summary: String,
+        action: String,
+        hits: UInt64
+    ) {
+        self.index = index
+        self.source = source
+        self.line = line
+        self.summary = summary
+        self.action = action
+        self.hits = hits
+    }
+}
+
+/// Single runtime overlay diff entry matching `velum_control::ConfigDiffOverlayItem`.
+public struct ConfigDiffOverlayItem: Codable, Sendable, Equatable, Identifiable {
+    public var kind: String
+    public var source: String
+    public var detail: String
+
+    public var id: String { "\(source)-\(kind)-\(detail)" }
+
+    public init(kind: String, source: String, detail: String) {
+        self.kind = kind
+        self.source = source
+        self.detail = detail
+    }
+}
+
+/// Active runtime overlay summary matching `velum_control::ConfigDiffReport`.
+public struct ConfigDiffReport: Codable, Sendable, Equatable {
+    public var profileName: String
+    public var activeModules: [String]
+    public var tempRuleCount: Int
+    public var overlays: [ConfigDiffOverlayItem]
+
+    public init(
+        profileName: String,
+        activeModules: [String] = [],
+        tempRuleCount: Int = 0,
+        overlays: [ConfigDiffOverlayItem] = []
+    ) {
+        self.profileName = profileName
+        self.activeModules = activeModules
+        self.tempRuleCount = tempRuleCount
+        self.overlays = overlays
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case profileName = "profile_name"
+        case activeModules = "active_modules"
+        case tempRuleCount = "temp_rule_count"
+        case overlays
+    }
+}
+
+/// Fake-IP pool entry matching `velum_control::FakeIpEntry`.
+public struct FakeIpEntry: Codable, Sendable, Equatable, Identifiable {
+    public var ip: String
+    public var domain: String
+
+    public var id: String { ip }
+
+    public init(ip: String, domain: String) {
+        self.ip = ip
+        self.domain = domain
+    }
+}
+
+/// Phase-timed HTTP probe report matching `velum_control::HttpProbeReport`.
+public struct HttpProbeReport: Codable, Sendable, Equatable {
+    public var urlRedacted: String
+    public var method: String
+    public var resolvedPolicy: String
+    public var outboundChain: [String]
+    public var tcpConnectMs: UInt64?
+    public var tlsHandshakeMs: UInt64?
+    public var ttfbMs: UInt64?
+    public var totalMs: UInt64
+    public var statusCode: UInt16?
+    public var statusLine: String?
+    public var alpn: String?
+    public var error: String?
+
+    public init(
+        urlRedacted: String,
+        method: String,
+        resolvedPolicy: String,
+        outboundChain: [String] = [],
+        tcpConnectMs: UInt64? = nil,
+        tlsHandshakeMs: UInt64? = nil,
+        ttfbMs: UInt64? = nil,
+        totalMs: UInt64 = 0,
+        statusCode: UInt16? = nil,
+        statusLine: String? = nil,
+        alpn: String? = nil,
+        error: String? = nil
+    ) {
+        self.urlRedacted = urlRedacted
+        self.method = method
+        self.resolvedPolicy = resolvedPolicy
+        self.outboundChain = outboundChain
+        self.tcpConnectMs = tcpConnectMs
+        self.tlsHandshakeMs = tlsHandshakeMs
+        self.ttfbMs = ttfbMs
+        self.totalMs = totalMs
+        self.statusCode = statusCode
+        self.statusLine = statusLine
+        self.alpn = alpn
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case urlRedacted = "url_redacted"
+        case method
+        case resolvedPolicy = "resolved_policy"
+        case outboundChain = "outbound_chain"
+        case tcpConnectMs = "tcp_connect_ms"
+        case tlsHandshakeMs = "tls_handshake_ms"
+        case ttfbMs = "ttfb_ms"
+        case totalMs = "total_ms"
+        case statusCode = "status_code"
+        case statusLine = "status_line"
+        case alpn
+        case error
+    }
+}
+
 // MARK: - ControlRequest & ControlResponse Envelopes
 
 /// Tagged RPC request matching `velum_control::ControlRequest` (`method` + optional `params`).
@@ -2280,6 +2514,23 @@ public enum ControlRequest: Sendable, Equatable {
     case setModuleEnabled(id: String, enabled: Bool)
     case installModule(id: String?, content: String?, url: String?, enabled: Bool)
     case removeModule(id: String)
+    case listTempRules
+    case addTempRule(ruleLine: String)
+    case removeTempRule(target: String)
+    case clearTempRules
+    case explainRule(
+        host: String,
+        port: UInt16,
+        protocolKind: TransportProtocol,
+        processName: String?,
+        inboundPort: UInt16?
+    )
+    case ruleStats(reset: Bool)
+    case configDiff
+    case rollbackProfile
+    case queryFakeIp(query: String?, limit: Int)
+    case flushDns
+    case httpProbe(url: String, policy: String?, method: String?)
     case dryRunRule(
         host: String,
         port: UInt16,
@@ -2322,6 +2573,14 @@ extension ControlRequest: Codable {
         let url: String?
         let enabled: Bool
     }
+    private struct AddTempRuleParams: Codable {
+        let ruleLine: String
+        private enum CodingKeys: String, CodingKey { case ruleLine = "rule_line" }
+    }
+    private struct RemoveTempRuleParams: Codable { let target: String }
+    private struct RuleStatsParams: Codable { let reset: Bool }
+    private struct QueryFakeIpParams: Codable { let query: String?; let limit: Int }
+    private struct HttpProbeParams: Codable { let url: String; let policy: String?; let method: String? }
     private struct ContentParams: Codable { let content: String }
     private struct MutationsParams: Codable { let mutations: [ConfigMutation] }
     private struct TelegramParams: Codable {
@@ -2465,6 +2724,35 @@ extension ControlRequest: Codable {
         case "remove_module":
             let p = try container.decode(ModuleIdParams.self, forKey: .params)
             self = .removeModule(id: p.id)
+        case "list_temp_rules": self = .listTempRules
+        case "add_temp_rule":
+            let p = try container.decode(AddTempRuleParams.self, forKey: .params)
+            self = .addTempRule(ruleLine: p.ruleLine)
+        case "remove_temp_rule":
+            let p = try container.decode(RemoveTempRuleParams.self, forKey: .params)
+            self = .removeTempRule(target: p.target)
+        case "clear_temp_rules": self = .clearTempRules
+        case "explain_rule":
+            let p = try container.decode(DryRunParams.self, forKey: .params)
+            self = .explainRule(
+                host: p.host,
+                port: p.port,
+                protocolKind: p.protocolKind,
+                processName: p.processName,
+                inboundPort: p.inboundPort
+            )
+        case "rule_stats":
+            let p = try container.decode(RuleStatsParams.self, forKey: .params)
+            self = .ruleStats(reset: p.reset)
+        case "config_diff": self = .configDiff
+        case "rollback_profile": self = .rollbackProfile
+        case "query_fake_ip":
+            let p = try container.decode(QueryFakeIpParams.self, forKey: .params)
+            self = .queryFakeIp(query: p.query, limit: p.limit)
+        case "flush_dns": self = .flushDns
+        case "http_probe":
+            let p = try container.decode(HttpProbeParams.self, forKey: .params)
+            self = .httpProbe(url: p.url, policy: p.policy, method: p.method)
         case "dry_run_rule":
             let p = try container.decode(DryRunParams.self, forKey: .params)
             self = .dryRunRule(
@@ -2595,6 +2883,46 @@ extension ControlRequest: Codable {
         case let .removeModule(id):
             try container.encode("remove_module", forKey: .method)
             try container.encode(ModuleIdParams(id: id), forKey: .params)
+        case .listTempRules:
+            try container.encode("list_temp_rules", forKey: .method)
+        case let .addTempRule(ruleLine):
+            try container.encode("add_temp_rule", forKey: .method)
+            try container.encode(AddTempRuleParams(ruleLine: ruleLine), forKey: .params)
+        case let .removeTempRule(target):
+            try container.encode("remove_temp_rule", forKey: .method)
+            try container.encode(RemoveTempRuleParams(target: target), forKey: .params)
+        case .clearTempRules:
+            try container.encode("clear_temp_rules", forKey: .method)
+        case let .explainRule(host, port, protocolKind, processName, inboundPort):
+            try container.encode("explain_rule", forKey: .method)
+            try container.encode(
+                DryRunParams(
+                    host: host,
+                    port: port,
+                    protocolKind: protocolKind,
+                    processName: processName,
+                    inboundPort: inboundPort
+                ),
+                forKey: .params
+            )
+        case let .ruleStats(reset):
+            try container.encode("rule_stats", forKey: .method)
+            try container.encode(RuleStatsParams(reset: reset), forKey: .params)
+        case .configDiff:
+            try container.encode("config_diff", forKey: .method)
+        case .rollbackProfile:
+            try container.encode("rollback_profile", forKey: .method)
+        case let .queryFakeIp(query, limit):
+            try container.encode("query_fake_ip", forKey: .method)
+            try container.encode(QueryFakeIpParams(query: query, limit: limit), forKey: .params)
+        case .flushDns:
+            try container.encode("flush_dns", forKey: .method)
+        case let .httpProbe(url, policy, method):
+            try container.encode("http_probe", forKey: .method)
+            try container.encode(
+                HttpProbeParams(url: url, policy: policy, method: method),
+                forKey: .params
+            )
         case let .dryRunRule(host, port, protocolKind, processName, inboundPort):
             try container.encode("dry_run_rule", forKey: .method)
             try container.encode(
@@ -2648,6 +2976,13 @@ public enum ControlResponse: Sendable, Equatable {
     case externalResources([ExternalResourceStatus])
     case modules([ModuleView])
     case moduleInstalled(ModuleView)
+    case tempRules([String])
+    case ruleExplain(RuleExplainReport)
+    case ruleStats([RuleHitStatView])
+    case configDiff(ConfigDiffReport)
+    case fakeIpEntries([FakeIpEntry])
+    case dnsFlushed(clearedFakeIpEntries: Int)
+    case httpProbe(HttpProbeReport)
     case dryRunRule(DryRunRuleResult)
     case dnsProbe(DnsProbeResult)
     case logs([LogEntry])
@@ -2677,6 +3012,15 @@ extension ControlResponse: Codable {
     }
     private struct ModulesData: Codable { let modules: [ModuleView] }
     private struct ModuleInstalledData: Codable { let module: ModuleView }
+    private struct TempRulesData: Codable { let rules: [String] }
+    private struct RuleStatsData: Codable { let stats: [RuleHitStatView] }
+    private struct FakeIpEntriesData: Codable { let entries: [FakeIpEntry] }
+    private struct DnsFlushedData: Codable {
+        let clearedFakeIpEntries: Int
+        private enum CodingKeys: String, CodingKey {
+            case clearedFakeIpEntries = "cleared_fake_ip_entries"
+        }
+    }
     private struct ErrorData: Codable {
         let code: ControlErrorCode
         let message: String
@@ -2728,6 +3072,24 @@ extension ControlResponse: Codable {
         case "module_installed":
             let d = try container.decode(ModuleInstalledData.self, forKey: .data)
             self = .moduleInstalled(d.module)
+        case "temp_rules":
+            let d = try container.decode(TempRulesData.self, forKey: .data)
+            self = .tempRules(d.rules)
+        case "rule_explain":
+            self = .ruleExplain(try container.decode(RuleExplainReport.self, forKey: .data))
+        case "rule_stats":
+            let d = try container.decode(RuleStatsData.self, forKey: .data)
+            self = .ruleStats(d.stats)
+        case "config_diff":
+            self = .configDiff(try container.decode(ConfigDiffReport.self, forKey: .data))
+        case "fake_ip_entries":
+            let d = try container.decode(FakeIpEntriesData.self, forKey: .data)
+            self = .fakeIpEntries(d.entries)
+        case "dns_flushed":
+            let d = try container.decode(DnsFlushedData.self, forKey: .data)
+            self = .dnsFlushed(clearedFakeIpEntries: d.clearedFakeIpEntries)
+        case "http_probe":
+            self = .httpProbe(try container.decode(HttpProbeReport.self, forKey: .data))
         case "dry_run_rule":
             self = .dryRunRule(try container.decode(DryRunRuleResult.self, forKey: .data))
         case "dns_probe":
@@ -2803,6 +3165,30 @@ extension ControlResponse: Codable {
         case let .moduleInstalled(module):
             try container.encode("module_installed", forKey: .status)
             try container.encode(ModuleInstalledData(module: module), forKey: .data)
+        case let .tempRules(rules):
+            try container.encode("temp_rules", forKey: .status)
+            try container.encode(TempRulesData(rules: rules), forKey: .data)
+        case let .ruleExplain(report):
+            try container.encode("rule_explain", forKey: .status)
+            try container.encode(report, forKey: .data)
+        case let .ruleStats(stats):
+            try container.encode("rule_stats", forKey: .status)
+            try container.encode(RuleStatsData(stats: stats), forKey: .data)
+        case let .configDiff(report):
+            try container.encode("config_diff", forKey: .status)
+            try container.encode(report, forKey: .data)
+        case let .fakeIpEntries(entries):
+            try container.encode("fake_ip_entries", forKey: .status)
+            try container.encode(FakeIpEntriesData(entries: entries), forKey: .data)
+        case let .dnsFlushed(clearedFakeIpEntries):
+            try container.encode("dns_flushed", forKey: .status)
+            try container.encode(
+                DnsFlushedData(clearedFakeIpEntries: clearedFakeIpEntries),
+                forKey: .data
+            )
+        case let .httpProbe(report):
+            try container.encode("http_probe", forKey: .status)
+            try container.encode(report, forKey: .data)
         case let .dryRunRule(result):
             try container.encode("dry_run_rule", forKey: .status)
             try container.encode(result, forKey: .data)

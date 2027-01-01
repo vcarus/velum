@@ -89,7 +89,7 @@ Administrators can always recover networking even when `velumd` is stopped by ru
 | `test-policy` | `<policy>` `[--udp]` | Probes TCP HTTP latency (or UDP DNS latency with `--udp`) for a single policy. |
 | `test-group` | `<group>` `[--udp]` | Probes TCP or UDP latency across all members of a proxy group. |
 | `tg-link` | `[--config <PATH>]` `[--regenerate]` `[--cover-domain <DOMAIN>]` | Prints or regenerates local Telegram MTProto `tg://proxy` deep links (online via `velumd` or offline with `--config`). |
-| `connections` | `[--active]` `[--query <TEXT>]` `[--policy <NAME>]` | Lists active and recently closed flows with rule attribution, domain source, and process metadata. |
+| `connections` | `[--active]` `[--query <TEXT>]` `[--policy <NAME>]` `[--top-hosts]` `[--limit <N>]` | Lists active and recently closed flows with rule attribution, or aggregates top hosts by total bytes with `--top-hosts`. |
 | `kill-flow` | `<id>` | Terminates one active flow immediately by numeric flow ID. |
 | `drain` | `<policy>` | Terminates all active flows currently routed through the specified policy or group. |
 | `test-rule` | `<host>` `<port>` `[--udp]` `[--process <NAME>]` `[--in-port <PORT>]` | Dry-runs two-phase rule matching and outbound chain selection without sending user traffic. |
@@ -102,6 +102,10 @@ Administrators can always recover networking even when `velumd` is stopped by ru
 | `system-proxy` | `<status \| on \| off>` | Queries, enables, or disables macOS system HTTP/SOCKS5 proxy settings via `velumd`. |
 | `update-resources` | `[--name <NAME>]` | Refreshes external `RULE-SET`, `DOMAIN-SET`, `policy-path` subscriptions, remote `.sgmodule` files, and `Country.mmdb` in `ETag` disk cache. |
 | `module` | `<list \| add <PATH\|URL> \| enable <ID> \| disable <ID> \| remove <ID>>` | Manages runtime `.sgmodule` overlays stored outside `default.conf` without modifying base CST rule slots. |
+| `rule` | `<temp {list\|add\|remove\|clear} \| explain <HOST> <PORT> \| stats [--reset]>` | Manages ephemeral in-memory override rules, explains rule evaluation with skipped near-misses, and inspects per-rule hit counters. |
+| `config` | `<show \| diff \| set-general \| unset-general \| upsert-proxy \| remove-proxy \| upsert-group \| remove-group \| add-rule \| remove-rule \| toggle-rule \| upsert-host \| remove-host \| rollback>` | Inspects redacted compiled configuration and runtime overlays, applies surgical CST mutations with `.conf.prev` backup, or rolls back the previous generation. |
+| `dns` | `<fake-ip [QUERY] [--limit <N>] \| flush>` | Searches live Fake-IP LRU pool mappings or flushes ephemeral DNS state. |
+| `http-probe` | `<URL> [--policy <POLICY>] [--method HEAD\|GET]` | Runs a phase-timed TCP, TLS/ALPN, and HTTP/1.1 `HEAD` or `GET` probe through an explicit or rule-matched policy. |
 
 ### Common CLI workflows
 

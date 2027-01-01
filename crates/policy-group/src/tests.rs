@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -709,6 +709,9 @@ async fn policy_registry_resolves_dag_detects_cycles_and_probes_group() {
                 members: vec!["Fast".into()],
                 include_other_groups: vec!["G2".into()],
                 smart_config: None,
+                member_priorities: HashMap::new(),
+                priority_resolver: None,
+                recovery_probe: None,
                 hidden: false,
                 test_url: None,
                 test_udp: None,
@@ -720,6 +723,9 @@ async fn policy_registry_resolves_dag_detects_cycles_and_probes_group() {
                 members: vec!["G1".into()],
                 include_other_groups: Vec::new(),
                 smart_config: None,
+                member_priorities: HashMap::new(),
+                priority_resolver: None,
+                recovery_probe: None,
                 hidden: false,
                 test_url: None,
                 test_udp: None,
@@ -746,6 +752,9 @@ async fn policy_registry_resolves_dag_detects_cycles_and_probes_group() {
                     tolerance_ms: 5.0,
                     ..SmartConfig::default()
                 }),
+                member_priorities: HashMap::new(),
+                priority_resolver: None,
+                recovery_probe: None,
                 hidden: false,
                 test_url: Some("http://example.com/generate_204".into()),
                 test_udp: None,
@@ -757,6 +766,9 @@ async fn policy_registry_resolves_dag_detects_cycles_and_probes_group() {
                 members: vec!["Fast".into()],
                 include_other_groups: vec!["SmartPool".into()],
                 smart_config: None,
+                member_priorities: HashMap::new(),
+                priority_resolver: None,
+                recovery_probe: None,
                 hidden: true,
                 test_url: None,
                 test_udp: None,
@@ -768,6 +780,9 @@ async fn policy_registry_resolves_dag_detects_cycles_and_probes_group() {
                 members: vec!["AllNodes".into(), "SmartPool".into()],
                 include_other_groups: Vec::new(),
                 smart_config: None,
+                member_priorities: HashMap::new(),
+                priority_resolver: None,
+                recovery_probe: None,
                 hidden: false,
                 test_url: None,
                 test_udp: None,
@@ -1298,6 +1313,9 @@ async fn probe_udp_dns_domain_sends_custom_qname_and_smart_state_persists_across
             members: vec!["Slow".into(), "Fast".into()],
             include_other_groups: Vec::new(),
             smart_config: Some(SmartConfig::default()),
+            member_priorities: HashMap::new(),
+            priority_resolver: None,
+            recovery_probe: None,
             hidden: false,
             test_url: None,
             test_udp: None,
@@ -1321,6 +1339,9 @@ async fn probe_udp_dns_domain_sends_custom_qname_and_smart_state_persists_across
             members: vec!["Slow".into(), "Fast".into(), "Added".into()],
             include_other_groups: Vec::new(),
             smart_config: Some(SmartConfig::default()),
+            member_priorities: HashMap::new(),
+            priority_resolver: None,
+            recovery_probe: None,
             hidden: false,
             test_url: None,
             test_udp: None,
@@ -1346,4 +1367,247 @@ async fn probe_udp_dns_domain_sends_custom_qname_and_smart_state_persists_across
         .expect("Slow stat");
     assert_eq!(slow_stat.consecutive_failures, 1);
     assert!(slow_stat.in_cooldown);
+}
+
+#[tokio::test]
+async fn smart_group_policy_priority_and_traffic_driven_half_open_recovery() {
+    use std::sync::atomic::AtomicBool;
+
+    // 1. `policy-priority` multiplies effective score so preferred node wins even with slightly
+    //    higher raw RTT.
+    let hk = MockDialer::new(
+        "HK-01",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+    let us = MockDialer::new(
+        "US-01",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+    let mut prios = HashMap::new();
+    prios.insert("HK-01".to_owned(), 0.5);
+    prios.insert("US-01".to_owned(), 1.2);
+    let prio_group = SmartGroup::new(
+        "PRIO",
+        dialers(&[&us, &hk]),
+        SmartConfig {
+            ewma_alpha: 1.0,
+            tolerance_ms: 5.0,
+            ..SmartConfig::default()
+        },
+    )
+    .expect("prio group")
+    .with_member_priorities(prios);
+    prio_group.record_probe_rtt("US-01", Duration::from_millis(80));
+    prio_group.record_probe_rtt("HK-01", Duration::from_millis(100));
+    // Effective scores: HK-01 = 100 * 0.5 = 50 ms vs US-01 = 80 * 1.2 = 96 ms.
+    assert_eq!(prio_group.selected_name().as_ref(), "HK-01");
+
+    // 2. Traffic-driven half-open recovery probing: failed primary `A` fails over to `B`, zero
+    //    probes fire while idle, and once `A` recovers + cooldown elapses, a live dial through `B`
+    //    triggers a single-flight background probe that restores `A` to rank 0.
+    struct SwitchableDialer {
+        name: &'static str,
+        healthy: Arc<AtomicBool>,
+        delay: Duration,
+        dials: Arc<AtomicUsize>,
+    }
+
+    impl OutboundDialer for SwitchableDialer {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn dial_tcp<'a>(
+            &'a self,
+            _target: &'a TargetAddr,
+            _early: &'a [u8],
+        ) -> BoxFuture<'a, Result<Box<dyn ProxyStream>, DialError>> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            let ok = self.healthy.load(Ordering::SeqCst);
+            let delay = self.delay;
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if !ok {
+                    return Err(DialError::PreConnect("node temporarily down".into()));
+                }
+                let (client, mut server) = tokio::io::duplex(256);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    if let Ok(n) = server.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = server
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                });
+                let stream: Box<dyn ProxyStream> = Box::new(client);
+                Ok(stream)
+            })
+        }
+
+        fn dial_udp<'a>(
+            &'a self,
+            _target: &'a TargetAddr,
+        ) -> BoxFuture<'a, Result<Box<dyn ProxyDatagram>, DialError>> {
+            Box::pin(async { Err(DialError::PreConnect("unused".into())) })
+        }
+    }
+
+    let a_healthy = Arc::new(AtomicBool::new(false));
+    let a_dials = Arc::new(AtomicUsize::new(0));
+    let b_dials = Arc::new(AtomicUsize::new(0));
+    let dialer_a: Arc<dyn OutboundDialer> = Arc::new(SwitchableDialer {
+        name: "PrimaryA",
+        healthy: Arc::clone(&a_healthy),
+        delay: Duration::from_millis(2),
+        dials: Arc::clone(&a_dials),
+    });
+    let dialer_b: Arc<dyn OutboundDialer> = Arc::new(SwitchableDialer {
+        name: "BackupB",
+        healthy: Arc::new(AtomicBool::new(true)),
+        delay: Duration::from_millis(45),
+        dials: Arc::clone(&b_dials),
+    });
+
+    let group = SmartGroup::new(
+        "RECOVER",
+        vec![dialer_a, dialer_b],
+        SmartConfig {
+            ewma_alpha: 1.0,
+            tolerance_ms: 5.0,
+            failure_penalty_ms: 250.0,
+            base_cooldown: Duration::from_millis(40),
+            max_cooldown: Duration::from_millis(200),
+            unknown_rtt_ms: 500.0,
+        },
+    )
+    .expect("recover group")
+    .with_recovery_probe(
+        ProbeTarget::TcpHttp {
+            url: "http://example.com/generate_204".to_owned(),
+        },
+        Duration::from_secs(2),
+        Duration::from_secs(600),
+    );
+
+    // Seed initial healthy RTTs where PrimaryA (2ms) beats BackupB (45ms).
+    group.record_probe_rtt("PrimaryA", Duration::from_millis(2));
+    group.record_probe_rtt("BackupB", Duration::from_millis(45));
+    assert_eq!(group.selected_name().as_ref(), "PrimaryA");
+
+    // PrimaryA fails -> live dial fails over to BackupB.
+    let _ = group
+        .dial_tcp(&example_target(), b"GET / HTTP/1.1\r\n\r\n")
+        .await
+        .expect("failover to BackupB");
+    assert_eq!(group.selected_name().as_ref(), "BackupB");
+    let dials_after_failover = a_dials.load(Ordering::SeqCst);
+
+    // PrimaryA comes back online and cooldown elapses, but ZERO probes fire while idle!
+    a_healthy.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        a_dials.load(Ordering::SeqCst),
+        dials_after_failover,
+        "zero idle probes must fire when no traffic is dialed"
+    );
+
+    // Next live dial uses BackupB immediately and triggers background half-open recovery probe.
+    let _ = group
+        .dial_tcp(&example_target(), b"GET / HTTP/1.1\r\n\r\n")
+        .await
+        .expect("dial via BackupB while probing PrimaryA");
+
+    // Wait briefly for the detached single-flight recovery probe to complete.
+    let mut reclaimed = false;
+    for _ in 0..40 {
+        if group.selected_name().as_ref() == "PrimaryA" {
+            reclaimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        reclaimed,
+        "recovered PrimaryA must automatically reclaim rank 0 after traffic-driven probe"
+    );
+
+    // 3. `policy-priority` via `priority_resolver` applies to members flattened from
+    //    `include-other-group` as well as direct members ([H3]).
+    let sub_hk = MockDialer::new(
+        "Sub-HK-01",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+    let sub_us = MockDialer::new(
+        "Sub-US-01",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+    let resolver: crate::PriorityMultiplierFn = Arc::new(|name: &str| {
+        if name.contains("HK") {
+            0.5
+        } else if name.contains("US") {
+            1.5
+        } else {
+            1.0
+        }
+    });
+    let inc_reg = PolicyRegistry::build(
+        dialers(&[&sub_hk, &sub_us]),
+        vec![
+            GroupSpec {
+                name: "Provider".into(),
+                kind: GroupKind::Select,
+                members: vec!["Sub-US-01".into(), "Sub-HK-01".into()],
+                include_other_groups: Vec::new(),
+                smart_config: None,
+                member_priorities: HashMap::new(),
+                priority_resolver: None,
+                recovery_probe: None,
+                hidden: false,
+                test_url: None,
+                test_udp: None,
+                test_udp_domain: None,
+            },
+            GroupSpec {
+                name: "Auto".into(),
+                kind: GroupKind::Smart,
+                members: Vec::new(),
+                include_other_groups: vec!["Provider".into()],
+                smart_config: Some(SmartConfig {
+                    ewma_alpha: 1.0,
+                    tolerance_ms: 5.0,
+                    ..SmartConfig::default()
+                }),
+                member_priorities: HashMap::new(),
+                priority_resolver: Some(resolver),
+                recovery_probe: None,
+                hidden: false,
+                test_url: None,
+                test_udp: None,
+                test_udp_domain: None,
+            },
+        ],
+        &BTreeMap::new(),
+    )
+    .expect("build include-other-group registry");
+    let auto_smart = inc_reg.get_smart("Auto").expect("Auto smart");
+    auto_smart.record_probe_rtt("Sub-US-01", Duration::from_millis(80));
+    auto_smart.record_probe_rtt("Sub-HK-01", Duration::from_millis(100));
+    // Sub-HK-01 effective score: 100 * 0.5 = 50 ms < Sub-US-01: 80 * 1.5 = 120 ms.
+    assert_eq!(auto_smart.selected_name().as_ref(), "Sub-HK-01");
 }

@@ -14,18 +14,22 @@ use velum_config_surge::{
     import_surge_profile_with_raw_toml, parse_sgmodule_meta, tg_proxy_links,
 };
 use velum_control::{
-    ConfigMutation, ConnectionFilter, ConnectionSnapshot, ControlErrorCode, ControlHandler,
-    ControlRequest, ControlResponse, DiagnosticsBundle, DryRunRuleResult, GroupMemberStatus,
-    LatencyProbeResult, LockdownState, LogLevel, OverviewSnapshot, PoliciesSnapshot, PolicyCard,
-    ProfileInfo, ProfileView, ProxyGroupCard, SurgeImportPreview, TelegramLinksResponse,
-    TrafficTotals, apply_config_mutations,
+    ConfigDiffOverlayItem, ConfigDiffReport, ConfigMutation, ConnectionFilter, ConnectionSnapshot,
+    ControlErrorCode, ControlHandler, ControlRequest, ControlResponse, DiagnosticsBundle,
+    DryRunRuleResult, FakeIpEntry, GroupMemberStatus, HttpProbeReport, LatencyProbeResult,
+    LockdownState, LogLevel, OverviewSnapshot, PoliciesSnapshot, PolicyCard, ProfileInfo,
+    ProfileView, ProxyGroupCard, RuleExplainReport, RuleExplainStepView, RuleHitStatView,
+    SurgeImportPreview, TelegramLinksResponse, TrafficTotals, apply_config_mutations,
+    redact_url_token,
 };
 use velum_core_types::{
-    BoxFuture, DomainSource, InboundSource, SessionMeta, TargetAddr, TargetHost,
+    BoxFuture, DnsResolver, DnsTier, DomainSource, InboundSource, SessionMeta, TargetAddr,
+    TargetHost, TransportProtocol,
 };
-use velum_fetch::RefreshOutcome;
+use velum_fetch::{ParsedUrl, RefreshOutcome};
 use velum_inbound::FlowSnapshot;
 use velum_policy_group::{GroupKind, ProbeTarget, probe_tcp_http, probe_udp_dns_domain};
+use velum_rule_engine::{Phase1Result, RuleAction};
 
 use crate::dns_builder::run_dns_probe;
 use crate::engine::{
@@ -161,6 +165,35 @@ impl DaemonControlHandler {
                 enabled,
             } => self.handle_install_module(id, content, url, enabled).await,
             ControlRequest::RemoveModule { id } => self.handle_remove_module(&id).await,
+            ControlRequest::ListTempRules => self.handle_list_temp_rules(),
+            ControlRequest::AddTempRule { rule_line } => self.handle_add_temp_rule(rule_line),
+            ControlRequest::RemoveTempRule { target } => self.handle_remove_temp_rule(&target),
+            ControlRequest::ClearTempRules => self.handle_clear_temp_rules(),
+            ControlRequest::ExplainRule {
+                host,
+                port,
+                protocol,
+                process_name,
+                inbound_port,
+            } => {
+                self.handle_explain_rule(&host, port, protocol, process_name, inbound_port)
+                    .await
+            }
+            ControlRequest::RuleStats { reset } => self.handle_rule_stats(reset),
+            ControlRequest::ConfigDiff => self.handle_config_diff(),
+            ControlRequest::RollbackProfile => self.handle_rollback_profile().await,
+            ControlRequest::QueryFakeIp { query, limit } => {
+                self.handle_query_fake_ip(query.as_deref(), limit)
+            }
+            ControlRequest::FlushDns => self.handle_flush_dns(),
+            ControlRequest::HttpProbe {
+                url,
+                policy,
+                method,
+            } => {
+                self.handle_http_probe(&url, policy.as_deref(), method.as_deref())
+                    .await
+            }
             ControlRequest::DryRunRule {
                 host,
                 port,
@@ -293,6 +326,7 @@ impl DaemonControlHandler {
             tier2_dns_rtt_ms: telemetry.tier2_dns_rtt_ms,
             pf_anchor_active: telemetry.pf_anchor_active,
             clock_skew_warning: None,
+            last_reload_error: telemetry.last_reload_error,
         }
     }
 
@@ -473,7 +507,34 @@ impl DaemonControlHandler {
                 format!("policy '{policy}' not found"),
             );
         };
-        let (http_url, udp_target, udp_domain, timeout) = self.probe_settings();
+        let is_direct_policy = policy.eq_ignore_ascii_case("DIRECT") || {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            matches!(
+                guard.profile.proxy(policy).map(|p| &p.config),
+                Some(ProxyConfig::BuiltIn(BuiltInPolicy::Direct))
+            )
+        };
+        let (proxy_http_url, udp_target, udp_domain, timeout) = self.probe_settings();
+        // Surge 6.13.1 parity: `internet-test-url` is the HTTP test endpoint for `DIRECT`.
+        let http_url = if is_direct_policy {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .profile
+                .general
+                .internet_test_url
+                .clone()
+                .unwrap_or(proxy_http_url)
+        } else {
+            proxy_http_url
+        };
         let outcome = if udp {
             match probe_udp_dns_domain(dialer.as_ref(), &udp_target, udp_domain.as_deref(), timeout)
                 .await
@@ -692,6 +753,7 @@ impl DaemonControlHandler {
                 format!("invalid profile name '{name}'"),
             );
         }
+        let _reload_guard = self.state.reload_lock.lock().await;
         let target_path = self.state.profile_dir.join(format!("{name}.conf"));
         let raw = match tokio::fs::read_to_string(&target_path).await {
             Ok(text) => text,
@@ -703,36 +765,54 @@ impl DaemonControlHandler {
             }
             Err(err) => return error_resp(ControlErrorCode::Internal, err.to_string()),
         };
+        // Clear ephemeral temp rules belonging to the previous profile before switching, restoring
+        // them if applying the new profile fails.
+        let prev_temp = {
+            let mut guard = self
+                .state
+                .temp_rules
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
         match self
             .state
-            .apply_profile(name.to_owned(), target_path, raw)
+            .apply_profile_locked(name.to_owned(), target_path, raw)
             .await
         {
             Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
-            Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+            Err(err) => {
+                *self
+                    .state
+                    .temp_rules
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner()) = prev_temp;
+                error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    velum_control::redact_secrets(&err.to_string()),
+                )
+            }
         }
     }
 
     async fn handle_reload_profile(&self) -> ControlResponse {
-        let (name, path) = {
-            let guard = self
-                .state
-                .active_profile
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            (guard.name.clone(), guard.path.clone())
-        };
-        let raw = match tokio::fs::read_to_string(&path).await {
-            Ok(text) => text,
-            Err(err) => return error_resp(ControlErrorCode::Internal, err.to_string()),
-        };
-        match self.state.apply_profile(name, path, raw).await {
+        match self.state.reload_from_disk().await {
             Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
-            Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+            Err(err) => error_resp(
+                ControlErrorCode::InvalidRequest,
+                velum_control::redact_secrets(&err.to_string()),
+            ),
         }
     }
 
     async fn handle_save_raw(&self, content: String) -> ControlResponse {
+        // Run full CST + semantic + proxy chain + group DAG + rule validation BEFORE acquiring
+        // `reload_lock` or overwriting the on-disk `.conf` so invalid edits never stall or corrupt
+        // the saved profile (V001).
+        if let Err(err) = validate_profile_text(&content) {
+            return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
+        }
+        let _reload_guard = self.state.reload_lock.lock().await;
         let (name, path) = {
             let guard = self
                 .state
@@ -741,21 +821,20 @@ impl DaemonControlHandler {
                 .unwrap_or_else(|p| p.into_inner());
             (guard.name.clone(), guard.path.clone())
         };
-        // Run full CST + semantic + proxy chain + group DAG + rule validation BEFORE overwriting
-        // the on-disk `.conf` so invalid edits never corrupt the saved profile (V001).
-        if let Err(err) = validate_profile_text(&content) {
-            return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
+        if let Err(err) = backup_profile_prev(&path) {
+            return error_resp(ControlErrorCode::Internal, err);
         }
         if let Err(err) = atomic_write_private_file(&path, content.as_bytes()) {
             return error_resp(ControlErrorCode::Internal, err.to_string());
         }
-        match self.state.apply_profile(name, path, content).await {
+        match self.state.apply_profile_locked(name, path, content).await {
             Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
             Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
         }
     }
 
     async fn handle_apply_mutations(&self, mutations: &[ConfigMutation]) -> ControlResponse {
+        let _reload_guard = self.state.reload_lock.lock().await;
         let (name, path, mut working_doc) = {
             let guard = self
                 .state
@@ -809,10 +888,17 @@ impl DaemonControlHandler {
         if let Err(err) = validate_profile_text(&serialized) {
             return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
         }
+        if let Err(err) = backup_profile_prev(&path) {
+            return error_resp(ControlErrorCode::Internal, err);
+        }
         if let Err(err) = atomic_write_private_file(&path, serialized.as_bytes()) {
             return error_resp(ControlErrorCode::Internal, err.to_string());
         }
-        match self.state.apply_profile(name, path, serialized).await {
+        match self
+            .state
+            .apply_profile_locked(name, path, serialized)
+            .await
+        {
             Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
             Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
         }
@@ -1176,7 +1262,7 @@ impl DaemonControlHandler {
         let decision = self
             .state
             .router_engine
-            .evaluate(&meta, inbound_port, self.state.dns_resolver.as_ref())
+            .evaluate_readonly(&meta, inbound_port, self.state.dns_resolver.as_ref())
             .await;
         let outbound_chain = self
             .state
@@ -1236,6 +1322,542 @@ impl DaemonControlHandler {
         }
         ControlResponse::DnsProbe(result)
     }
+
+    fn handle_list_temp_rules(&self) -> ControlResponse {
+        let rules = self
+            .state
+            .temp_rules
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        ControlResponse::TempRules { rules }
+    }
+
+    fn handle_add_temp_rule(&self, rule_line: String) -> ControlResponse {
+        let trimmed = rule_line.trim().to_owned();
+        if trimmed.is_empty() || trimmed.contains('\r') || trimmed.contains('\n') {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                "temp rule line must be a single non-empty Surge rule".into(),
+            );
+        }
+        let rule_resources = Arc::clone(
+            &self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .rule_resources,
+        );
+        let parsed_rule = match velum_rule_engine::parse_rule_line(&trimmed, 1, &rule_resources) {
+            Ok(velum_rule_engine::ParsedRuleLine::Rule { rule, .. }) => rule,
+            Ok(velum_rule_engine::ParsedRuleLine::Warning(w)) => {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    format!("unsupported temp rule: {}", w.message),
+                );
+            }
+            Ok(velum_rule_engine::ParsedRuleLine::Skip) => {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    "temp rule line is blank, comment, or skipped on this platform".into(),
+                );
+            }
+            Err(err) => {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    format!("invalid temp rule syntax: {err}"),
+                );
+            }
+        };
+        if matches!(
+            parsed_rule.kind,
+            velum_rule_engine::CompiledRuleKind::Final { .. }
+        ) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                "temp rules cannot add or override FINAL".into(),
+            );
+        }
+        if let RuleAction::Policy(ref policy_name) = parsed_rule.action {
+            let snap = self.state.policy_lookup.load();
+            if snap.registry.get(policy_name).is_none() {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    format!("temp rule references unknown policy '{policy_name}'"),
+                );
+            }
+        }
+        let rules = {
+            let mut guard = self
+                .state
+                .temp_rules
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.insert(0, trimmed);
+            guard.clone()
+        };
+        if let Err(err) = self.state.rebuild_router_snapshot_only() {
+            let mut guard = self
+                .state
+                .temp_rules
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if !guard.is_empty() {
+                guard.remove(0);
+            }
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+        ControlResponse::TempRules { rules }
+    }
+
+    fn handle_remove_temp_rule(&self, target: &str) -> ControlResponse {
+        let trimmed = target.trim();
+        let rules = {
+            let mut guard = self
+                .state
+                .temp_rules
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Ok(idx) = trimmed.parse::<usize>() {
+                if idx >= guard.len() {
+                    return error_resp(
+                        ControlErrorCode::NotFound,
+                        format!("temp rule index {idx} out of bounds (len {})", guard.len()),
+                    );
+                }
+                guard.remove(idx);
+            } else if let Some(pos) = guard.iter().position(|r| r == trimmed) {
+                guard.remove(pos);
+            } else {
+                return error_resp(
+                    ControlErrorCode::NotFound,
+                    format!("temp rule '{trimmed}' not found"),
+                );
+            }
+            guard.clone()
+        };
+        if let Err(err) = self.state.rebuild_router_snapshot_only() {
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+        ControlResponse::TempRules { rules }
+    }
+
+    fn handle_clear_temp_rules(&self) -> ControlResponse {
+        {
+            let mut guard = self
+                .state
+                .temp_rules
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.clear();
+        }
+        if let Err(err) = self.state.rebuild_router_snapshot_only() {
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+        ControlResponse::TempRules { rules: Vec::new() }
+    }
+
+    async fn handle_explain_rule(
+        &self,
+        host: &str,
+        port: u16,
+        protocol: TransportProtocol,
+        process_name: Option<String>,
+        inbound_port: Option<u16>,
+    ) -> ControlResponse {
+        let trimmed = host.trim();
+        if trimmed.is_empty() || port == 0 {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                "host must be non-empty and port must be in 1..=65535".to_owned(),
+            );
+        }
+        let (target_host, domain_source) = if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            (TargetHost::from_ip(ip), None)
+        } else {
+            (
+                TargetHost::from_domain(trimmed.to_ascii_lowercase()),
+                Some(DomainSource::ProxyLiteral),
+            )
+        };
+        let meta = SessionMeta {
+            protocol,
+            inbound: InboundSource::Http,
+            target: TargetAddr::new(target_host, port),
+            domain_source,
+            src_addr: None,
+            process_name: process_name.map(Arc::<str>::from),
+            process_pid: None,
+        };
+        let snapshot = self.state.router_engine.load_full();
+        let mut tier2_dns_ran = false;
+        let mut resolved_ips_opt: Option<Vec<IpAddr>> = None;
+        let mut tier2_dns_failed = false;
+        if let Phase1Result::NeedsTier2Dns { domain, .. } =
+            snapshot.evaluate_phase1_readonly(&meta, inbound_port)
+        {
+            tier2_dns_ran = true;
+            match self
+                .state
+                .dns_resolver
+                .resolve_ips(&domain, DnsTier::RuleTier2)
+                .await
+            {
+                Ok(ips) => resolved_ips_opt = Some(ips),
+                Err(_) => tier2_dns_failed = true,
+            }
+        }
+        let trace = snapshot.explain_evaluation(
+            &meta,
+            inbound_port,
+            resolved_ips_opt.as_deref(),
+            tier2_dns_failed,
+        );
+        let outbound_chain = self
+            .state
+            .policy_lookup
+            .load()
+            .resolve_with_chain(&trace.decision.action)
+            .map(|(_, chain, _)| chain)
+            .unwrap_or_else(|| vec![trace.decision.action.to_string()]);
+
+        ControlResponse::RuleExplain(RuleExplainReport {
+            host: trimmed.to_owned(),
+            port,
+            protocol,
+            tier2_dns_ran,
+            resolved_ips: resolved_ips_opt
+                .unwrap_or_default()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            winning_source: trace.winning_source.as_label(),
+            winning_index: trace.decision.attribution.rule_index,
+            winning_line: trace.decision.attribution.source_line,
+            winning_summary: trace.decision.attribution.rule_summary.to_string(),
+            winning_action: trace.decision.action.to_string(),
+            outbound_chain,
+            eval_micros: trace.decision.attribution.eval_micros,
+            skipped: trace
+                .skipped
+                .into_iter()
+                .map(|step| RuleExplainStepView {
+                    index: step.index,
+                    source: step.source.as_label(),
+                    line: step.source_line,
+                    summary: step.summary.to_string(),
+                    reason: step.reason,
+                })
+                .collect(),
+        })
+    }
+
+    fn handle_rule_stats(&self, reset: bool) -> ControlResponse {
+        let snapshot = self.state.router_engine.load_full();
+        let stats = snapshot
+            .rule_hit_counts()
+            .into_iter()
+            .map(|row| RuleHitStatView {
+                index: row.index,
+                source: row.source.as_label(),
+                line: row.source_line,
+                summary: row.summary.to_string(),
+                action: row.action.to_string(),
+                hits: row.hits,
+            })
+            .collect();
+        if reset {
+            snapshot.reset_hit_counts();
+        }
+        ControlResponse::RuleStats { stats }
+    }
+
+    fn handle_config_diff(&self) -> ControlResponse {
+        let (profile_name, base_doc, compiled_profile, module_reports) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                guard.name.clone(),
+                guard.doc.clone(),
+                guard.profile.clone(),
+                guard.module_reports.clone(),
+            )
+        };
+        let temp_rules = self
+            .state
+            .temp_rules
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut overlays = Vec::new();
+        for rule in &temp_rules {
+            overlays.push(ConfigDiffOverlayItem {
+                kind: "temp_rule".to_owned(),
+                source: "temp".to_owned(),
+                detail: rule.clone(),
+            });
+        }
+        let active_modules: Vec<String> = module_reports
+            .iter()
+            .filter(|r| r.applied)
+            .map(|r| r.id.clone())
+            .collect();
+        if let Ok(base_profile) = base_doc.compile() {
+            if base_profile.general.skip_proxy != compiled_profile.general.skip_proxy {
+                overlays.push(ConfigDiffOverlayItem {
+                    kind: "general".to_owned(),
+                    source: "modules".to_owned(),
+                    detail: format!(
+                        "skip-proxy: {} -> {} entries",
+                        base_profile.general.skip_proxy.len(),
+                        compiled_profile.general.skip_proxy.len()
+                    ),
+                });
+            }
+            if base_profile.general.always_real_ip != compiled_profile.general.always_real_ip {
+                overlays.push(ConfigDiffOverlayItem {
+                    kind: "general".to_owned(),
+                    source: "modules".to_owned(),
+                    detail: format!(
+                        "always-real-ip: {} -> {} entries",
+                        base_profile.general.always_real_ip.len(),
+                        compiled_profile.general.always_real_ip.len()
+                    ),
+                });
+            }
+            if base_profile.general.read_etc_hosts != compiled_profile.general.read_etc_hosts {
+                overlays.push(ConfigDiffOverlayItem {
+                    kind: "general".to_owned(),
+                    source: "modules".to_owned(),
+                    detail: format!(
+                        "read-etc-hosts: {} -> {}",
+                        base_profile.general.read_etc_hosts,
+                        compiled_profile.general.read_etc_hosts
+                    ),
+                });
+            }
+            if base_profile.general.ipv6 != compiled_profile.general.ipv6 {
+                overlays.push(ConfigDiffOverlayItem {
+                    kind: "general".to_owned(),
+                    source: "modules".to_owned(),
+                    detail: format!(
+                        "ipv6: {} -> {}",
+                        base_profile.general.ipv6, compiled_profile.general.ipv6
+                    ),
+                });
+            }
+            if compiled_profile.hosts.len() > base_profile.hosts.len() {
+                for entry in &compiled_profile.hosts[base_profile.hosts.len()..] {
+                    overlays.push(ConfigDiffOverlayItem {
+                        kind: "host".to_owned(),
+                        source: "modules".to_owned(),
+                        detail: format!("{} = {:?}", entry.host, entry.value),
+                    });
+                }
+            }
+        }
+        for report in &module_reports {
+            if !report.applied {
+                continue;
+            }
+            let src = format!("module:{}", report.id);
+            for line in &report.rule_lines {
+                overlays.push(ConfigDiffOverlayItem {
+                    kind: "rule".to_owned(),
+                    source: src.clone(),
+                    detail: line.clone(),
+                });
+            }
+        }
+        ControlResponse::ConfigDiff(ConfigDiffReport {
+            profile_name,
+            active_modules,
+            temp_rule_count: temp_rules.len(),
+            overlays,
+        })
+    }
+
+    async fn handle_rollback_profile(&self) -> ControlResponse {
+        let _reload_guard = self.state.reload_lock.lock().await;
+        let (name, path) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (guard.name.clone(), guard.path.clone())
+        };
+        let prev_path = profile_prev_path(&path);
+        match std::fs::symlink_metadata(&prev_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    format!(
+                        "refusing to rollback from non-regular or symlink backup '{}'",
+                        prev_path.display()
+                    ),
+                );
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return error_resp(
+                    ControlErrorCode::NotFound,
+                    format!(
+                        "no rollback backup '{}' exists for profile '{name}'",
+                        prev_path.display()
+                    ),
+                );
+            }
+            Err(err) => return error_resp(ControlErrorCode::Internal, err.to_string()),
+        }
+        let prev_content = match tokio::fs::read_to_string(&prev_path).await {
+            Ok(text) => text,
+            Err(err) => return error_resp(ControlErrorCode::Internal, err.to_string()),
+        };
+        if let Err(err) = validate_profile_text(&prev_content) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("rollback backup failed validation: {err}"),
+            );
+        }
+        if let Err(err) = atomic_write_private_file(&path, prev_content.as_bytes()) {
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+        match self
+            .state
+            .apply_profile_locked(name, path, prev_content)
+            .await
+        {
+            Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
+            Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+        }
+    }
+
+    fn handle_query_fake_ip(&self, query: Option<&str>, limit: usize) -> ControlResponse {
+        let cap = if limit == 0 { 100 } else { limit.min(1000) };
+        let entries = self
+            .state
+            .dns_resolver
+            .load()
+            .pool()
+            .search_entries(query, cap)
+            .into_iter()
+            .map(|(ip, domain)| FakeIpEntry {
+                ip: ip.to_string(),
+                domain,
+            })
+            .collect();
+        ControlResponse::FakeIpEntries { entries }
+    }
+
+    fn handle_flush_dns(&self) -> ControlResponse {
+        let cleared = self.state.dns_resolver.load().flush_ephemeral_state();
+        ControlResponse::DnsFlushed {
+            cleared_fake_ip_entries: cleared,
+        }
+    }
+
+    async fn handle_http_probe(
+        &self,
+        url: &str,
+        policy: Option<&str>,
+        method: Option<&str>,
+    ) -> ControlResponse {
+        let method_clean = method.unwrap_or("HEAD").trim().to_ascii_uppercase();
+        if method_clean != "HEAD" && method_clean != "GET" {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("unsupported http-probe method '{method_clean}' (expected HEAD or GET)"),
+            );
+        }
+        let parsed = match ParsedUrl::parse(url) {
+            Ok(u) => u,
+            Err(err) => return error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+        };
+
+        let snap = self.state.policy_lookup.load();
+        let action = match policy.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(explicit) => {
+                if explicit.eq_ignore_ascii_case("DIRECT") {
+                    RuleAction::Direct
+                } else if explicit.eq_ignore_ascii_case("REJECT") {
+                    RuleAction::Reject
+                } else {
+                    RuleAction::Policy(explicit.to_owned())
+                }
+            }
+            None => {
+                let target = parsed.to_target_addr();
+                let meta = SessionMeta {
+                    protocol: TransportProtocol::Tcp,
+                    inbound: InboundSource::Http,
+                    domain_source: matches!(target.host, TargetHost::Domain(_))
+                        .then_some(DomainSource::ProxyLiteral),
+                    target,
+                    src_addr: None,
+                    process_name: None,
+                    process_pid: None,
+                };
+                self.state
+                    .router_engine
+                    .evaluate_readonly(&meta, None, self.state.dns_resolver.as_ref())
+                    .await
+                    .action
+            }
+        };
+
+        let resolved_policy = action.to_string();
+        let Some((dialer, outbound_chain, _)) = snap.resolve_with_chain(&action) else {
+            return ControlResponse::HttpProbe(HttpProbeReport {
+                url_redacted: redact_url_token(url),
+                method: method_clean,
+                resolved_policy: resolved_policy.clone(),
+                outbound_chain: vec![resolved_policy.clone()],
+                tcp_connect_ms: None,
+                tls_handshake_ms: None,
+                ttfb_ms: None,
+                total_ms: 0,
+                status_code: None,
+                status_line: None,
+                alpn: None,
+                error: Some(format!("policy '{resolved_policy}' rejected or not found")),
+            });
+        };
+
+        let timeout_secs = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .general
+            .test_timeout_secs
+            .max(1);
+        let probe_timeout = Duration::from_secs(timeout_secs.max(5));
+        let outcome = self
+            .state
+            .fetcher
+            .probe_http(url, &method_clean, dialer.as_ref(), probe_timeout)
+            .await;
+        ControlResponse::HttpProbe(HttpProbeReport {
+            url_redacted: outcome.url_redacted,
+            method: outcome.method,
+            resolved_policy,
+            outbound_chain,
+            tcp_connect_ms: outcome.tcp_connect_ms,
+            tls_handshake_ms: outcome.tls_handshake_ms,
+            ttfb_ms: outcome.ttfb_ms,
+            total_ms: outcome.total_ms,
+            status_code: outcome.status_code,
+            status_line: outcome.status_line,
+            alpn: outcome.alpn,
+            error: outcome.error,
+        })
+    }
 }
 
 impl ControlHandler for DaemonControlHandler {
@@ -1266,6 +1888,7 @@ struct OverviewTelemetryCopy {
     pf_anchor_active: bool,
     tier1_dns_rtt_ms: Option<u64>,
     tier2_dns_rtt_ms: Option<u64>,
+    last_reload_error: Option<String>,
 }
 
 impl crate::engine::RuntimeTelemetry {
@@ -1279,7 +1902,28 @@ impl crate::engine::RuntimeTelemetry {
             pf_anchor_active: self.pf_anchor_active,
             tier1_dns_rtt_ms: self.tier1_dns_rtt_ms,
             tier2_dns_rtt_ms: self.tier2_dns_rtt_ms,
+            last_reload_error: self.last_reload_error.clone(),
         }
+    }
+}
+
+fn profile_prev_path(profile_path: &Path) -> std::path::PathBuf {
+    let mut os = profile_path.as_os_str().to_os_string();
+    os.push(".prev");
+    std::path::PathBuf::from(os)
+}
+
+fn backup_profile_prev(profile_path: &Path) -> Result<(), String> {
+    match std::fs::read(profile_path) {
+        Ok(bytes) => {
+            let prev = profile_prev_path(profile_path);
+            atomic_write_private_file(&prev, &bytes).map_err(|err| err.to_string())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "failed to read '{}' for rollback backup: {err}",
+            profile_path.display()
+        )),
     }
 }
 

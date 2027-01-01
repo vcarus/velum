@@ -103,6 +103,10 @@ pub struct OverviewSnapshot {
     pub pf_anchor_active: bool,
     /// Optional NTP clock-skew warning for `bauta` 2-min / SS-2022 30-s replay windows.
     pub clock_skew_warning: Option<String>,
+    /// Optional error message from the most recent failed file-watch, `SIGHUP`, or RPC reload
+    /// while the daemon continues serving the previous valid profile (cleared on next success).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reload_error: Option<String>,
 }
 
 /// Visual summary card for a standalone `[Proxy]` outbound.
@@ -829,6 +833,132 @@ pub struct SurgeImportPreview {
     pub report: ImportReport,
 }
 
+/// Single notable skipped or near-miss rule recorded by [`ControlRequest::ExplainRule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleExplainStepView {
+    /// Zero-based rule index inside the compiled snapshot.
+    pub index: usize,
+    /// Origin layer (`"profile"`, `"temp"`, or `"module:<id>"`).
+    pub source: String,
+    /// One-based source line number.
+    pub line: u32,
+    /// Human-readable rule summary.
+    pub summary: String,
+    /// Concise reason why this rule did not match.
+    pub reason: String,
+}
+
+/// Complete rule explanation trace returned by [`ControlRequest::ExplainRule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleExplainReport {
+    /// Queried destination host.
+    pub host: String,
+    /// Queried destination port.
+    pub port: u16,
+    /// Queried transport protocol.
+    pub protocol: TransportProtocol,
+    /// `true` when Tier-2 DNS resolution ran during explanation.
+    pub tier2_dns_ran: bool,
+    /// Resolved IP addresses used for IP/GeoIP/ASN rule evaluation, if any.
+    pub resolved_ips: Vec<String>,
+    /// Origin layer of the winning rule (`"profile"`, `"temp"`, or `"module:<id>"`).
+    pub winning_source: String,
+    /// Zero-based index of the winning rule.
+    pub winning_index: usize,
+    /// One-based source line number of the winning rule.
+    pub winning_line: u32,
+    /// Winning rule summary.
+    pub winning_summary: String,
+    /// Winning action or policy name.
+    pub winning_action: String,
+    /// Resolved outbound policy chain labels.
+    pub outbound_chain: Vec<String>,
+    /// Rule evaluation time in microseconds.
+    pub eval_micros: u64,
+    /// Up to 32 notable skipped/near-miss rules encountered before the winner.
+    pub skipped: Vec<RuleExplainStepView>,
+}
+
+/// Per-rule hit count row returned by [`ControlRequest::RuleStats`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleHitStatView {
+    /// Zero-based rule index inside the active snapshot.
+    pub index: usize,
+    /// Origin layer (`"profile"`, `"temp"`, or `"module:<id>"`).
+    pub source: String,
+    /// One-based source line number.
+    pub line: u32,
+    /// Human-readable rule summary.
+    pub summary: String,
+    /// Target policy or built-in action.
+    pub action: String,
+    /// Cumulative hit count since snapshot creation or last reset.
+    pub hits: u64,
+}
+
+/// One active overlay entry relative to base `default.conf` returned by
+/// [`ControlRequest::ConfigDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigDiffOverlayItem {
+    /// Entry category (`"general"`, `"host"`, `"rule"`, or `"temp_rule"`).
+    pub kind: String,
+    /// Origin (`"module:<id>"` or `"temp"`).
+    pub source: String,
+    /// Redacted human-readable diff summary.
+    pub detail: String,
+}
+
+/// Active runtime overlay summary returned by [`ControlRequest::ConfigDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigDiffReport {
+    /// Active profile name.
+    pub profile_name: String,
+    /// Enabled runtime `.sgmodule` identifiers applied onto this profile.
+    pub active_modules: Vec<String>,
+    /// Count of active in-memory ephemeral rules (`velumctl rule temp`).
+    pub temp_rule_count: usize,
+    /// Ordered overlay deltas applied on top of base `.conf`.
+    pub overlays: Vec<ConfigDiffOverlayItem>,
+}
+
+/// Single Fake-IP pool mapping returned by [`ControlRequest::QueryFakeIp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FakeIpEntry {
+    /// Allocated Fake-IPv4 address (`198.18.x.y`).
+    pub ip: String,
+    /// Normalized domain name mapped to `ip`.
+    pub domain: String,
+}
+
+/// Phase-timed diagnostic HTTP probe report returned by [`ControlRequest::HttpProbe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpProbeReport {
+    /// Secret-redacted URL (`scheme://host[:port]/[REDACTED]`).
+    pub url_redacted: String,
+    /// HTTP method sent (`"HEAD"` or `"GET"`).
+    pub method: String,
+    /// Policy or group name used for dialing.
+    pub resolved_policy: String,
+    /// Expanded outbound chain labels.
+    pub outbound_chain: Vec<String>,
+    /// TCP connect time in milliseconds.
+    pub tcp_connect_ms: Option<u64>,
+    /// TLS handshake time in milliseconds (`None` for loopback `http://`).
+    pub tls_handshake_ms: Option<u64>,
+    /// Time to first response byte in milliseconds.
+    pub ttfb_ms: Option<u64>,
+    /// Total end-to-end duration in milliseconds.
+    pub total_ms: u64,
+    /// Parsed HTTP status code, if received.
+    pub status_code: Option<u16>,
+    /// Raw HTTP status line, if received.
+    pub status_line: Option<String>,
+    /// Negotiated TLS ALPN protocol, if any.
+    pub alpn: Option<String>,
+    /// Error detail if any phase failed.
+    pub error: Option<String>,
+}
+
 /// Dry-run rule trace returned by [`ControlRequest::DryRunRule`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DryRunRuleResult {
@@ -1052,6 +1182,60 @@ pub enum ControlRequest {
         /// Stable module identifier.
         id: String,
     },
+    /// List active in-memory ephemeral rules (`velumctl rule temp list`).
+    ListTempRules,
+    /// Prepend a validated ephemeral rule in memory without modifying `default.conf`.
+    AddTempRule {
+        /// Surge `[Rule]` line to prepend.
+        rule_line: String,
+    },
+    /// Remove an ephemeral rule by 0-based index or exact line text.
+    RemoveTempRule {
+        /// Zero-based index string or exact rule text.
+        target: String,
+    },
+    /// Clear all active ephemeral in-memory rules.
+    ClearTempRules,
+    /// Explain rule evaluation with skipped/near-miss diagnostics and winning origin layer.
+    ExplainRule {
+        /// Destination domain or IP literal.
+        host: String,
+        /// Destination TCP/UDP port.
+        port: u16,
+        /// Transport protocol.
+        protocol: TransportProtocol,
+        /// Optional simulated originating process name.
+        process_name: Option<String>,
+        /// Optional simulated inbound listener port.
+        inbound_port: Option<u16>,
+    },
+    /// Return per-rule cumulative match counters, optionally resetting counters afterward.
+    RuleStats {
+        /// Reset all counters to zero after capturing the snapshot when `true`.
+        reset: bool,
+    },
+    /// Report active `.sgmodule` and ephemeral `rule temp` overlays relative to base `.conf`.
+    ConfigDiff,
+    /// Restore `<active>.conf.prev` backup onto `<active>.conf` and hot-reload.
+    RollbackProfile,
+    /// Search or list recent entries in the live Fake-IP LRU pool.
+    QueryFakeIp {
+        /// Optional exact Fake-IP or case-insensitive domain substring filter.
+        query: Option<String>,
+        /// Maximum entries to return (default `100`).
+        limit: usize,
+    },
+    /// Clear ephemeral DNS / Fake-IP pool mappings without disrupting listeners.
+    FlushDns,
+    /// Run a phase-timed HTTP/1.1 `HEAD` or `GET` probe through an explicit or rule-matched policy.
+    HttpProbe {
+        /// Target `https://` URL (or loopback `http://` in test mode).
+        url: String,
+        /// Optional explicit policy or group name; evaluates `[Rule]` when `None`.
+        policy: Option<String>,
+        /// Optional HTTP method (`"HEAD"` default or `"GET"`).
+        method: Option<String>,
+    },
     /// Trace two-phase rule matching and outbound chain selection without sending network traffic.
     DryRunRule {
         /// Destination domain or IP literal.
@@ -1148,6 +1332,33 @@ pub enum ControlResponse {
         /// Installed or updated module summary.
         module: ModuleView,
     },
+    /// Response to [`ControlRequest::ListTempRules`], [`ControlRequest::AddTempRule`],
+    /// [`ControlRequest::RemoveTempRule`], or [`ControlRequest::ClearTempRules`].
+    TempRules {
+        /// Active ephemeral in-memory rule lines in evaluation order.
+        rules: Vec<String>,
+    },
+    /// Response to [`ControlRequest::ExplainRule`].
+    RuleExplain(RuleExplainReport),
+    /// Response to [`ControlRequest::RuleStats`].
+    RuleStats {
+        /// Per-rule cumulative match statistics.
+        stats: Vec<RuleHitStatView>,
+    },
+    /// Response to [`ControlRequest::ConfigDiff`].
+    ConfigDiff(ConfigDiffReport),
+    /// Response to [`ControlRequest::QueryFakeIp`].
+    FakeIpEntries {
+        /// Matching Fake-IP pool entries ordered most-recent first.
+        entries: Vec<FakeIpEntry>,
+    },
+    /// Response to [`ControlRequest::FlushDns`].
+    DnsFlushed {
+        /// Count of evicted Fake-IP mappings.
+        cleared_fake_ip_entries: usize,
+    },
+    /// Response to [`ControlRequest::HttpProbe`].
+    HttpProbe(HttpProbeReport),
     /// Response to [`ControlRequest::DryRunRule`].
     DryRunRule(DryRunRuleResult),
     /// Response to [`ControlRequest::ProbeDns`].

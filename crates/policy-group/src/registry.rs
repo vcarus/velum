@@ -14,9 +14,13 @@ use crate::{
     probe_udp_dns_domain,
 };
 
+/// Callback computing a `smart` priority multiplier for a flattened member name (including members
+/// pulled in via `include-other-group`).
+pub type PriorityMultiplierFn = Arc<dyn Fn(&str) -> f64 + Send + Sync>;
+
 /// Declarative specification for constructing a `select` or `smart` policy group inside
 /// [`PolicyRegistry`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GroupSpec {
     /// Policy group name referenced by rules and parent groups.
     pub name: String,
@@ -29,6 +33,14 @@ pub struct GroupSpec {
     pub include_other_groups: Vec<String>,
     /// Optional scoring configuration when `kind == GroupKind::Smart`.
     pub smart_config: Option<SmartConfig>,
+    /// Optional per-member `policy-priority` scoring multipliers (`member_name -> factor`).
+    pub member_priorities: HashMap<String, f64>,
+    /// Optional dynamic `policy-priority` multiplier resolver evaluated AFTER flattening
+    /// `include_other_groups` so included group members inherit `policy-priority` rules.
+    pub priority_resolver: Option<PriorityMultiplierFn>,
+    /// Optional traffic-driven half-open recovery probe `(target, timeout, stale_interval)` for
+    /// `SmartGroup`.
+    pub recovery_probe: Option<(ProbeTarget, Duration, Duration)>,
     /// Whether the group should be hidden in compact UI policy menus.
     pub hidden: bool,
     /// Optional default HTTP/HTTPS probe URL configured on this group.
@@ -37,6 +49,25 @@ pub struct GroupSpec {
     pub test_udp: Option<TargetAddr>,
     /// Optional custom DNS query domain for `test_udp` (`domain@server` syntax).
     pub test_udp_domain: Option<String>,
+}
+
+impl std::fmt::Debug for GroupSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupSpec")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("members", &self.members)
+            .field("include_other_groups", &self.include_other_groups)
+            .field("smart_config", &self.smart_config)
+            .field("member_priorities", &self.member_priorities)
+            .field("has_priority_resolver", &self.priority_resolver.is_some())
+            .field("recovery_probe", &self.recovery_probe)
+            .field("hidden", &self.hidden)
+            .field("test_url", &self.test_url)
+            .field("test_udp", &self.test_udp)
+            .field("test_udp_domain", &self.test_udp_domain)
+            .finish()
+    }
 }
 
 /// Registered policy entry stored inside [`PolicyRegistry`].
@@ -249,7 +280,22 @@ impl PolicyRegistry {
                 }
                 GroupKind::Smart => {
                     let cfg = spec.smart_config.unwrap_or_default();
-                    let group = SmartGroup::new(spec.name.as_str(), dialers, cfg)?;
+                    let mut group = SmartGroup::new(spec.name.as_str(), dialers, cfg)?;
+                    let mut merged_priorities = spec.member_priorities.clone();
+                    if let Some(resolver) = &spec.priority_resolver {
+                        for m in &member_names {
+                            let mult = resolver(m);
+                            if (mult - 1.0).abs() > f64::EPSILON {
+                                merged_priorities.entry(m.clone()).or_insert(mult);
+                            }
+                        }
+                    }
+                    if !merged_priorities.is_empty() {
+                        group = group.with_member_priorities(merged_priorities);
+                    }
+                    if let Some((ref target, timeout, stale_interval)) = spec.recovery_probe {
+                        group = group.with_recovery_probe(target.clone(), timeout, stale_interval);
+                    }
                     PolicyNode::Smart(Arc::new(group))
                 }
             };

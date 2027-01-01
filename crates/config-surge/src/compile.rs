@@ -16,7 +16,7 @@ use crate::error::{ConfigError, ProfileWarning, WarningCode};
 use crate::model::{
     BautaDatapath, BautaProxyConfig, BlockQuicMode, BuiltInPolicy, GeneralConfig, HostEntry,
     HostValue, IpVersionPref, MasqueProxyConfig, MlDsaAlgorithm, NamedProxy, ParsedRuleLine,
-    ProxyConfig, ProxyGroupConfig, ProxyGroupKind, RuleExpr, RuleKind, RuleOptions,
+    ProxyBlockQuic, ProxyConfig, ProxyGroupConfig, ProxyGroupKind, RuleExpr, RuleKind, RuleOptions,
     ShadowsocksCipher, ShadowsocksProxyConfig, UdpUnsupportedBehaviour, VelumProfile,
 };
 use crate::mtproto::MtProtoSecret;
@@ -181,6 +181,8 @@ fn compile_general_section(
     general: &mut GeneralConfig,
     warnings: &mut Vec<ProfileWarning>,
 ) -> Result<(), ConfigError> {
+    let mut ipv6_vif_setting: Option<Ipv6VifSetting> = None;
+
     for (offset, raw) in section.lines.iter().enumerate() {
         let line_no = header_line + offset + 1;
         if is_blank_or_comment(&raw.text) {
@@ -221,7 +223,7 @@ fn compile_general_section(
                 general.ipv6 = parse_bool(val, line_no, "General", "ipv6")?;
             }
             "ipv6-vif" => {
-                general.ipv6_vif = parse_ipv6_vif(val, line_no)?;
+                ipv6_vif_setting = Some(parse_ipv6_vif(val, line_no)?);
             }
             "vif-lockdown" => {
                 general.vif_lockdown = parse_bool(val, line_no, "General", "vif-lockdown")?;
@@ -318,6 +320,15 @@ fn compile_general_section(
                 ));
             }
         }
+    }
+    // Resolve `ipv6-vif = auto` after the entire `[General]` section so key order never matters:
+    // Surge 6.13.1 enables IPv6 VIF under `auto` strictly when `ipv6 = true`.
+    if let Some(setting) = ipv6_vif_setting {
+        general.ipv6_vif = match setting {
+            Ipv6VifSetting::Always => true,
+            Ipv6VifSetting::Auto => general.ipv6,
+            Ipv6VifSetting::Disable => false,
+        };
     }
     Ok(())
 }
@@ -478,6 +489,7 @@ fn parse_bauta_proxy(
         initial_rtt_ms: None,
         datapath: BautaDatapath::Auto,
         ip_version: IpVersionPref::Dual,
+        block_quic: ProxyBlockQuic::Adaptive,
         underlying_proxy: None,
     };
 
@@ -530,6 +542,7 @@ fn parse_bauta_proxy(
                 cfg.datapath = parse_bauta_datapath(&val, line_no)?;
             }
             "ip-version" => cfg.ip_version = parse_ip_version(&val, line_no)?,
+            "block-quic" => cfg.block_quic = parse_proxy_block_quic(&val, line_no)?,
             "underlying-proxy" => cfg.underlying_proxy = non_empty_opt(&val),
             "tfo" | "fast-open" | "mptcp" | "tos" | "test-url" | "test-timeout" | "interface" => {}
             _ => {
@@ -594,6 +607,7 @@ fn parse_masque_proxy(
         ml_dsa_algorithm: None,
         ech_config: None,
         ip_version: IpVersionPref::Dual,
+        block_quic: ProxyBlockQuic::Adaptive,
         underlying_proxy: None,
     };
 
@@ -627,6 +641,7 @@ fn parse_masque_proxy(
             "ml-dsa-algorithm" => cfg.ml_dsa_algorithm = Some(parse_ml_dsa_alg(&val, line_no)?),
             "ech-config" => cfg.ech_config = non_empty_opt(&val),
             "ip-version" => cfg.ip_version = parse_ip_version(&val, line_no)?,
+            "block-quic" => cfg.block_quic = parse_proxy_block_quic(&val, line_no)?,
             "underlying-proxy" => cfg.underlying_proxy = non_empty_opt(&val),
             "tfo" | "fast-open" | "mptcp" | "tos" | "test-url" | "test-timeout" | "interface" => {}
             _ => {
@@ -671,6 +686,7 @@ fn parse_ss_proxy(
     let mut udp_relay = false;
     let mut eih: Vec<Zeroizing<String>> = Vec::new();
     let mut ip_version = IpVersionPref::Dual;
+    let mut block_quic = ProxyBlockQuic::Adaptive;
     let mut underlying_proxy = None;
 
     for token in &tokens[3..] {
@@ -731,6 +747,7 @@ fn parse_ss_proxy(
                 }
             }
             "ip-version" => ip_version = parse_ip_version(&val, line_no)?,
+            "block-quic" => block_quic = parse_proxy_block_quic(&val, line_no)?,
             "underlying-proxy" => underlying_proxy = non_empty_opt(&val),
             // Out-of-scope obfs and ShadowTLS transports cannot run as plain Shadowsocks (V001).
             "obfs" | "obfs-host" | "obfs-uri"
@@ -797,6 +814,7 @@ fn parse_ss_proxy(
         udp_relay,
         eih,
         ip_version,
+        block_quic,
         underlying_proxy,
     }))
 }
@@ -850,6 +868,7 @@ fn compile_proxy_group_section(
             members: Vec::new(),
             policy_paths: Vec::new(),
             policy_regex_filter: None,
+            policy_priorities: Vec::new(),
             include_other_groups: Vec::new(),
             include_all_proxies: false,
             hidden: false,
@@ -875,6 +894,46 @@ fn compile_proxy_group_section(
                     }
                     "policy-regex-filter" => {
                         group.policy_regex_filter = non_empty_opt(&val);
+                    }
+                    "policy-priority" => {
+                        for pair in val.split(';') {
+                            let item = pair.trim();
+                            if item.is_empty() {
+                                continue;
+                            }
+                            let Some((pat_raw, factor_raw)) = item.rsplit_once(':') else {
+                                return Err(ConfigError::at(
+                                    line_no,
+                                    "Proxy Group",
+                                    format!(
+                                        "invalid policy-priority entry '{item}' on group '{name}' (expected 'pattern:multiplier')"
+                                    ),
+                                ));
+                            };
+                            let pat = pat_raw.trim();
+                            let factor: f64 = factor_raw.trim().parse().map_err(|_| {
+                                ConfigError::at(
+                                    line_no,
+                                    "Proxy Group",
+                                    format!(
+                                        "invalid policy-priority multiplier '{factor_raw}' on group '{name}'"
+                                    ),
+                                )
+                            })?;
+                            if pat.is_empty()
+                                || !factor.is_finite()
+                                || !(0.05..=20.0).contains(&factor)
+                            {
+                                return Err(ConfigError::at(
+                                    line_no,
+                                    "Proxy Group",
+                                    format!(
+                                        "policy-priority '{item}' on group '{name}' must have non-empty pattern and multiplier in 0.05..=20.0"
+                                    ),
+                                ));
+                            }
+                            group.policy_priorities.push((pat.to_owned(), factor));
+                        }
                     }
                     "include-other-group" => {
                         for item in val.split(',') {
@@ -1354,8 +1413,10 @@ pub(crate) enum RulePlatformTag {
 
 impl RulePlatformTag {
     pub(crate) const fn matches_current_platform(self) -> bool {
+        // Treat desktop targets (macOS, Linux CI/lab) uniformly as desktop/macOS for Surge's
+        // 3-target (`mac`/`ios`/`tvos`) model.
         match self {
-            Self::Macos => cfg!(target_os = "macos"),
+            Self::Macos => !cfg!(any(target_os = "ios", target_os = "tvos")),
             Self::Ios => cfg!(target_os = "ios"),
             Self::Tvos => cfg!(target_os = "tvos"),
         }
@@ -1567,15 +1628,23 @@ fn parse_bool(val: &str, line_no: usize, section: &str, key: &str) -> Result<boo
     }
 }
 
-fn parse_ipv6_vif(val: &str, line_no: usize) -> Result<bool, ConfigError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ipv6VifSetting {
+    Always,
+    Auto,
+    Disable,
+}
+
+fn parse_ipv6_vif(val: &str, line_no: usize) -> Result<Ipv6VifSetting, ConfigError> {
     match val.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "1" | "on" | "enable" | "enabled" | "always" | "auto" => Ok(true),
-        "false" | "no" | "0" | "off" | "disable" | "disabled" => Ok(false),
+        "true" | "yes" | "1" | "on" | "enable" | "enabled" | "always" => Ok(Ipv6VifSetting::Always),
+        "auto" => Ok(Ipv6VifSetting::Auto),
+        "false" | "no" | "0" | "off" | "disable" | "disabled" => Ok(Ipv6VifSetting::Disable),
         other => Err(ConfigError::at(
             line_no,
             "General",
             format!(
-                "invalid ipv6-vif value '{other}' (expected true/always/auto/enabled or false/disabled)"
+                "invalid ipv6-vif value '{other}' (expected always/true, auto, or disable/false)"
             ),
         )),
     }
@@ -1583,14 +1652,31 @@ fn parse_ipv6_vif(val: &str, line_no: usize) -> Result<bool, ConfigError> {
 
 fn parse_block_quic(val: &str, line_no: usize) -> Result<BlockQuicMode, ConfigError> {
     match val.trim().to_ascii_lowercase().as_str() {
-        "false" | "off" | "0" | "disable" | "disabled" => Ok(BlockQuicMode::Off),
-        "true" | "on" | "1" | "auto" | "adaptive" | "all-proxy" => Ok(BlockQuicMode::On),
+        "always-allow" | "false" | "off" | "0" | "disable" | "disabled" => Ok(BlockQuicMode::Off),
+        "per-policy" => Ok(BlockQuicMode::PerPolicy),
+        "adaptive" => Ok(BlockQuicMode::Adaptive),
+        "all-proxy" | "true" | "on" | "1" => Ok(BlockQuicMode::On),
         "all" | "always" => Ok(BlockQuicMode::All),
         other => Err(ConfigError::at(
             line_no,
             "General",
             format!(
-                "invalid block-quic value '{other}' (expected false/off, true/on/auto/adaptive, or all)"
+                "invalid [General] block-quic value '{other}' (valid values: per-policy, adaptive, all-proxy/on, always-allow/off, all)"
+            ),
+        )),
+    }
+}
+
+fn parse_proxy_block_quic(val: &str, line_no: usize) -> Result<ProxyBlockQuic, ConfigError> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "auto" | "adaptive" => Ok(ProxyBlockQuic::Adaptive),
+        "on" | "true" | "1" | "all-proxy" => Ok(ProxyBlockQuic::On),
+        "off" | "false" | "0" | "always-allow" | "disable" | "disabled" => Ok(ProxyBlockQuic::Off),
+        other => Err(ConfigError::at(
+            line_no,
+            "Proxy",
+            format!(
+                "invalid [Proxy] block-quic value '{other}' (valid values: auto, adaptive, on, off)"
             ),
         )),
     }

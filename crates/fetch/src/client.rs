@@ -3,7 +3,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use rustls::ClientConfig;
@@ -19,6 +19,34 @@ use velum_core_types::{OutboundDialer, ProxyStream};
 use crate::FetchError;
 use crate::cache::CachedResourceMeta;
 use crate::url::{ParsedUrl, Scheme};
+
+/// Maximum response body bytes drained and discarded by [`ResourceFetcher::probe_http`].
+const MAX_HTTP_PROBE_DRAIN_BYTES: usize = 64 * 1024;
+
+/// Phase-timed diagnostic result returned by [`ResourceFetcher::probe_http`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpProbeOutcome {
+    /// Redacted URL (`scheme://host[:port]/[REDACTED]`).
+    pub url_redacted: String,
+    /// HTTP method sent (`"HEAD"` or `"GET"`).
+    pub method: String,
+    /// TCP connect latency through the dialer in milliseconds.
+    pub tcp_connect_ms: Option<u64>,
+    /// TLS handshake latency in milliseconds (`None` for loopback `http://`).
+    pub tls_handshake_ms: Option<u64>,
+    /// Time from request send to first response header byte in milliseconds.
+    pub ttfb_ms: Option<u64>,
+    /// Total end-to-end probe duration in milliseconds.
+    pub total_ms: u64,
+    /// Parsed HTTP status code, if a response arrived.
+    pub status_code: Option<u16>,
+    /// Raw HTTP status line (for example `"HTTP/1.1 200 OK"`).
+    pub status_line: Option<String>,
+    /// Negotiated TLS ALPN protocol, if any.
+    pub alpn: Option<String>,
+    /// Human-readable error message when any phase failed.
+    pub error: Option<String>,
+}
 
 /// Default HTTP `User-Agent` advertised on resource and subscription fetches so Surge-aware
 /// subscription endpoints return native Surge proxy lists.
@@ -255,6 +283,175 @@ impl ResourceFetcher {
         })
     }
 
+    /// Executes a single-hop diagnostic HTTP/1.1 `HEAD` or `GET` probe through `dialer`, measuring
+    /// TCP connect, TLS handshake (plus negotiated ALPN), TTFB, and total duration while draining
+    /// at most `64 KiB` of response body without persisting any payload (V001).
+    pub async fn probe_http(
+        &self,
+        raw_url: &str,
+        method: &str,
+        dialer: &dyn OutboundDialer,
+        probe_timeout: Duration,
+    ) -> HttpProbeOutcome {
+        let total_started = Instant::now();
+        let method_upper = method.trim().to_ascii_uppercase();
+        let method_clean = if method_upper == "GET" {
+            "GET".to_owned()
+        } else {
+            "HEAD".to_owned()
+        };
+        let parsed = match ParsedUrl::parse(raw_url) {
+            Ok(u) => u,
+            Err(err) => {
+                return HttpProbeOutcome {
+                    url_redacted: crate::url::redact_fetch_url(raw_url),
+                    method: method_clean,
+                    tcp_connect_ms: None,
+                    tls_handshake_ms: None,
+                    ttfb_ms: None,
+                    total_ms: dur_to_ms(total_started.elapsed()),
+                    status_code: None,
+                    status_line: None,
+                    alpn: None,
+                    error: Some(err.to_string()),
+                };
+            }
+        };
+        let url_redacted = parsed.redacted_url_string();
+        if parsed.scheme == Scheme::Http && !(self.allow_loopback_http && parsed.is_loopback()) {
+            return HttpProbeOutcome {
+                url_redacted: url_redacted.clone(),
+                method: method_clean,
+                tcp_connect_ms: None,
+                tls_handshake_ms: None,
+                ttfb_ms: None,
+                total_ms: dur_to_ms(total_started.elapsed()),
+                status_code: None,
+                status_line: None,
+                alpn: None,
+                error: Some(FetchError::HttpNotAllowed(url_redacted).to_string()),
+            };
+        }
+
+        let mut outcome = HttpProbeOutcome {
+            url_redacted,
+            method: method_clean.clone(),
+            tcp_connect_ms: None,
+            tls_handshake_ms: None,
+            ttfb_ms: None,
+            total_ms: 0,
+            status_code: None,
+            status_line: None,
+            alpn: None,
+            error: None,
+        };
+
+        let target = parsed.to_target_addr();
+        let tcp_started = Instant::now();
+        let stream = match timeout(probe_timeout, dialer.dial_tcp(&target, &[])).await {
+            Ok(Ok(s)) => {
+                outcome.tcp_connect_ms = Some(dur_to_ms(tcp_started.elapsed()));
+                s
+            }
+            Ok(Err(err)) => {
+                outcome.error = Some(format!("TCP connect failed: {err}"));
+                outcome.total_ms = dur_to_ms(total_started.elapsed());
+                return outcome;
+            }
+            Err(_) => {
+                outcome.error = Some("TCP connect timed out".to_owned());
+                outcome.total_ms = dur_to_ms(total_started.elapsed());
+                return outcome;
+            }
+        };
+
+        let request = match build_probe_http_request(&parsed, &method_clean, &self.user_agent) {
+            Ok(req) => req,
+            Err(err) => {
+                outcome.error = Some(err.to_string());
+                outcome.total_ms = dur_to_ms(total_started.elapsed());
+                return outcome;
+            }
+        };
+
+        let remaining = probe_timeout.saturating_sub(total_started.elapsed());
+        if remaining.is_zero() {
+            outcome.error = Some("probe timed out".to_owned());
+            outcome.total_ms = dur_to_ms(total_started.elapsed());
+            return outcome;
+        }
+
+        match parsed.scheme {
+            Scheme::Https => {
+                let server_name = match server_name_from_host(&parsed.host) {
+                    Ok(sn) => sn,
+                    Err(err) => {
+                        outcome.error = Some(err.to_string());
+                        outcome.total_ms = dur_to_ms(total_started.elapsed());
+                        return outcome;
+                    }
+                };
+                let tls_started = Instant::now();
+                let connector = TlsConnector::from(self.tls_config.clone());
+                let mut tls_stream =
+                    match timeout(remaining, connector.connect(server_name, stream)).await {
+                        Ok(Ok(s)) => {
+                            outcome.tls_handshake_ms = Some(dur_to_ms(tls_started.elapsed()));
+                            outcome.alpn =
+                                s.get_ref().1.alpn_protocol().map(|b| {
+                                    sanitize_untrusted_text(&String::from_utf8_lossy(b), 64)
+                                });
+                            s
+                        }
+                        Ok(Err(err)) => {
+                            outcome.error = Some(format!("TLS handshake failed: {err}"));
+                            outcome.total_ms = dur_to_ms(total_started.elapsed());
+                            return outcome;
+                        }
+                        Err(_) => {
+                            outcome.error = Some("TLS handshake timed out".to_owned());
+                            outcome.total_ms = dur_to_ms(total_started.elapsed());
+                            return outcome;
+                        }
+                    };
+                let left = probe_timeout.saturating_sub(total_started.elapsed());
+                match timeout(
+                    left,
+                    exchange_http_probe(&mut tls_stream, &request, &method_clean),
+                )
+                .await
+                {
+                    Ok(Ok((ttfb_ms, code, line))) => {
+                        outcome.ttfb_ms = Some(ttfb_ms);
+                        outcome.status_code = Some(code);
+                        outcome.status_line = Some(line);
+                    }
+                    Ok(Err(err)) => outcome.error = Some(err.to_string()),
+                    Err(_) => outcome.error = Some("HTTP response timed out".to_owned()),
+                }
+            }
+            Scheme::Http => {
+                let mut plain = stream;
+                match timeout(
+                    remaining,
+                    exchange_http_probe(&mut plain, &request, &method_clean),
+                )
+                .await
+                {
+                    Ok(Ok((ttfb_ms, code, line))) => {
+                        outcome.ttfb_ms = Some(ttfb_ms);
+                        outcome.status_code = Some(code);
+                        outcome.status_line = Some(line);
+                    }
+                    Ok(Err(err)) => outcome.error = Some(err.to_string()),
+                    Err(_) => outcome.error = Some("HTTP response timed out".to_owned()),
+                }
+            }
+        }
+        outcome.total_ms = dur_to_ms(total_started.elapsed());
+        outcome
+    }
+
     async fn fetch_single_hop(
         &self,
         url: &ParsedUrl,
@@ -296,6 +493,100 @@ fn server_name_from_host(host: &str) -> Result<ServerName<'static>, FetchError> 
     }
     ServerName::try_from(host.to_owned())
         .map_err(|_| FetchError::InvalidUrl(format!("invalid TLS SNI host '{host}'")))
+}
+
+fn dur_to_ms(dur: Duration) -> u64 {
+    u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn build_probe_http_request(
+    url: &ParsedUrl,
+    method: &str,
+    user_agent: &str,
+) -> Result<Vec<u8>, FetchError> {
+    validate_header_value(user_agent, "User-Agent")?;
+    let mut req = String::with_capacity(256);
+    req.push_str(method);
+    req.push(' ');
+    req.push_str(&url.path_and_query);
+    req.push_str(" HTTP/1.1\r\nHost: ");
+    req.push_str(&url.host_header());
+    req.push_str("\r\nUser-Agent: ");
+    req.push_str(user_agent);
+    req.push_str("\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    Ok(req.into_bytes())
+}
+
+async fn exchange_http_probe<S>(
+    stream: &mut S,
+    request: &[u8],
+    method: &str,
+) -> Result<(u64, u16, String), FetchError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let req_started = Instant::now();
+    stream.write_all(request).await?;
+    stream.flush().await?;
+
+    let mut read_buf = BytesMut::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let mut ttfb_ms: Option<u64> = None;
+    let header_end = loop {
+        if let Some(pos) = find_subslice(&read_buf, b"\r\n\r\n") {
+            let end = pos + 4;
+            if end > MAX_HEADER_BYTES {
+                return Err(FetchError::InvalidResponse(
+                    "HTTP response headers exceeded 64 KiB limit".into(),
+                ));
+            }
+            break end;
+        }
+        if read_buf.len() >= MAX_HEADER_BYTES {
+            return Err(FetchError::InvalidResponse(
+                "HTTP response headers exceeded 64 KiB limit".into(),
+            ));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(FetchError::InvalidResponse(
+                "unexpected EOF while reading HTTP response headers".into(),
+            ));
+        }
+        if ttfb_ms.is_none() {
+            ttfb_ms = Some(dur_to_ms(req_started.elapsed()));
+        }
+        read_buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let header_bytes = read_buf.split_to(header_end);
+    let header_text = std::str::from_utf8(&header_bytes).map_err(|_| {
+        FetchError::InvalidResponse("HTTP response headers are not valid UTF-8".into())
+    })?;
+    let status_line_raw = header_text
+        .split("\r\n")
+        .next()
+        .ok_or_else(|| FetchError::InvalidResponse("missing HTTP status line".into()))?;
+    let status_code = parse_status_line(status_line_raw)?;
+    let status_line = sanitize_untrusted_text(status_line_raw, 256);
+
+    // For GET probes, drain and discard up to 64 KiB of body cleanly without persisting payload.
+    if method == "GET" {
+        let mut drained = read_buf.len();
+        let mut sink = [0u8; 4096];
+        while drained < MAX_HTTP_PROBE_DRAIN_BYTES {
+            match stream.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained = drained.saturating_add(n),
+            }
+        }
+    }
+
+    Ok((
+        ttfb_ms.unwrap_or_else(|| dur_to_ms(req_started.elapsed())),
+        status_code,
+        status_line,
+    ))
 }
 
 fn build_http_request(
@@ -510,6 +801,18 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, FetchError> {
     })
 }
 
+fn sanitize_untrusted_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        let safe = if ch.is_control() { ' ' } else { ch };
+        if out.len() + safe.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(safe);
+    }
+    out.trim().to_owned()
+}
+
 fn parse_status_line(line: &str) -> Result<u16, FetchError> {
     let mut parts = line.splitn(3, ' ');
     let version = parts
@@ -517,7 +820,8 @@ fn parse_status_line(line: &str) -> Result<u16, FetchError> {
         .ok_or_else(|| FetchError::InvalidResponse("empty status line".into()))?;
     if !version.starts_with("HTTP/1.") {
         return Err(FetchError::InvalidResponse(format!(
-            "unsupported HTTP version '{version}'"
+            "unsupported HTTP version '{}'",
+            sanitize_untrusted_text(version, 64)
         )));
     }
     let code_str = parts
@@ -525,12 +829,16 @@ fn parse_status_line(line: &str) -> Result<u16, FetchError> {
         .ok_or_else(|| FetchError::InvalidResponse("missing HTTP status code".into()))?;
     if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(FetchError::InvalidResponse(format!(
-            "invalid HTTP status code '{code_str}'"
+            "invalid HTTP status code '{}'",
+            sanitize_untrusted_text(code_str, 64)
         )));
     }
-    code_str
-        .parse::<u16>()
-        .map_err(|_| FetchError::InvalidResponse(format!("invalid HTTP status code '{code_str}'")))
+    code_str.parse::<u16>().map_err(|_| {
+        FetchError::InvalidResponse(format!(
+            "invalid HTTP status code '{}'",
+            sanitize_untrusted_text(code_str, 64)
+        ))
+    })
 }
 
 async fn read_fixed_body<S: AsyncRead + Unpin>(

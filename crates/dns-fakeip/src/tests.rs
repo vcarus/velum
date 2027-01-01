@@ -1915,4 +1915,21 @@ async fn host_aliases_custom_upstreams_and_exclude_simple_hostnames_bypass_fake_
     );
     let resp_fqdn = run_query(&engine, 107, "regular.example.com", RecordType::A).await;
     assert!(is_fake_ip(resp_fqdn.extract_ips()[0]));
+
+    // 7. FakeIpPool::search_entries (IP + domain substring + limit) and flush_ephemeral_state.
+    let pair_a = engine.pool().allocate("alpha.search.test");
+    let _pair_b = engine.pool().allocate("beta.search.test");
+    let by_domain = engine.pool().search_entries(Some("SEARCH.TEST"), 10);
+    assert_eq!(by_domain.len(), 2);
+    assert_eq!(by_domain[0].1, "beta.search.test");
+    let by_ip = engine
+        .pool()
+        .search_entries(Some(&pair_a.v4.to_string()), 10);
+    assert_eq!(
+        by_ip,
+        vec![(IpAddr::V4(pair_a.v4), "alpha.search.test".to_owned())]
+    );
+    let cleared = engine.flush_ephemeral_state();
+    assert!(cleared >= 2);
+    assert!(engine.pool().is_empty());
 }

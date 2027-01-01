@@ -28,19 +28,18 @@ public struct ConfigurationDashboardView: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text("Configuration")
-                    .font(.largeTitle.bold())
-                Spacer()
                 Picker("Section", selection: $selectedTab) {
                     ForEach(ConfigurationTab.allCases) { tab in
                         Text(tab.rawValue).tag(tab)
                     }
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
                 .frame(maxWidth: 640)
+                Spacer()
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+            .padding(.vertical, 12)
 
             if let warnings = store.compiledProfile?.warnings, !warnings.isEmpty {
                 warningSummaryStrip(warnings)
@@ -413,7 +412,7 @@ private struct GeneralInboundDnsTab: View {
                     applyOptionalGeneralKey("mtproto-listen", value: mtprotoListen)
                 }
                 Toggle(
-                    "Allow Wi-Fi / LAN Access (allow-wifi-access)",
+                    "Allow LAN Connections",
                     isOn: boolGeneralBinding(key: "allow-wifi-access", value: general.allowWifiAccess)
                 )
             }
@@ -471,22 +470,22 @@ private struct GeneralInboundDnsTab: View {
     }
 
     private func networkingAndSecuritySection(_ general: GeneralView) -> some View {
-        GroupBox("Enhanced Mode, IPv6 & Fail-Closed Guards") {
+        GroupBox("Enhanced Mode, IPv6 & Guards") {
             VStack(alignment: .leading, spacing: 10) {
                 Toggle(
-                    "Fail-Closed pf vif-lockdown (vif-lockdown)",
+                    "Fail-Closed Lockdown",
                     isOn: boolGeneralBinding(key: "vif-lockdown", value: general.vifLockdown)
                 )
                 Toggle(
-                    "IPv6 Outbound (ipv6)",
+                    "IPv6 Outbound",
                     isOn: boolGeneralBinding(key: "ipv6", value: general.ipv6)
                 )
                 Toggle(
-                    "IPv6 Virtual Interface (ipv6-vif)",
+                    "IPv6 Virtual Interface",
                     isOn: boolGeneralBinding(key: "ipv6-vif", value: general.ipv6Vif)
                 )
                 Toggle(
-                    "Include Local Networks (include-local-networks)",
+                    "Include Local Networks",
                     isOn: boolGeneralBinding(
                         key: "include-local-networks",
                         value: general.includeLocalNetworks
@@ -495,7 +494,7 @@ private struct GeneralInboundDnsTab: View {
 
                 HStack(spacing: 20) {
                     Picker(
-                        "block-quic",
+                        "Block QUIC",
                         selection: Binding(
                             get: { general.blockQuic },
                             set: { mode in
@@ -514,7 +513,7 @@ private struct GeneralInboundDnsTab: View {
                     .frame(maxWidth: 240)
 
                     Picker(
-                        "udp-policy-not-supported-behaviour",
+                        "Unsupported UDP",
                         selection: Binding(
                             get: { general.udpPolicyNotSupportedBehaviour },
                             set: { behaviour in
@@ -533,7 +532,7 @@ private struct GeneralInboundDnsTab: View {
                             Text(item.surgeValue).tag(item)
                         }
                     }
-                    .frame(maxWidth: 320)
+                    .frame(maxWidth: 280)
                 }
             }
             .padding(8)
@@ -1307,6 +1306,10 @@ private struct RulesAndResourcesTab: View {
 
                 Divider()
 
+                modulesSection
+
+                Divider()
+
                 HStack {
                     Text("Cached External Resources (\(store.externalResources.count))")
                         .font(.headline)
@@ -1360,6 +1363,89 @@ private struct RulesAndResourcesTab: View {
             }
             .padding(20)
         }
+    }
+
+    private var modulesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Modules (\(store.modules.count))")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    Task { await store.refreshModules() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if store.modules.isEmpty {
+                Text("No .sgmodule overlays installed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(store.modules) { mod in
+                        HStack(spacing: 10) {
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { mod.enabled },
+                                    set: { enabled in
+                                        Task {
+                                            await store.setModuleEnabled(
+                                                id: mod.id,
+                                                enabled: enabled
+                                            )
+                                        }
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(mod.name)
+                                        .font(.subheadline.weight(.medium))
+                                    if let reason = mod.skippedReason, !reason.isEmpty {
+                                        Text(reason)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                let summary = moduleSummary(mod)
+                                if !summary.isEmpty {
+                                    Text(summary)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+        }
+    }
+
+    private func moduleSummary(_ mod: ModuleView) -> String {
+        var parts: [String] = []
+        if mod.generalKeysApplied > 0 {
+            parts.append("General \(mod.generalKeysApplied)")
+        }
+        if mod.hostsAdded > 0 {
+            parts.append("Hosts \(mod.hostsAdded)")
+        }
+        if mod.rulesAdded > 0 {
+            parts.append("Rules \(mod.rulesAdded)")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func insertRule() {

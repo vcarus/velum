@@ -20,10 +20,10 @@ use velum_config_surge::{
     IpVersionPref as CfgIpVersionPref, MlDsaAlgorithm as CfgMlDsaAlgorithm, NamedProxy,
     ProfileDocument, ProfileWarning, ProxyConfig, ProxyGroupKind, SgModuleInput,
     SgModuleOverlayReport, ShadowsocksCipher as CfgSsCipher, UdpUnsupportedBehaviour, VelumProfile,
-    expand_inline_group_members,
+    compute_policy_priority_multiplier, expand_inline_group_members,
 };
 use velum_control::{
-    ExternalResourceKind, ExternalResourceStatus, LockdownState, RedactedLogBuffer,
+    ExternalResourceKind, ExternalResourceStatus, LockdownState, RedactedLogBuffer, redact_secrets,
 };
 use velum_core_types::{
     BoxFuture, DialError, DomainSource, InboundSource, OutboundDialer, ProxyDatagram, ProxyStream,
@@ -57,6 +57,7 @@ use velum_policy_group::{
 };
 use velum_rule_engine::{
     CompiledRuleKind, GeoAsnLookup, Phase1Result, RouterEngine, RouterSnapshot, RuleAction,
+    RuleResources, RuleSource,
 };
 use velum_sniff::DEFAULT_SNIFF_TIMEOUT;
 use velum_utun_ffi::{MAX_UTUN_MTU, MIN_UTUN_MTU};
@@ -379,6 +380,8 @@ pub(crate) struct ActiveProfileState {
     pub profile: VelumProfile,
     pub external_resources: Vec<ExternalResourceStatus>,
     pub module_reports: Vec<SgModuleOverlayReport>,
+    pub rule_resources: Arc<RuleResources>,
+    pub geo_asn: Arc<dyn GeoAsnLookup>,
 }
 
 /// Mutable mode and cached telemetry state shared between engine tasks and control RPC.
@@ -393,6 +396,7 @@ pub(crate) struct RuntimeTelemetry {
     pub tier2_dns_rtt_ms: Option<u64>,
     pub proxy_tcp_rtt: HashMap<String, u64>,
     pub proxy_udp_rtt: HashMap<String, u64>,
+    pub last_reload_error: Option<String>,
 }
 
 impl Default for RuntimeTelemetry {
@@ -408,8 +412,20 @@ impl Default for RuntimeTelemetry {
             tier2_dns_rtt_ms: None,
             proxy_tcp_rtt: HashMap::new(),
             proxy_udp_rtt: HashMap::new(),
+            last_reload_error: None,
         }
     }
+}
+
+/// Portable file metadata stamp `(len, mtime_nanos, inode)` used by the debounced file watcher.
+type FileStamp = (u64, u128, u64);
+
+/// Disk metadata fingerprint covering the active `.conf`, `modules.json`, and `modules/*.sgmodule`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiskWatchFingerprint {
+    profile: Option<FileStamp>,
+    modules_json: Option<FileStamp>,
+    module_files: Vec<(String, FileStamp)>,
 }
 
 /// 60-second upload/download throughput sparkline ring buffer sampled every second.
@@ -470,7 +486,6 @@ impl<K> RunningListener<K> {
 struct SimpleListenerKey {
     requested: SocketAddr,
     allow_wifi_access: bool,
-    router_cfg: RouterConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -479,7 +494,6 @@ struct MtProtoListenerKey {
     allow_wifi_access: bool,
     prefer_ipv6: bool,
     secret_bytes: Vec<u8>,
-    router_cfg: RouterConfig,
 }
 
 struct RunningDnsServer {
@@ -553,6 +567,7 @@ pub(crate) struct DaemonState {
     pub flow_tracker: Arc<FlowTracker>,
     pub inbound_router: Arc<ArcSwap<InboundRouter>>,
     pub active_profile: RwLock<ActiveProfileState>,
+    pub temp_rules: RwLock<Vec<String>>,
     pub telemetry: RwLock<RuntimeTelemetry>,
     pub sparkline: Mutex<SparklineState>,
     pub log_buffer: Arc<RedactedLogBuffer>,
@@ -560,9 +575,10 @@ pub(crate) struct DaemonState {
     bautas: AsyncMutex<HashMap<String, Arc<BautaOutbound>>>,
     masques: AsyncMutex<HashMap<String, Arc<MasqueOutbound>>>,
     dns_fingerprint: AsyncMutex<Option<DnsFingerprint>>,
+    disk_fingerprint: AsyncMutex<Option<DiskWatchFingerprint>>,
     listeners: AsyncMutex<ListenerSupervisor>,
     enhanced_session: AsyncMutex<Option<RunningEnhancedSession>>,
-    reload_lock: AsyncMutex<()>,
+    pub reload_lock: AsyncMutex<()>,
     refresh_lock: AsyncMutex<()>,
     pub module_lock: AsyncMutex<()>,
 }
@@ -578,7 +594,18 @@ impl DaemonState {
         raw_text: String,
     ) -> Result<VelumProfile> {
         let _guard = self.reload_lock.lock().await;
+        self.apply_profile_locked(profile_name, profile_path, raw_text)
+            .await
+    }
 
+    /// Inner profile reload implementation; callers MUST hold `self.reload_lock` across disk writes
+    /// and live swaps so concurrent RPC mutations never interleave (V001).
+    pub(crate) async fn apply_profile_locked(
+        self: &Arc<Self>,
+        profile_name: String,
+        profile_path: PathBuf,
+        raw_text: String,
+    ) -> Result<VelumProfile> {
         let doc = ProfileDocument::parse(&raw_text)
             .map_err(|err| anyhow!("profile CST parse failed: {err}"))?;
         let loaded_modules = load_enabled_modules(&self.profile_dir, &self.state_dir);
@@ -603,16 +630,26 @@ impl DaemonState {
             .unwrap_or_else(|| Arc::clone(&loaded_ext.geo_asn));
 
         let rules_text = extract_active_rules_text(&doc);
-        let module_rule_lines: Vec<String> = module_reports
+        let temp_rules = self
+            .temp_rules
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let module_rule_entries: Vec<(String, String)> = module_reports
             .iter()
             .filter(|r| r.applied)
-            .flat_map(|r| r.rule_lines.iter().cloned())
+            .flat_map(|r| {
+                r.rule_lines
+                    .iter()
+                    .map(move |line| (r.id.clone(), line.clone()))
+            })
             .collect();
-        let new_rule_snapshot = build_router_snapshot_with_module_rules(
+        let new_rule_snapshot = build_router_snapshot_with_overlays(
+            &temp_rules,
             &rules_text,
-            &module_rule_lines,
+            &module_rule_entries,
             &loaded_ext.rule_resources,
-            geo_asn,
+            Arc::clone(&geo_asn),
         )?;
 
         // Validate proxy chains and unified proxy/group DAG BEFORE touching live state.
@@ -728,33 +765,19 @@ impl DaemonState {
         }
         drop(fp_guard);
 
-        // Update InboundRouter if RouterConfig or proxy `[Host]` overrides changed, sharing the
-        // daemon-wide shutdown channel so previously spawned sessions observe shutdown too (V001).
+        // Update the single long-lived InboundRouter in place via `ArcSwap` so running HTTP,
+        // SOCKS5, MTProto, and `utun` listeners observe updated `block-quic`, `[Proxy]` overrides,
+        // `DIRECT` aliases, and `[Host]` overrides in O(1) without wiping `AdaptiveQuicDetector`.
         let router_cfg = build_router_config(&profile.general);
         let host_overrides = build_local_host_overrides(&profile);
-        let current_router = self.inbound_router.load_full();
-        let active_router = if current_router.config() == router_cfg
-            && current_router.local_host_overrides() == host_overrides.as_deref()
-        {
-            current_router
-        } else {
-            let next_dns: Arc<dyn velum_core_types::DnsResolver> = self.dns_resolver.clone();
-            let next_policies: Arc<dyn PolicyLookup> = self.policy_lookup.clone();
-            let next_router = Arc::new(
-                InboundRouter::with_shutdown(
-                    Arc::clone(&self.router_engine),
-                    next_dns,
-                    next_policies,
-                    Arc::clone(&self.flow_tracker),
-                    Some(make_process_lookup_fn()),
-                    router_cfg,
-                    self.shutdown_tx.clone(),
-                )
-                .with_local_host_overrides(host_overrides),
-            );
-            self.inbound_router.store(Arc::clone(&next_router));
-            next_router
-        };
+        let (per_policy_quic, direct_policy_names) = build_per_policy_quic_and_direct(&all_proxies);
+        let active_router = self.inbound_router.load_full();
+        active_router.update_dynamic_config(
+            router_cfg,
+            host_overrides,
+            per_policy_quic,
+            direct_policy_names,
+        );
 
         // Reconcile inbound and optional DNS listeners without touching unchanged ones.
         self.reconcile_listeners(&profile, active_router, dns_changed)
@@ -762,6 +785,7 @@ impl DaemonState {
 
         // Persist updated active profile metadata before reconciling Enhanced Mode and system proxy
         // so `set_system_proxy` observes the updated `skip-proxy` list.
+        let disk_fp = compute_disk_fingerprint(&profile_path, &self.profile_dir, &self.state_dir);
         {
             let mut active = self
                 .active_profile
@@ -774,6 +798,13 @@ impl DaemonState {
             active.profile = profile.clone();
             active.external_resources = loaded_ext.statuses;
             active.module_reports = module_reports;
+            active.rule_resources = Arc::new(loaded_ext.rule_resources);
+            active.geo_asn = geo_asn;
+        }
+        *self.disk_fingerprint.lock().await = Some(disk_fp);
+        {
+            let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+            tel.last_reload_error = None;
         }
 
         // Persist merged selections.
@@ -785,6 +816,81 @@ impl DaemonState {
             .await?;
 
         Ok(profile)
+    }
+
+    /// Rebuilds and atomically swaps [`RouterSnapshot`] in memory after ephemeral `rule temp`
+    /// changes without touching listeners, outbounds, or `default.conf`.
+    pub(crate) fn rebuild_router_snapshot_only(&self) -> Result<()> {
+        let (rules_text, module_rule_entries, rule_resources, geo_asn) = {
+            let active = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let rules_text = extract_active_rules_text(&active.doc);
+            let module_entries: Vec<(String, String)> = active
+                .module_reports
+                .iter()
+                .filter(|r| r.applied)
+                .flat_map(|r| {
+                    r.rule_lines
+                        .iter()
+                        .map(move |line| (r.id.clone(), line.clone()))
+                })
+                .collect();
+            (
+                rules_text,
+                module_entries,
+                Arc::clone(&active.rule_resources),
+                Arc::clone(&active.geo_asn),
+            )
+        };
+        let temp_rules = self
+            .temp_rules
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let next_snapshot = build_router_snapshot_with_overlays(
+            &temp_rules,
+            &rules_text,
+            &module_rule_entries,
+            &rule_resources,
+            geo_asn,
+        )?;
+        self.router_engine.swap(Arc::new(next_snapshot));
+        Ok(())
+    }
+
+    /// Reloads the active `.conf` profile from disk, recording any redacted failure in
+    /// `telemetry.last_reload_error` while keeping the previous valid profile active (V001).
+    pub(crate) async fn reload_from_disk(self: &Arc<Self>) -> Result<VelumProfile> {
+        let (name, path) = {
+            let guard = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (guard.name.clone(), guard.path.clone())
+        };
+        let raw = match tokio::fs::read_to_string(&path).await {
+            Ok(text) => text,
+            Err(err) => {
+                let msg = format!("failed to read profile '{}': {err}", path.display());
+                self.record_reload_error(&msg);
+                return Err(anyhow!(msg));
+            }
+        };
+        match self.apply_profile(name, path, raw).await {
+            Ok(profile) => Ok(profile),
+            Err(err) => {
+                self.record_reload_error(&err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn record_reload_error(&self, message: &str) {
+        let redacted = redact_secrets(message);
+        let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+        tel.last_reload_error = Some(redacted);
     }
 
     async fn reconcile_enhanced_and_system_proxy(
@@ -937,7 +1043,6 @@ impl DaemonState {
         dns_changed: bool,
     ) -> Result<()> {
         let mut sup = self.listeners.lock().await;
-        let router_cfg = router.config();
         let allow_wifi = profile.general.allow_wifi_access;
 
         // 1. HTTP listeners: bind all unique configured `http-listen` addresses, preserving
@@ -950,7 +1055,6 @@ impl DaemonState {
         .map(|requested| SimpleListenerKey {
             requested,
             allow_wifi_access: allow_wifi,
-            router_cfg,
         })
         .collect();
         reconcile_multi_simple_listeners(
@@ -972,7 +1076,6 @@ impl DaemonState {
         .map(|requested| SimpleListenerKey {
             requested,
             allow_wifi_access: allow_wifi,
-            router_cfg,
         })
         .collect();
         reconcile_multi_simple_listeners(
@@ -994,7 +1097,6 @@ impl DaemonState {
                 allow_wifi_access: allow_wifi,
                 prefer_ipv6: profile.general.mtproto_ipv6.unwrap_or(profile.general.ipv6),
                 secret_bytes: secret.as_bytes().to_vec(),
-                router_cfg,
             }),
             _ => None,
         };
@@ -1716,6 +1818,7 @@ pub struct VelumRuntime {
     iface_task: JoinHandle<()>,
     bootstrap_task: JoinHandle<()>,
     refresh_task: JoinHandle<()>,
+    watcher_task: JoinHandle<()>,
 }
 
 impl VelumRuntime {
@@ -1871,6 +1974,79 @@ impl VelumRuntime {
             }
         });
 
+        // Zero-dependency debounced file watcher polling active `.conf`, `modules.json`, and
+        // `modules/*.sgmodule` every 750 ms (250 ms stability debounce before calling
+        // `reload_from_disk`, preserving the running profile and recording `last_reload_error` on
+        // invalid edits, V001).
+        let watch_state = Arc::clone(&state);
+        let mut watch_shutdown = state.shutdown_tx.subscribe();
+        let watcher_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(750));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let active_path = watch_state
+                            .active_profile
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .path
+                            .clone();
+                        let observed = compute_disk_fingerprint(
+                            &active_path,
+                            &watch_state.profile_dir,
+                            &watch_state.state_dir,
+                        );
+                        let baseline = watch_state.disk_fingerprint.lock().await.clone();
+                        if baseline.as_ref() == Some(&observed) {
+                            continue;
+                        }
+                        // Debounce 250 ms until two consecutive reads match so editor atomic
+                        // saves or cloud sync finish before compiling.
+                        let mut stable = observed;
+                        for _ in 0..6 {
+                            tokio::select! {
+                                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                _ = wait_shutdown_flag(&mut watch_shutdown) => return,
+                            }
+                            let cur_path = watch_state
+                                .active_profile
+                                .read()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .path
+                                .clone();
+                            let next = compute_disk_fingerprint(
+                                &cur_path,
+                                &watch_state.profile_dir,
+                                &watch_state.state_dir,
+                            );
+                            if next == stable {
+                                break;
+                            }
+                            stable = next;
+                        }
+                        // Re-check against baseline in case an RPC save already applied this exact
+                        // disk state during the debounce window.
+                        if watch_state.disk_fingerprint.lock().await.as_ref() == Some(&stable) {
+                            continue;
+                        }
+                        info!("detected on-disk profile/module change; reloading");
+                        if let Err(err) = watch_state.reload_from_disk().await {
+                            warn!(
+                                error = %err,
+                                "auto-reload failed; keeping previous valid profile active"
+                            );
+                            // Advance baseline to the failing disk state so the watcher waits for
+                            // a subsequent edit instead of retrying every 750 ms.
+                            *watch_state.disk_fingerprint.lock().await = Some(stable);
+                        }
+                    }
+                    _ = wait_shutdown_flag(&mut watch_shutdown) => break,
+                }
+            }
+        });
+
         info!(
             control_socket = %cli.control_socket.display(),
             profile = %paths.profile_name,
@@ -1885,6 +2061,7 @@ impl VelumRuntime {
             iface_task,
             bootstrap_task,
             refresh_task,
+            watcher_task,
         })
     }
 
@@ -1988,7 +2165,10 @@ impl VelumRuntime {
                 profile: empty_profile,
                 external_resources: Vec::new(),
                 module_reports: Vec::new(),
+                rule_resources: Arc::new(RuleResources::new()),
+                geo_asn: Arc::new(velum_rule_engine::EmptyGeoAsn),
             }),
+            temp_rules: RwLock::new(Vec::new()),
             telemetry: RwLock::new(RuntimeTelemetry::default()),
             sparkline: Mutex::new(SparklineState::new()),
             log_buffer,
@@ -1996,6 +2176,7 @@ impl VelumRuntime {
             bautas: AsyncMutex::new(HashMap::new()),
             masques: AsyncMutex::new(HashMap::new()),
             dns_fingerprint: AsyncMutex::new(None),
+            disk_fingerprint: AsyncMutex::new(None),
             listeners: AsyncMutex::new(ListenerSupervisor::new()),
             enhanced_session: AsyncMutex::new(None),
             reload_lock: AsyncMutex::new(()),
@@ -2011,18 +2192,7 @@ impl VelumRuntime {
 
     /// Triggers a live hot reload from disk (used by `SIGHUP` and tests).
     pub async fn reload_from_disk(&self) -> Result<()> {
-        let (name, path) = {
-            let guard = self
-                .state
-                .active_profile
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            (guard.name.clone(), guard.path.clone())
-        };
-        let raw = tokio::fs::read_to_string(&path)
-            .await
-            .with_context(|| format!("failed to read profile '{}'", path.display()))?;
-        let _ = self.state.apply_profile(name, path, raw).await?;
+        let _ = self.state.reload_from_disk().await?;
         Ok(())
     }
 
@@ -2067,6 +2237,7 @@ impl VelumRuntime {
     /// Gracefully stops all listeners, active flows, background samplers, and removes the Unix
     /// control socket file.
     pub async fn shutdown(mut self) {
+        self.watcher_task.abort();
         self.bootstrap_task.abort();
         self.refresh_task.abort();
         self.sparkline_task.abort();
@@ -2310,6 +2481,8 @@ fn build_router_config(general: &velum_config_surge::GeneralConfig) -> RouterCon
     RouterConfig {
         block_quic: match general.block_quic {
             CfgBlockQuicMode::Off => InboundBlockQuicMode::Off,
+            CfgBlockQuicMode::PerPolicy => InboundBlockQuicMode::PerPolicy,
+            CfgBlockQuicMode::Adaptive => InboundBlockQuicMode::Adaptive,
             CfgBlockQuicMode::On => InboundBlockQuicMode::On,
             CfgBlockQuicMode::All => InboundBlockQuicMode::All,
         },
@@ -2321,6 +2494,41 @@ fn build_router_config(general: &velum_config_surge::GeneralConfig) -> RouterCon
         enable_sniff: true,
         exclude_simple_hostnames: general.exclude_simple_hostnames,
     }
+}
+
+fn build_per_policy_quic_and_direct(
+    proxies: &HashMap<String, NamedProxy>,
+) -> (
+    Arc<HashMap<String, InboundBlockQuicMode>>,
+    Arc<HashSet<String>>,
+) {
+    use velum_config_surge::ProxyBlockQuic;
+    let map_proxy = |q: ProxyBlockQuic| match q {
+        ProxyBlockQuic::Adaptive => InboundBlockQuicMode::Adaptive,
+        ProxyBlockQuic::On => InboundBlockQuicMode::On,
+        ProxyBlockQuic::Off => InboundBlockQuicMode::Off,
+    };
+    let mut quic_overrides = HashMap::new();
+    let mut direct_names = HashSet::new();
+    for (name, proxy) in proxies {
+        match &proxy.config {
+            ProxyConfig::Bauta(b) => {
+                quic_overrides.insert(name.clone(), map_proxy(b.block_quic));
+            }
+            ProxyConfig::Masque(m) => {
+                quic_overrides.insert(name.clone(), map_proxy(m.block_quic));
+            }
+            ProxyConfig::Shadowsocks(s) => {
+                quic_overrides.insert(name.clone(), map_proxy(s.block_quic));
+            }
+            ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => {
+                direct_names.insert(name.clone());
+                quic_overrides.insert(name.clone(), InboundBlockQuicMode::Off);
+            }
+            ProxyConfig::BuiltIn(_) => {}
+        }
+    }
+    (Arc::new(quic_overrides), Arc::new(direct_names))
 }
 
 fn build_local_host_overrides(profile: &VelumProfile) -> Option<Arc<LocalHostOverrides>> {
@@ -2450,45 +2658,124 @@ async fn reconcile_multi_simple_listeners(
     Ok(())
 }
 
-/// Builds a [`RouterSnapshot`] from base profile `[Rule]` text (preserving 1-based source line
-/// numbers from `default.conf`) with runtime `.sgmodule` overlay rules spliced right before the
-/// first `FINAL` rule (V001, V003).
-fn build_router_snapshot_with_module_rules(
+/// Builds a [`RouterSnapshot`] layering ephemeral in-memory `temp_rules` at highest priority,
+/// base profile `[Rule]` entries (preserving 1-based source line numbers from `default.conf`),
+/// and runtime `.sgmodule` overlay rules spliced right before the first `FINAL` rule (V001, V003).
+fn build_router_snapshot_with_overlays(
+    temp_rules: &[String],
     base_rules_text: &str,
-    module_rule_lines: &[String],
-    resources: &velum_rule_engine::RuleResources,
+    module_rule_entries: &[(String, String)],
+    resources: &RuleResources,
     geo_asn: Arc<dyn GeoAsnLookup>,
 ) -> Result<RouterSnapshot> {
-    let (mut rules, mut warnings) = velum_rule_engine::parse_rules_text(base_rules_text, resources)
-        .map_err(|err| anyhow!("rule compilation failed: {err}"))?;
-    if !module_rule_lines.is_empty() {
-        let mut extra = Vec::with_capacity(module_rule_lines.len());
-        for (idx, raw_line) in module_rule_lines.iter().enumerate() {
+    let (base_rules, mut warnings) =
+        velum_rule_engine::parse_rules_text(base_rules_text, resources)
+            .map_err(|err| anyhow!("rule compilation failed: {err}"))?;
+
+    let mut rules =
+        Vec::with_capacity(temp_rules.len() + base_rules.len() + module_rule_entries.len());
+    let mut sources = Vec::with_capacity(rules.capacity());
+
+    for (idx, raw_line) in temp_rules.iter().enumerate() {
+        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        match velum_rule_engine::parse_rule_line(raw_line, line_no, resources) {
+            Ok(velum_rule_engine::ParsedRuleLine::Rule {
+                rule,
+                warnings: mut rule_warnings,
+            }) => {
+                rules.push(rule);
+                sources.push(RuleSource::Temp);
+                warnings.append(&mut rule_warnings);
+            }
+            Ok(velum_rule_engine::ParsedRuleLine::Warning(w)) => warnings.push(w),
+            Ok(velum_rule_engine::ParsedRuleLine::Skip) => {}
+            Err(err) => warn!(error = %err, "skipping invalid temp rule line"),
+        }
+    }
+
+    for rule in base_rules {
+        rules.push(rule);
+        sources.push(RuleSource::Profile);
+    }
+
+    if !module_rule_entries.is_empty() {
+        let mut extra_rules = Vec::with_capacity(module_rule_entries.len());
+        let mut extra_sources = Vec::with_capacity(module_rule_entries.len());
+        for (idx, (mod_id, raw_line)) in module_rule_entries.iter().enumerate() {
             let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
             match velum_rule_engine::parse_rule_line(raw_line, line_no, resources) {
                 Ok(velum_rule_engine::ParsedRuleLine::Rule {
                     rule,
                     warnings: mut rule_warnings,
                 }) => {
-                    extra.push(rule);
+                    extra_rules.push(rule);
+                    extra_sources.push(RuleSource::Module(Arc::from(mod_id.as_str())));
                     warnings.append(&mut rule_warnings);
                 }
                 Ok(velum_rule_engine::ParsedRuleLine::Warning(w)) => warnings.push(w),
                 Ok(velum_rule_engine::ParsedRuleLine::Skip) => {}
                 Err(err) => {
-                    warn!(error = %err, "skipping invalid runtime module rule line");
+                    warn!(module = %mod_id, error = %err, "skipping invalid runtime module rule line");
                 }
             }
         }
-        if !extra.is_empty() {
+        if !extra_rules.is_empty() {
             let insert_pos = rules
                 .iter()
                 .position(|r| matches!(r.kind, CompiledRuleKind::Final { .. }))
                 .unwrap_or(rules.len());
-            rules.splice(insert_pos..insert_pos, extra);
+            rules.splice(insert_pos..insert_pos, extra_rules);
+            sources.splice(insert_pos..insert_pos, extra_sources);
         }
     }
-    Ok(RouterSnapshot::new(rules, geo_asn, warnings))
+    Ok(RouterSnapshot::new_with_sources(
+        rules, sources, geo_asn, warnings,
+    ))
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Some((meta.len(), mtime_ns, ino))
+}
+
+fn compute_disk_fingerprint(
+    profile_path: &Path,
+    profile_dir: &Path,
+    state_dir: &Path,
+) -> DiskWatchFingerprint {
+    let profile = file_stamp(profile_path);
+    let modules_json = file_stamp(&state_dir.join("modules.json"));
+    let mut module_files = Vec::new();
+    let mods_dir = profile_dir.join("modules");
+    if let Ok(rd) = std::fs::read_dir(&mods_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("sgmodule")
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && let Some(stamp) = file_stamp(&path)
+            {
+                module_files.push((name.to_owned(), stamp));
+            }
+        }
+    }
+    module_files.sort_by(|a, b| a.0.cmp(&b.0));
+    DiskWatchFingerprint {
+        profile,
+        modules_json,
+        module_files,
+    }
 }
 
 /// Failover [`OutboundDialer`] for fetching remote `policy-path`, `RULE-SET`, `DOMAIN-SET`, MMDB,
@@ -3179,6 +3466,9 @@ fn validate_group_dag(
             members,
             include_other_groups: grp.include_other_groups.clone(),
             smart_config: None,
+            member_priorities: HashMap::new(),
+            priority_resolver: None,
+            recovery_probe: None,
             hidden: grp.hidden,
             test_url: grp.test_url.clone(),
             test_udp: None,
@@ -3479,12 +3769,42 @@ fn build_policy_registry(
         } else {
             None
         };
+        let priority_resolver: Option<velum_policy_group::PriorityMultiplierFn> =
+            if grp.kind == ProxyGroupKind::Smart && !grp.policy_priorities.is_empty() {
+                let rules = grp.policy_priorities.clone();
+                Some(Arc::new(move |member_name: &str| {
+                    compute_policy_priority_multiplier(member_name, &rules)
+                }))
+            } else {
+                None
+            };
+        let has_real_member = members.iter().any(|m| {
+            !m.eq_ignore_ascii_case("DIRECT")
+                && !m.eq_ignore_ascii_case("REJECT")
+                && !m.eq_ignore_ascii_case("REJECT-TINYGIF")
+                && !m.eq_ignore_ascii_case("REJECT-DROP")
+        }) || !grp.include_other_groups.is_empty();
+        let recovery_probe = if grp.kind == ProxyGroupKind::Smart && has_real_member {
+            let url = grp
+                .test_url
+                .clone()
+                .or_else(|| default_test_url.clone())
+                .unwrap_or_else(|| DEFAULT_PROBE_HTTP_URL.to_owned());
+            let timeout = Duration::from_secs(profile.general.test_timeout_secs.max(1));
+            let stale_interval = Duration::from_secs(grp.interval_secs.unwrap_or(300).max(60));
+            Some((ProbeTarget::TcpHttp { url }, timeout, stale_interval))
+        } else {
+            None
+        };
         specs.push(GroupSpec {
             name: grp.name.clone(),
             kind: map_group_kind(grp.kind),
             members,
             include_other_groups: grp.include_other_groups.clone(),
             smart_config,
+            member_priorities: HashMap::new(),
+            priority_resolver,
+            recovery_probe,
             hidden: grp.hidden,
             test_url: grp.test_url.clone().or_else(|| default_test_url.clone()),
             test_udp: default_test_udp.clone(),

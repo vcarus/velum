@@ -21,14 +21,9 @@ public struct DiagnosticsBenchView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Diagnostics Bench")
-                    .font(.largeTitle.bold())
-
-                HStack(alignment: .top, spacing: 16) {
-                    dryRunColumn
-                    dnsProbeColumn
-                }
+            HStack(alignment: .top, spacing: 16) {
+                dryRunColumn
+                dnsProbeColumn
             }
             .padding(20)
         }
@@ -97,10 +92,6 @@ public struct DiagnosticsBenchView: View {
                     }
                     traceRow("Outbound Chain", res.outboundChain.joined(separator: " -> "))
                 }
-            } else {
-                Text("Run a dry-run query to inspect two-phase rule evaluation without network traffic.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
         .padding(16)
@@ -160,10 +151,6 @@ public struct DiagnosticsBenchView: View {
                         emptyText: "No addresses"
                     )
                 }
-            } else {
-                Text("Compare synthesized Fake-IP against Tier-1 domestic DoQ and Tier-2 proxied DNS.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
         .padding(16)

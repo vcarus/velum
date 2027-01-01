@@ -99,8 +99,7 @@ public struct ActivityDashboardView: View {
             if store.connections.isEmpty {
                 ContentUnavailableView(
                     "No Matching Connections",
-                    systemImage: "list.bullet.rectangle",
-                    description: Text("Active and recently closed flows appear here.")
+                    systemImage: "list.bullet.rectangle"
                 )
             } else {
                 List(selection: $store.selectedFlowId) {
@@ -124,16 +123,17 @@ public struct ActivityDashboardView: View {
                     Text("\(conn.targetHost):\(conn.targetPort)")
                         .font(.subheadline.weight(.medium))
                         .lineLimit(1)
-                    CapabilityChip(conn.protocolKind.displayName, tint: .blue)
-                    CapabilityChip(conn.inbound.displayLabel, tint: .teal)
+                    Text("\(conn.protocolKind.displayName) · \(conn.inbound.displayLabel)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 HStack(spacing: 8) {
-                    Text(conn.processName ?? "Unknown Process")
+                    Text(conn.processName ?? "Unknown")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(conn.ruleAction)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.indigo)
+                        .foregroundStyle(.primary)
                     if let source = conn.domainSource {
                         Text(source.displayLabel)
                             .font(.caption2)
@@ -279,8 +279,7 @@ public struct DecisionInspectorView: View {
         } else {
             ContentUnavailableView(
                 "Select a Connection",
-                systemImage: "magnifyingglass.circle",
-                description: Text("Inspect process attribution, matched rule, and outbound chain.")
+                systemImage: "magnifyingglass.circle"
             )
         }
     }

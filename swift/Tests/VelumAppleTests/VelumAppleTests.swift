@@ -27,6 +27,11 @@ final class VelumAppleTests: XCTestCase {
             (.getCompiledProfile, "get_compiled_profile"),
             (.listExternalResources, "list_external_resources"),
             (.listModules, "list_modules"),
+            (.listTempRules, "list_temp_rules"),
+            (.clearTempRules, "clear_temp_rules"),
+            (.configDiff, "config_diff"),
+            (.rollbackProfile, "rollback_profile"),
+            (.flushDns, "flush_dns"),
             (.exportDiagnosticsBundle, "export_diagnostics_bundle"),
         ]
 
@@ -119,6 +124,116 @@ final class VelumAppleTests: XCTestCase {
             try decoder.decode(RuleKind.self, from: Data(#""DomainWildcard""#.utf8)),
             .domainWildcard
         )
+
+        // Wave 2 diagnostic, temp-rule, config-diff, fake-ip, http-probe, and reload-error round-trips.
+        let wave2Requests: [ControlRequest] = [
+            .addTempRule(ruleLine: "DOMAIN,temp.example.com,REJECT"),
+            .removeTempRule(target: "0"),
+            .explainRule(
+                host: "example.com",
+                port: 443,
+                protocolKind: .tcp,
+                processName: "curl",
+                inboundPort: 1089
+            ),
+            .ruleStats(reset: true),
+            .queryFakeIp(query: "example", limit: 50),
+            .httpProbe(url: "https://example.com/", policy: "SMART", method: "HEAD"),
+        ]
+        for req in wave2Requests {
+            let data = try encoder.encode(req)
+            XCTAssertEqual(try decoder.decode(ControlRequest.self, from: data), req)
+        }
+
+        let wave2Responses: [ControlResponse] = [
+            .tempRules(["DOMAIN,temp.example.com,REJECT"]),
+            .ruleExplain(
+                RuleExplainReport(
+                    host: "example.com",
+                    port: 443,
+                    protocolKind: .tcp,
+                    tier2DnsRan: false,
+                    resolvedIps: [],
+                    winningSource: "temp",
+                    winningIndex: 0,
+                    winningLine: 1,
+                    winningSummary: "DOMAIN,example.com,REJECT",
+                    winningAction: "REJECT",
+                    outboundChain: ["REJECT"],
+                    evalMicros: 5,
+                    skipped: [
+                        RuleExplainStepView(
+                            index: 0,
+                            source: "profile",
+                            line: 4,
+                            summary: "IN-PORT,1089,DIRECT",
+                            reason: "skipped: IN-PORT mismatch"
+                        )
+                    ]
+                )
+            ),
+            .ruleStats([
+                RuleHitStatView(
+                    index: 0,
+                    source: "temp",
+                    line: 1,
+                    summary: "DOMAIN,example.com,REJECT",
+                    action: "REJECT",
+                    hits: 7
+                )
+            ]),
+            .configDiff(
+                ConfigDiffReport(
+                    profileName: "default",
+                    activeModules: ["adblock"],
+                    tempRuleCount: 1,
+                    overlays: [
+                        ConfigDiffOverlayItem(
+                            kind: "temp_rule",
+                            source: "temp",
+                            detail: "DOMAIN,temp.example.com,REJECT"
+                        )
+                    ]
+                )
+            ),
+            .fakeIpEntries([FakeIpEntry(ip: "198.18.0.3", domain: "example.com")]),
+            .dnsFlushed(clearedFakeIpEntries: 3),
+            .httpProbe(
+                HttpProbeReport(
+                    urlRedacted: "https://example.com/[REDACTED]",
+                    method: "HEAD",
+                    resolvedPolicy: "SMART",
+                    outboundChain: ["SMART", "edge-bauta"],
+                    tcpConnectMs: 12,
+                    tlsHandshakeMs: 24,
+                    ttfbMs: 31,
+                    totalMs: 67,
+                    statusCode: 200,
+                    statusLine: "HTTP/1.1 200 OK",
+                    alpn: "http/1.1",
+                    error: nil
+                )
+            ),
+        ]
+        for resp in wave2Responses {
+            let data = try encoder.encode(resp)
+            XCTAssertEqual(try decoder.decode(ControlResponse.self, from: data), resp)
+        }
+
+        var ovWithErr = Self.sampleOverview()
+        ovWithErr.lastReloadError = "profile compile failed: invalid line"
+        let ovDecoded = try decoder.decode(OverviewSnapshot.self, from: try encoder.encode(ovWithErr))
+        XCTAssertEqual(ovDecoded.lastReloadError, "profile compile failed: invalid line")
+
+        // All five Surge 6.13.1 BlockQuicMode cases round-trip cleanly.
+        for mode in BlockQuicMode.allCases {
+            let encoded = try encoder.encode(mode)
+            XCTAssertEqual(try decoder.decode(BlockQuicMode.self, from: encoded), mode)
+        }
+        XCTAssertEqual(BlockQuicMode.adaptive.surgeValue, "adaptive")
+        XCTAssertEqual(BlockQuicMode.perPolicy.surgeValue, "per-policy")
+        XCTAssertEqual(BlockQuicMode.on.surgeValue, "all-proxy")
+        XCTAssertEqual(BlockQuicMode.off.surgeValue, "always-allow")
     }
 
     func testControlResponseAndRustEnumWireCompatibility() throws {
@@ -1188,6 +1303,10 @@ private actor MockControlTransport: VelumControlTransport {
             return .compiledProfile(currentCompiledProfile())
         case .listExternalResources:
             return .externalResources([])
+        case .listModules:
+            return .modules([])
+        case .setModuleEnabled:
+            return .ok
         case .getTelegramLinks:
             return .telegramLinks(TelegramLinksResponse())
         case let .queryLogs(_, _, afterSeq, limit):

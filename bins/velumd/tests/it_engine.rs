@@ -2374,3 +2374,386 @@ enable = true
     sub_task.abort();
     echo_task.abort();
 }
+
+#[tokio::test]
+async fn wave2_autoreload_rollback_rule_temp_explain_stats_dns_and_http_probe() {
+    let dir = ShortTmpDir::new("wave2");
+    let conf_path = dir.path().join("default.conf");
+    let control_sock = dir.path().join("velumd.sock");
+    let state_dir = dir.path().join("state");
+
+    // Local loopback HTTP server for `ControlRequest::HttpProbe` (`HEAD` and `GET`).
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+    let http_addr = http_listener.local_addr().expect("http addr");
+    let http_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = http_listener.accept().await {
+            tokio::spawn(async move {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                let resp = if req.starts_with(b"HEAD ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let v1_conf = "\
+[General]
+http-listen = 127.0.0.1:0
+
+[Rule]
+IN-PORT,1089,REJECT
+DOMAIN,initial.example.com,REJECT
+FINAL,DIRECT
+";
+    std::fs::write(&conf_path, v1_conf).expect("write v1");
+
+    let cli = Cli {
+        config: Some(conf_path.clone()),
+        profile_dir: Some(dir.path().to_path_buf()),
+        control_socket: control_sock.clone(),
+        helper_engine_socket: dir.path().join("missing-helper.sock"),
+        state_dir: Some(state_dir.clone()),
+        dns_listen: Some("127.0.0.1:0".parse().expect("dns addr")),
+        utun_mtu: None,
+        check: false,
+    };
+    let options = EngineOptions {
+        allow_loopback_http_fetch: true,
+        ..EngineOptions::default()
+    };
+    let runtime = VelumRuntime::start(cli, options, Arc::new(RedactedLogBuffer::new()))
+        .await
+        .expect("start velumd");
+    let mut rpc = ControlClient::connect_unix(&control_sock)
+        .await
+        .expect("connect rpc");
+
+    // 1. Ephemeral `rule temp`: add, list, explain (source == "temp"), stats + reset, clear,
+    //    without touching `default.conf` on disk.
+    let add_resp = rpc
+        .request(ControlRequest::AddTempRule {
+            rule_line: "DOMAIN,temp-override.example.com,REJECT".to_owned(),
+        })
+        .await
+        .expect("add temp rule");
+    assert_eq!(
+        add_resp,
+        ControlResponse::TempRules {
+            rules: vec!["DOMAIN,temp-override.example.com,REJECT".to_owned()]
+        }
+    );
+    assert_eq!(std::fs::read_to_string(&conf_path).expect("read"), v1_conf);
+
+    let explain = match rpc
+        .request(ControlRequest::ExplainRule {
+            host: "temp-override.example.com".to_owned(),
+            port: 443,
+            protocol: velum_core_types::TransportProtocol::Tcp,
+            process_name: None,
+            inbound_port: Some(6152),
+        })
+        .await
+        .expect("explain temp")
+    {
+        ControlResponse::RuleExplain(r) => r,
+        other => panic!("unexpected explain: {other:?}"),
+    };
+    assert_eq!(explain.winning_source, "temp");
+    assert_eq!(explain.winning_action, "REJECT");
+
+    let diff = match rpc
+        .request(ControlRequest::ConfigDiff)
+        .await
+        .expect("config diff")
+    {
+        ControlResponse::ConfigDiff(d) => d,
+        other => panic!("unexpected diff: {other:?}"),
+    };
+    assert_eq!(diff.temp_rule_count, 1);
+    assert!(diff.overlays.iter().any(|o| o.kind == "temp_rule"));
+
+    // [M3] `AddTempRule` rejects `FINAL` and unknown policies cleanly.
+    let reject_final = rpc
+        .request(ControlRequest::AddTempRule {
+            rule_line: "FINAL,DIRECT".to_owned(),
+        })
+        .await
+        .expect("reject final temp");
+    assert!(matches!(reject_final, ControlResponse::Error { .. }));
+    let reject_unknown = rpc
+        .request(ControlRequest::AddTempRule {
+            rule_line: "DOMAIN,bad.example.com,NoSuchPolicy".to_owned(),
+        })
+        .await
+        .expect("reject unknown policy temp");
+    assert!(matches!(reject_unknown, ControlResponse::Error { .. }));
+
+    // [M2] Diagnostic `DryRunRule` and `ExplainRule` do NOT mutate `RuleStats`; only live traffic
+    // increments rule hit counters.
+    let _ = rpc
+        .request(ControlRequest::DryRunRule {
+            host: "temp-override.example.com".to_owned(),
+            port: 443,
+            protocol: velum_core_types::TransportProtocol::Tcp,
+            process_name: None,
+            inbound_port: None,
+        })
+        .await
+        .expect("dry run");
+    let stats_zero = match rpc
+        .request(ControlRequest::RuleStats { reset: false })
+        .await
+        .expect("stats zero")
+    {
+        ControlResponse::RuleStats { stats } => stats,
+        other => panic!("unexpected stats_zero: {other:?}"),
+    };
+    assert!(
+        stats_zero.iter().all(|s| s.hits == 0),
+        "DryRunRule and ExplainRule must not increment hit counters"
+    );
+
+    // Send a live HTTP CONNECT through `bound.http` targeting the temp rule so `RuleStats`
+    // records a genuine traffic hit and resets cleanly.
+    let proxy_addr = runtime.bound_addrs().await.http.expect("http bound");
+    let mut proxy_cli = tokio::net::TcpStream::connect(proxy_addr)
+        .await
+        .expect("connect http proxy");
+    proxy_cli
+        .write_all(b"CONNECT temp-override.example.com:443 HTTP/1.1\r\nHost: temp-override.example.com:443\r\n\r\n")
+        .await
+        .expect("write connect");
+    let mut proxy_resp = [0u8; 256];
+    let _ = proxy_cli.read(&mut proxy_resp).await;
+    drop(proxy_cli);
+
+    let stats1 = match rpc
+        .request(ControlRequest::RuleStats { reset: true })
+        .await
+        .expect("stats")
+    {
+        ControlResponse::RuleStats { stats } => stats,
+        other => panic!("unexpected stats: {other:?}"),
+    };
+    assert!(stats1.iter().any(|s| s.source == "temp" && s.hits >= 1));
+    let stats2 = match rpc
+        .request(ControlRequest::RuleStats { reset: false })
+        .await
+        .expect("stats after reset")
+    {
+        ControlResponse::RuleStats { stats } => stats,
+        other => panic!("unexpected stats2: {other:?}"),
+    };
+    assert!(stats2.iter().all(|s| s.hits == 0));
+
+    let _ = rpc
+        .request(ControlRequest::ClearTempRules)
+        .await
+        .expect("clear temp");
+
+    // 2. `ApplyConfigMutations` saves `default.conf.prev` and `RollbackProfile` restores v1;
+    //    [H4] symlink `.conf.prev` is rejected.
+    let mut_resp = rpc
+        .request(ControlRequest::ApplyConfigMutations {
+            mutations: vec![velum_control::ConfigMutation::InsertRule {
+                index: 0,
+                rule_line: "DOMAIN,mutated.example.com,REJECT".to_owned(),
+            }],
+        })
+        .await
+        .expect("mutate");
+    assert!(matches!(mut_resp, ControlResponse::CompiledProfile(_)));
+    let prev_path = dir.path().join("default.conf.prev");
+    assert!(prev_path.exists());
+    let rb = rpc
+        .request(ControlRequest::RollbackProfile)
+        .await
+        .expect("rollback");
+    assert!(matches!(rb, ControlResponse::CompiledProfile(_)));
+    assert_eq!(
+        std::fs::read_to_string(&conf_path).expect("read rb"),
+        v1_conf
+    );
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&prev_path).expect("remove prev");
+        std::os::unix::fs::symlink(&conf_path, &prev_path).expect("symlink prev");
+        let sym_rb = rpc
+            .request(ControlRequest::RollbackProfile)
+            .await
+            .expect("symlink rollback resp");
+        assert!(matches!(
+            sym_rb,
+            ControlResponse::Error {
+                code: velum_control::ControlErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        std::fs::remove_file(&prev_path).expect("remove symlink prev");
+    }
+
+    // 3. `QueryFakeIp` and `FlushDns`: send one local UDP DNS query to populate Fake-IP pool.
+    let dns_addr = runtime.bound_addrs().await.dns_udp.expect("dns udp");
+    let udp_cli = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind udp");
+    let q_wire = velum_dns_fakeip::DnsMessage::build_query(
+        0x1111,
+        "fakeip-probe.example.org",
+        velum_dns_fakeip::RecordType::A,
+    )
+    .expect("build q")
+    .encode()
+    .expect("encode q");
+    udp_cli.send_to(&q_wire, dns_addr).await.expect("send q");
+    let mut resp_buf = [0u8; 512];
+    let _ = tokio::time::timeout(Duration::from_secs(2), udp_cli.recv(&mut resp_buf))
+        .await
+        .expect("recv dns timeout")
+        .expect("recv dns");
+
+    let fake_entries = match rpc
+        .request(ControlRequest::QueryFakeIp {
+            query: Some("fakeip-probe".to_owned()),
+            limit: 10,
+        })
+        .await
+        .expect("query fake ip")
+    {
+        ControlResponse::FakeIpEntries { entries } => entries,
+        other => panic!("unexpected fake ip entries: {other:?}"),
+    };
+    assert_eq!(fake_entries.len(), 1);
+    assert_eq!(fake_entries[0].domain, "fakeip-probe.example.org");
+
+    let flushed = rpc
+        .request(ControlRequest::FlushDns)
+        .await
+        .expect("flush dns");
+    assert!(matches!(
+        flushed,
+        ControlResponse::DnsFlushed {
+            cleared_fake_ip_entries
+        } if cleared_fake_ip_entries >= 1
+    ));
+
+    // 4. `HttpProbe` (`HEAD` and `GET`) redacts query token and reports timing + status 200.
+    let probe_url = format!(
+        "http://127.0.0.1:{}/health?token=secret123",
+        http_addr.port()
+    );
+    for method in ["HEAD", "GET"] {
+        let rep = match rpc
+            .request(ControlRequest::HttpProbe {
+                url: probe_url.clone(),
+                policy: Some("DIRECT".to_owned()),
+                method: Some(method.to_owned()),
+            })
+            .await
+            .expect("http probe")
+        {
+            ControlResponse::HttpProbe(r) => r,
+            other => panic!("unexpected http probe: {other:?}"),
+        };
+        assert_eq!(rep.status_code, Some(200));
+        assert!(rep.tcp_connect_ms.is_some());
+        assert!(rep.ttfb_ms.is_some());
+        assert!(!rep.url_redacted.contains("secret123"));
+        assert_eq!(rep.error, None);
+    }
+
+    // 5. Debounced file-watch live reload: edit `default.conf` on disk, observe live rule update,
+    //    then write invalid config -> verify previous profile stays active and `last_reload_error`
+    //    is populated, then write valid fix -> verify `last_reload_error` auto-clears!
+    let v2_conf = "\
+[General]
+http-listen = 127.0.0.1:0
+
+[Rule]
+DOMAIN,watched-live.example.com,REJECT
+FINAL,DIRECT
+";
+    std::fs::write(&conf_path, v2_conf).expect("write v2");
+    let mut watched_ok = false;
+    for _ in 0..40 {
+        if let Ok(ControlResponse::DryRunRule(res)) = rpc
+            .request(ControlRequest::DryRunRule {
+                host: "watched-live.example.com".to_owned(),
+                port: 443,
+                protocol: velum_core_types::TransportProtocol::Tcp,
+                process_name: None,
+                inbound_port: None,
+            })
+            .await
+            && res.action == "REJECT"
+        {
+            watched_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        watched_ok,
+        "file watcher must auto-reload updated default.conf"
+    );
+
+    // Corrupt `default.conf` on disk -> previous valid profile keeps serving and
+    // `last_reload_error` is reported in `GetOverview`.
+    let broken_conf = "[Proxy Group]\nBAD = smart, MissingNode, policy-priority=\"HK:99.0\"\n";
+    std::fs::write(&conf_path, broken_conf).expect("write broken");
+    let mut saw_reload_err = false;
+    for _ in 0..40 {
+        if let Ok(ControlResponse::Overview(ov)) = rpc.request(ControlRequest::GetOverview).await
+            && ov.last_reload_error.is_some()
+        {
+            saw_reload_err = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        saw_reload_err,
+        "failed file-watch reload must set OverviewSnapshot.last_reload_error"
+    );
+    // Previous v2 rule must still be active!
+    let still_v2 = match rpc
+        .request(ControlRequest::DryRunRule {
+            host: "watched-live.example.com".to_owned(),
+            port: 443,
+            protocol: velum_core_types::TransportProtocol::Tcp,
+            process_name: None,
+            inbound_port: None,
+        })
+        .await
+        .expect("dry run still v2")
+    {
+        ControlResponse::DryRunRule(r) => r.action,
+        other => panic!("unexpected dry run: {other:?}"),
+    };
+    assert_eq!(still_v2, "REJECT");
+
+    // Fix `default.conf` on disk -> watcher auto-reloads and clears `last_reload_error = None`!
+    std::fs::write(&conf_path, v1_conf).expect("restore v1");
+    let mut cleared_err = false;
+    for _ in 0..40 {
+        if let Ok(ControlResponse::Overview(ov)) = rpc.request(ControlRequest::GetOverview).await
+            && ov.last_reload_error.is_none()
+        {
+            cleared_err = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        cleared_err,
+        "fixing default.conf on disk must auto-reload and clear last_reload_error"
+    );
+
+    drop(rpc);
+    runtime.shutdown().await;
+    http_task.abort();
+}

@@ -99,6 +99,10 @@ const ALL_VELUMCTL_SUBCOMMANDS: &[&str] = &[
     "system-proxy",
     "update-resources",
     "module",
+    "rule",
+    "config",
+    "dns",
+    "http-probe",
 ];
 
 const ALL_UNIX_SOCKETS: &[&str] = &[
@@ -407,8 +411,8 @@ fn operations_doc_covers_all_velumctl_subcommands_and_socket_paths() {
 
     assert_eq!(
         ALL_VELUMCTL_SUBCOMMANDS.len(),
-        22,
-        "expected exactly 22 velumctl subcommands in test list"
+        26,
+        "expected exactly 26 velumctl subcommands in test list"
     );
     for subcmd in ALL_VELUMCTL_SUBCOMMANDS {
         let needle = format!("`{subcmd}`");

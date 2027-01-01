@@ -22,7 +22,8 @@ use velum_config_surge::{
     tg_proxy_links,
 };
 use velum_control::{
-    ConnectionFilter, ControlClient, ControlRequest, ControlResponse, DEFAULT_CONTROL_SOCKET,
+    ConfigMutation, ConnectionFilter, ControlClient, ControlRequest, ControlResponse,
+    DEFAULT_CONTROL_SOCKET, ProfileView,
 };
 use velum_core_types::TransportProtocol;
 use velum_platform_apple::{
@@ -81,6 +82,177 @@ enum ModeAction {
     On,
     /// Disable mode via `velumd`.
     Off,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ToggleState {
+    /// Enable the rule.
+    On,
+    /// Disable the rule.
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ConfigSection {
+    /// `[General]` settings.
+    General,
+    /// `[Proxy]` outbounds.
+    Proxies,
+    /// `[Proxy Group]` groups.
+    Groups,
+    /// `[Rule]` entries.
+    Rules,
+    /// `[Host]` entries.
+    Hosts,
+    /// Installed runtime `.sgmodule` overlays.
+    Modules,
+}
+
+#[derive(Debug, Subcommand)]
+enum RuleTempCommand {
+    /// List active in-memory ephemeral rules.
+    List,
+    /// Prepend a validated ephemeral rule in memory without modifying `default.conf`.
+    Add {
+        /// Surge `[Rule]` line to prepend.
+        rule_line: String,
+    },
+    /// Remove an ephemeral rule by 0-based index or exact line text.
+    Remove {
+        /// Zero-based index or exact rule text.
+        target: String,
+    },
+    /// Clear all active ephemeral rules.
+    Clear,
+}
+
+#[derive(Debug, Subcommand)]
+enum RuleCommand {
+    /// Manage ephemeral in-memory override rules (`list`, `add`, `remove`, `clear`).
+    Temp {
+        /// Ephemeral rule action.
+        #[command(subcommand)]
+        action: RuleTempCommand,
+    },
+    /// Explain rule evaluation showing skipped/near-miss rules and the winning origin layer.
+    Explain {
+        /// Destination domain or IP literal.
+        host: String,
+        /// Destination port (`1..=65535`).
+        port: u16,
+        /// Simulate UDP traffic instead of TCP.
+        #[arg(long)]
+        udp: bool,
+        /// Optional simulated originating process name.
+        #[arg(long)]
+        process: Option<String>,
+        /// Optional simulated inbound listener port (`IN-PORT`).
+        #[arg(long)]
+        in_port: Option<u16>,
+    },
+    /// Show per-rule cumulative match counters (and optionally reset them).
+    Stats {
+        /// Reset hit counters to zero after printing.
+        #[arg(long)]
+        reset: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Show redacted compiled profile configuration (and installed modules).
+    Show {
+        /// Limit output to one section (`general`, `proxies`, `groups`, `rules`, `hosts`,
+        /// `modules`).
+        #[arg(long, value_enum)]
+        section: Option<ConfigSection>,
+    },
+    /// Show active runtime `.sgmodule` and ephemeral `rule temp` overlays relative to base `.conf`.
+    Diff,
+    /// Set or update a `[General]` key in the active profile CST.
+    SetGeneral {
+        /// `[General]` key name.
+        key: String,
+        /// New value string.
+        value: String,
+    },
+    /// Remove a `[General]` key from the active profile CST.
+    UnsetGeneral {
+        /// `[General]` key name.
+        key: String,
+    },
+    /// Insert or update a `[Proxy]` entry in the active profile CST.
+    UpsertProxy {
+        /// Proxy name (left-hand side of `=`).
+        name: String,
+        /// Proxy specification (right-hand side of `=`).
+        spec_rhs: String,
+    },
+    /// Remove a `[Proxy]` entry from the active profile CST.
+    RemoveProxy {
+        /// Proxy name to remove.
+        name: String,
+    },
+    /// Insert or update a `[Proxy Group]` entry in the active profile CST.
+    UpsertGroup {
+        /// Proxy group name (left-hand side of `=`).
+        name: String,
+        /// Proxy group specification (right-hand side of `=`).
+        spec_rhs: String,
+    },
+    /// Remove a `[Proxy Group]` entry from the active profile CST.
+    RemoveGroup {
+        /// Proxy group name to remove.
+        name: String,
+    },
+    /// Insert a `[Rule]` line into the active profile CST (default index 0 = top of `[Rule]`).
+    AddRule {
+        /// Surge `[Rule]` line to insert.
+        rule_line: String,
+        /// Zero-based CST rule slot index (`0` inserts at top).
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+    },
+    /// Remove a `[Rule]` entry by 0-based CST slot index.
+    RemoveRule {
+        /// Zero-based CST rule slot index.
+        index: usize,
+    },
+    /// Enable or disable a `[Rule]` entry by 0-based CST slot index (`#!velum-disabled`).
+    ToggleRule {
+        /// Zero-based CST rule slot index.
+        index: usize,
+        /// Desired rule state (`on` or `off`).
+        state: ToggleState,
+    },
+    /// Insert or update a `[Host]` entry in the active profile CST.
+    UpsertHost {
+        /// Hostname or wildcard pattern.
+        host: String,
+        /// Target IP list, alias, or `server:<upstream>`.
+        value: String,
+    },
+    /// Remove a `[Host]` entry from the active profile CST.
+    RemoveHost {
+        /// Hostname or wildcard pattern to remove.
+        host: String,
+    },
+    /// Restore `<active>.conf.prev` backup onto `<active>.conf` and hot-reload.
+    Rollback,
+}
+
+#[derive(Debug, Subcommand)]
+enum DnsCommand {
+    /// Inspect or search live Fake-IP LRU pool mappings.
+    FakeIp {
+        /// Optional exact Fake-IP or case-insensitive domain substring filter.
+        query: Option<String>,
+        /// Maximum entries to return.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Clear ephemeral DNS / Fake-IP pool mappings.
+    Flush,
 }
 
 #[derive(Debug, Subcommand)]
@@ -206,6 +378,12 @@ enum Command {
         /// Filter by exact policy or group name.
         #[arg(long)]
         policy: Option<String>,
+        /// Aggregate flows by `(target_host, process_name, rule_action)` sorted by total bytes.
+        #[arg(long)]
+        top_hosts: bool,
+        /// Maximum rows printed when `--top-hosts` is enabled.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// Terminate one active flow immediately by flow ID.
     KillFlow {
@@ -291,6 +469,36 @@ enum Command {
         /// Module action (`list`, `add`, `enable`, `disable`, or `remove`).
         #[command(subcommand)]
         action: ModuleCommand,
+    },
+    /// Ephemeral rule overrides (`temp`), evaluation explanations (`explain`), and hit counters
+    /// (`stats`).
+    Rule {
+        /// Rule diagnostic or ephemeral override action.
+        #[command(subcommand)]
+        action: RuleCommand,
+    },
+    /// Inspect redacted compiled config, overlay diffs, apply surgical CST edits, or rollback.
+    Config {
+        /// Configuration inspection or CST mutation action.
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+    /// Inspect Fake-IP pool mappings or flush ephemeral DNS state.
+    Dns {
+        /// DNS diagnostic action (`fake-ip` or `flush`).
+        #[command(subcommand)]
+        action: DnsCommand,
+    },
+    /// Run a phase-timed HTTP/1.1 `HEAD` or `GET` diagnostic probe through a policy or rule match.
+    HttpProbe {
+        /// Target `https://` URL (or loopback `http://` in test mode).
+        url: String,
+        /// Optional explicit policy or group name (evaluates `[Rule]` when omitted).
+        #[arg(long, value_name = "POLICY")]
+        policy: Option<String>,
+        /// HTTP method (`HEAD` or `GET`).
+        #[arg(long, default_value = "HEAD")]
+        method: String,
     },
 }
 
@@ -382,6 +590,8 @@ async fn run(cli: Cli) -> Result<()> {
             active,
             query,
             policy,
+            top_hosts,
+            limit,
         } => {
             let resp = rpc_call(
                 &socket,
@@ -394,7 +604,11 @@ async fn run(cli: Cli) -> Result<()> {
                 },
             )
             .await?;
-            print_response(&resp, json)
+            if top_hosts {
+                print_top_hosts(&resp, limit, json)
+            } else {
+                print_response(&resp, json)
+            }
         }
         Command::KillFlow { id } => {
             let resp = rpc_call(&socket, ControlRequest::KillConnection { flow_id: id }).await?;
@@ -507,6 +721,25 @@ async fn run(cli: Cli) -> Result<()> {
             print_response(&resp, json)
         }
         Command::Module { action } => cmd_module(action, &socket, json).await,
+        Command::Rule { action } => cmd_rule(action, &socket, json).await,
+        Command::Config { action } => cmd_config(action, &socket, json).await,
+        Command::Dns { action } => cmd_dns(action, &socket, json).await,
+        Command::HttpProbe {
+            url,
+            policy,
+            method,
+        } => {
+            let resp = rpc_call(
+                &socket,
+                ControlRequest::HttpProbe {
+                    url,
+                    policy,
+                    method: Some(method),
+                },
+            )
+            .await?;
+            print_response(&resp, json)
+        }
     }
 }
 
@@ -921,6 +1154,297 @@ async fn cmd_module(action: ModuleCommand, socket: &Path, json: bool) -> Result<
             print_response(&resp, json)
         }
     }
+}
+
+async fn cmd_rule(action: RuleCommand, socket: &Path, json: bool) -> Result<()> {
+    let req = match action {
+        RuleCommand::Temp { action } => match action {
+            RuleTempCommand::List => ControlRequest::ListTempRules,
+            RuleTempCommand::Add { rule_line } => ControlRequest::AddTempRule { rule_line },
+            RuleTempCommand::Remove { target } => ControlRequest::RemoveTempRule { target },
+            RuleTempCommand::Clear => ControlRequest::ClearTempRules,
+        },
+        RuleCommand::Explain {
+            host,
+            port,
+            udp,
+            process,
+            in_port,
+        } => ControlRequest::ExplainRule {
+            host,
+            port,
+            protocol: if udp {
+                TransportProtocol::Udp
+            } else {
+                TransportProtocol::Tcp
+            },
+            process_name: process,
+            inbound_port: in_port,
+        },
+        RuleCommand::Stats { reset } => ControlRequest::RuleStats { reset },
+    };
+    let resp = rpc_call(socket, req).await?;
+    print_response(&resp, json)
+}
+
+async fn cmd_config(action: ConfigCommand, socket: &Path, json: bool) -> Result<()> {
+    match action {
+        ConfigCommand::Show { section } => {
+            let compiled = match rpc_call(socket, ControlRequest::GetCompiledProfile).await? {
+                ControlResponse::CompiledProfile(view) => view,
+                ControlResponse::Error { code, message } => {
+                    bail!("daemon error ({code:?}): {message}")
+                }
+                other => bail!("unexpected response: {other:?}"),
+            };
+            let modules = match rpc_call(socket, ControlRequest::ListModules).await? {
+                ControlResponse::Modules { modules } => modules,
+                ControlResponse::Error { code, message } => {
+                    bail!("daemon error ({code:?}): {message}")
+                }
+                other => bail!("unexpected response: {other:?}"),
+            };
+            print_config_show(&compiled, &modules, section, json)
+        }
+        ConfigCommand::Diff => {
+            let resp = rpc_call(socket, ControlRequest::ConfigDiff).await?;
+            print_response(&resp, json)
+        }
+        ConfigCommand::Rollback => {
+            let resp = rpc_call(socket, ControlRequest::RollbackProfile).await?;
+            print_response(&resp, json)
+        }
+        other => {
+            let mutation = match other {
+                ConfigCommand::SetGeneral { key, value } => {
+                    ConfigMutation::SetGeneralKey { key, value }
+                }
+                ConfigCommand::UnsetGeneral { key } => ConfigMutation::RemoveGeneralKey { key },
+                ConfigCommand::UpsertProxy { name, spec_rhs } => {
+                    ConfigMutation::UpsertProxy { name, spec_rhs }
+                }
+                ConfigCommand::RemoveProxy { name } => ConfigMutation::RemoveProxy { name },
+                ConfigCommand::UpsertGroup { name, spec_rhs } => {
+                    ConfigMutation::UpsertProxyGroup { name, spec_rhs }
+                }
+                ConfigCommand::RemoveGroup { name } => ConfigMutation::RemoveProxyGroup { name },
+                ConfigCommand::AddRule { rule_line, index } => {
+                    ConfigMutation::InsertRule { index, rule_line }
+                }
+                ConfigCommand::RemoveRule { index } => ConfigMutation::RemoveRule { index },
+                ConfigCommand::ToggleRule { index, state } => ConfigMutation::SetRuleEnabled {
+                    index,
+                    enabled: matches!(state, ToggleState::On),
+                },
+                ConfigCommand::UpsertHost { host, value } => {
+                    ConfigMutation::UpsertHost { host, value }
+                }
+                ConfigCommand::RemoveHost { host } => ConfigMutation::RemoveHost { host },
+                ConfigCommand::Show { .. } | ConfigCommand::Diff | ConfigCommand::Rollback => {
+                    unreachable!("handled above")
+                }
+            };
+            let resp = rpc_call(
+                socket,
+                ControlRequest::ApplyConfigMutations {
+                    mutations: vec![mutation],
+                },
+            )
+            .await?;
+            print_response(&resp, json)
+        }
+    }
+}
+
+fn print_config_show(
+    view: &ProfileView,
+    modules: &[velum_control::ModuleView],
+    section: Option<ConfigSection>,
+    json: bool,
+) -> Result<()> {
+    if json {
+        let payload = match section {
+            Some(ConfigSection::General) => serde_json::to_value(&view.general)?,
+            Some(ConfigSection::Proxies) => serde_json::to_value(&view.proxies)?,
+            Some(ConfigSection::Groups) => serde_json::to_value(&view.proxy_groups)?,
+            Some(ConfigSection::Rules) => serde_json::to_value(&view.rules)?,
+            Some(ConfigSection::Hosts) => serde_json::to_value(&view.hosts)?,
+            Some(ConfigSection::Modules) => serde_json::to_value(modules)?,
+            None => serde_json::json!({
+                "general": view.general,
+                "proxies": view.proxies,
+                "proxy_groups": view.proxy_groups,
+                "hosts": view.hosts,
+                "rules": view.rules,
+                "total_cst_rules": view.total_cst_rules,
+                "warnings": view.warnings,
+                "modules": modules,
+            }),
+        };
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    let show_all = section.is_none();
+    if show_all || matches!(section, Some(ConfigSection::General)) {
+        println!("[General]");
+        if let Some(h) = &view.general.http_listen {
+            println!("  http-listen = {h}");
+        }
+        if let Some(s) = &view.general.socks5_listen {
+            println!("  socks5-listen = {s}");
+        }
+        if let Some(m) = &view.general.mtproto_listen {
+            println!(
+                "  mtproto-listen = {m} (secret_configured={})",
+                view.general.mtproto_secret_configured
+            );
+        }
+        println!(
+            "  ipv6={} ipv6-vif={} vif-lockdown={} block-quic={:?} read-etc-hosts={}",
+            view.general.ipv6,
+            view.general.ipv6_vif,
+            view.general.vif_lockdown,
+            view.general.block_quic,
+            view.general.read_etc_hosts
+        );
+    }
+    if show_all || matches!(section, Some(ConfigSection::Proxies)) {
+        println!("[Proxy] ({})", view.proxies.len());
+        for p in &view.proxies {
+            let endpoint = match (&p.host, p.port) {
+                (Some(h), Some(port)) => format!("{h}:{port}"),
+                _ => "-".to_owned(),
+            };
+            let via = p
+                .underlying_proxy
+                .as_deref()
+                .map(|u| format!(" via {u}"))
+                .unwrap_or_default();
+            println!("  {} = {} ({endpoint}){via}", p.name, p.kind);
+        }
+    }
+    if show_all || matches!(section, Some(ConfigSection::Groups)) {
+        println!("[Proxy Group] ({})", view.proxy_groups.len());
+        for g in &view.proxy_groups {
+            println!(
+                "  {} = {:?} ({} static members, {} policy-paths)",
+                g.name,
+                g.kind,
+                g.members.len(),
+                g.policy_paths_redacted.len()
+            );
+        }
+    }
+    if show_all || matches!(section, Some(ConfigSection::Hosts)) {
+        println!("[Host] ({})", view.hosts.len());
+        for h in &view.hosts {
+            println!("  {} = {:?}", h.host, h.value);
+        }
+    }
+    if show_all || matches!(section, Some(ConfigSection::Rules)) {
+        println!(
+            "[Rule] ({} compiled, {} base CST slots)",
+            view.rules.len(),
+            view.total_cst_rules
+        );
+        for r in &view.rules {
+            let src = r.source_module.as_deref().unwrap_or("profile");
+            let state = if r.enabled { "on" } else { "off" };
+            println!(
+                "  [#{} {} {state}] {:?} -> {}",
+                r.cst_index, src, r.expr, r.policy
+            );
+        }
+    }
+    if show_all || matches!(section, Some(ConfigSection::Modules)) {
+        println!("[Modules] ({})", modules.len());
+        for m in modules {
+            println!(
+                "  {} ({}) enabled={} applied={} rules={}",
+                m.id, m.name, m.enabled, m.applied, m.rules_added
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_dns(action: DnsCommand, socket: &Path, json: bool) -> Result<()> {
+    let req = match action {
+        DnsCommand::FakeIp { query, limit } => ControlRequest::QueryFakeIp { query, limit },
+        DnsCommand::Flush => ControlRequest::FlushDns,
+    };
+    let resp = rpc_call(socket, req).await?;
+    print_response(&resp, json)
+}
+
+fn print_top_hosts(resp: &ControlResponse, limit: usize, json: bool) -> Result<()> {
+    let conns = match resp {
+        ControlResponse::Connections(list) => list,
+        ControlResponse::Error { code, message } => {
+            bail!("daemon error ({code:?}): {message}")
+        }
+        other => bail!("unexpected response: {other:?}"),
+    };
+
+    let mut agg: HashMap<(String, String, String), (usize, u64, u64)> = HashMap::new();
+    for c in conns {
+        let proc_name = c.process_name.clone().unwrap_or_else(|| "-".to_owned());
+        let key = (c.target_host.clone(), proc_name, c.rule_action.clone());
+        let entry = agg.entry(key).or_insert((0, 0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(c.tx_bytes);
+        entry.2 = entry.2.saturating_add(c.rx_bytes);
+    }
+
+    let mut rows: Vec<(String, String, String, usize, u64, u64)> = agg
+        .into_iter()
+        .map(|((host, proc_name, policy), (flows, tx, rx))| {
+            (host, proc_name, policy, flows, tx, rx)
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        (b.4.saturating_add(b.5))
+            .cmp(&(a.4.saturating_add(a.5)))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    if limit > 0 {
+        rows.truncate(limit);
+    }
+
+    if json {
+        let items: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(host, proc_name, policy, flows, tx, rx)| {
+                serde_json::json!({
+                    "target_host": host,
+                    "process_name": proc_name,
+                    "rule_action": policy,
+                    "flows": flows,
+                    "tx_bytes": tx,
+                    "rx_bytes": rx,
+                    "total_bytes": tx.saturating_add(*rx),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else if rows.is_empty() {
+        println!("no matching flows");
+    } else {
+        for (host, proc_name, policy, flows, tx, rx) in rows {
+            println!(
+                "{:<36} proc={:<16} policy={:<12} flows={:<4} total={} (tx={} rx={})",
+                host,
+                proc_name,
+                policy,
+                flows,
+                tx.saturating_add(rx),
+                tx,
+                rx
+            );
+        }
+    }
+    Ok(())
 }
 
 fn load_active_surge_modules(surge_cli: &Path) -> Result<Vec<(String, String)>> {
@@ -1358,6 +1882,9 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
                 ov.active_udp_flows,
                 ov.lockdown_state,
             );
+            if let Some(err) = &ov.last_reload_error {
+                println!("[WARN] Last reload error (running previous valid profile): {err}");
+            }
         }
         ControlResponse::Policies(pol) => {
             for grp in &pol.groups {
@@ -1477,6 +2004,94 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
             println!(
                 "installed module '{}' ({}, enabled={}, applied={})",
                 module.id, module.name, module.enabled, module.applied
+            );
+        }
+        ControlResponse::TempRules { rules } => {
+            if rules.is_empty() {
+                println!("no active ephemeral temp rules");
+            } else {
+                for (idx, line) in rules.iter().enumerate() {
+                    println!("[{idx}] {line}");
+                }
+            }
+        }
+        ControlResponse::RuleExplain(rep) => {
+            println!(
+                "target={}:{} ({:?}) | winner={} [{} #{} line {}] -> {} | chain=[{}] | tier2_dns={} | ips={:?} | eval={}us",
+                rep.host,
+                rep.port,
+                rep.protocol,
+                rep.winning_summary,
+                rep.winning_source,
+                rep.winning_index,
+                rep.winning_line,
+                rep.winning_action,
+                rep.outbound_chain.join(" -> "),
+                rep.tier2_dns_ran,
+                rep.resolved_ips,
+                rep.eval_micros,
+            );
+            for step in &rep.skipped {
+                println!(
+                    "  skip [{} #{} line {}] {} -> {}",
+                    step.source, step.index, step.line, step.summary, step.reason
+                );
+            }
+        }
+        ControlResponse::RuleStats { stats } => {
+            for row in stats {
+                println!(
+                    "{:>8}  [{} #{} line {}] {} -> {}",
+                    row.hits, row.source, row.index, row.line, row.summary, row.action
+                );
+            }
+        }
+        ControlResponse::ConfigDiff(diff) => {
+            println!(
+                "profile={} | active_modules={:?} | temp_rules={} | overlays={}",
+                diff.profile_name,
+                diff.active_modules,
+                diff.temp_rule_count,
+                diff.overlays.len()
+            );
+            for item in &diff.overlays {
+                println!("  + [{} / {}] {}", item.source, item.kind, item.detail);
+            }
+        }
+        ControlResponse::FakeIpEntries { entries } => {
+            if entries.is_empty() {
+                println!("no matching Fake-IP entries");
+            } else {
+                for e in entries {
+                    println!("{:<18} {}", e.ip, e.domain);
+                }
+            }
+        }
+        ControlResponse::DnsFlushed {
+            cleared_fake_ip_entries,
+        } => {
+            println!(
+                "flushed DNS ephemeral state ({cleared_fake_ip_entries} Fake-IP entries cleared)"
+            );
+        }
+        ControlResponse::HttpProbe(rep) => {
+            let status = rep
+                .status_line
+                .as_deref()
+                .or(rep.error.as_deref())
+                .unwrap_or("-");
+            println!(
+                "{} {} | policy={} chain=[{}] | tcp={:?}ms tls={:?}ms ttfb={:?}ms total={}ms | alpn={:?} | {}",
+                rep.method,
+                rep.url_redacted,
+                rep.resolved_policy,
+                rep.outbound_chain.join(" -> "),
+                rep.tcp_connect_ms,
+                rep.tls_handshake_ms,
+                rep.ttfb_ms,
+                rep.total_ms,
+                rep.alpn,
+                status,
             );
         }
         ControlResponse::DryRunRule(res) => {

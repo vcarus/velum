@@ -2,11 +2,14 @@
 //! TCP/QUIC sniffing, two-phase rule evaluation, `block-quic` / UDP fallback enforcement, dial
 //! orchestration, and cancellable bidirectional relaying (V001).
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -26,16 +29,209 @@ use crate::tracker::{FlowHandle, FlowInit, FlowTracker};
 /// Buffer size per direction in bidirectional TCP relays.
 const TCP_RELAY_BUF_BYTES: usize = 16 * 1024;
 
-/// QUIC UDP/443 blocking policy enforced by [`InboundRouter`] (`[General]` `block-quic`, V001).
+/// Maximum host entries retained inside [`AdaptiveQuicDetector`].
+const ADAPTIVE_QUIC_MAX_ENTRIES: usize = 1024;
+
+/// TTL of cached adaptive QUIC decisions before a host is re-probed (`10 min`).
+const ADAPTIVE_QUIC_TTL: Duration = Duration::from_secs(600);
+
+/// Initial TCP-fallback observation window before adaptive mode permits QUIC (`1 s`, Surge 6.13.1).
+const ADAPTIVE_QUIC_TCP_FALLBACK_WINDOW: Duration = Duration::from_secs(1);
+
+/// Window after permitting QUIC during which a TCP connection still switches the host to blocked.
+const ADAPTIVE_QUIC_POST_ALLOW_TCP_WINDOW: Duration = Duration::from_secs(2);
+
+/// Maximum age of an unanswered initial QUIC block before resetting the 1-second probe window.
+const ADAPTIVE_QUIC_PROBE_EXPIRY: Duration = Duration::from_secs(15);
+
+/// QUIC UDP/443 blocking policy enforced by [`InboundRouter`] (`[General]` `block-quic`, Surge
+/// 6.13.1 parity, V001).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum BlockQuicMode {
-    /// Allow QUIC UDP/443 traffic across all policies.
+    /// Allow QUIC UDP/443 traffic across all policies (`always-allow` / `off`).
     #[default]
     Off,
-    /// Block QUIC UDP/443 traffic matching proxied policies while allowing `DIRECT`.
+    /// Defer to each proxy's `block-quic` setting (`per-policy`, defaulting to `Adaptive`).
+    PerPolicy,
+    /// Block QUIC initially on proxied flows and allow if no TCP fallback occurs within 1 second
+    /// (`adaptive`).
+    Adaptive,
+    /// Block QUIC UDP/443 traffic matching proxied policies while allowing `DIRECT`
+    /// (`all-proxy` / `on`).
     On,
-    /// Block QUIC UDP/443 traffic across all policies including `DIRECT`.
+    /// Block QUIC UDP/443 traffic across all policies including `DIRECT` (`all`).
     All,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AdaptiveQuicState {
+    Probing { first_blocked_at: Instant },
+    Blocked { updated_at: Instant },
+    Allowed { since: Instant, updated_at: Instant },
+}
+
+impl AdaptiveQuicState {
+    const fn last_activity(self) -> Instant {
+        match self {
+            Self::Probing { first_blocked_at } => first_blocked_at,
+            Self::Blocked { updated_at } | Self::Allowed { updated_at, .. } => updated_at,
+        }
+    }
+}
+
+/// Surge 6.13.1 `SGQUICAdaptiveBlockDetector` equivalent: blocks the initial proxied QUIC packet
+/// to a host and allows subsequent QUIC retries if the client does not fall back to TCP within
+/// `1 second` (bounded to `1024` entries with `10 min` TTL, V001).
+#[derive(Debug, Default)]
+pub struct AdaptiveQuicDetector {
+    entries: Mutex<HashMap<String, AdaptiveQuicState>>,
+}
+
+impl AdaptiveQuicDetector {
+    /// Creates an empty [`AdaptiveQuicDetector`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a TCP connection to `host_key` at the current timestamp.
+    pub fn record_tcp(&self, host_key: &str) {
+        self.record_tcp_at(host_key, Instant::now());
+    }
+
+    /// Records a TCP connection to `host_key` at explicit timestamp `now`.
+    pub fn record_tcp_at(&self, host_key: &str, now: Instant) {
+        self.record_tcp_scoped_at(host_key, 443, BlockQuicMode::Adaptive, now);
+    }
+
+    /// Records a proxied TCP connection to `host_key` scoped by destination port and effective
+    /// `block-quic` mode at the current timestamp.
+    pub fn record_tcp_scoped(&self, host_key: &str, dst_port: u16, effective_mode: BlockQuicMode) {
+        self.record_tcp_scoped_at(host_key, dst_port, effective_mode, Instant::now());
+    }
+
+    /// Records a proxied TCP connection to `host_key` at `now`, always transitioning an active
+    /// `Probing` or post-allow grace-window entry to `Blocked` while only pre-seeding a new
+    /// `Blocked` entry for HTTPS (`443`) flows under `Adaptive` mode.
+    pub fn record_tcp_scoped_at(
+        &self,
+        host_key: &str,
+        dst_port: u16,
+        effective_mode: BlockQuicMode,
+        now: Instant,
+    ) {
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let existing = map.get(host_key).copied();
+        match existing {
+            Some(AdaptiveQuicState::Allowed { since, updated_at })
+                if now.saturating_duration_since(updated_at) < ADAPTIVE_QUIC_TTL
+                    && now.saturating_duration_since(since)
+                        > ADAPTIVE_QUIC_POST_ALLOW_TCP_WINDOW =>
+            {
+                return;
+            }
+            Some(AdaptiveQuicState::Probing { .. } | AdaptiveQuicState::Allowed { .. }) => {
+                // Active TCP fallback observed for a host currently probing or within the 2s
+                // post-allow window: transition to `Blocked`.
+            }
+            Some(AdaptiveQuicState::Blocked { updated_at })
+                if now.saturating_duration_since(updated_at) < ADAPTIVE_QUIC_TTL =>
+            {
+                if dst_port != 443 || effective_mode != BlockQuicMode::Adaptive {
+                    return;
+                }
+            }
+            _ => {
+                if dst_port != 443 || effective_mode != BlockQuicMode::Adaptive {
+                    return;
+                }
+            }
+        }
+        Self::enforce_cap(&mut map, host_key, now);
+        map.insert(
+            host_key.to_owned(),
+            AdaptiveQuicState::Blocked { updated_at: now },
+        );
+    }
+
+    /// Evaluates whether a proxied QUIC Initial packet to `host_key` should be blocked right now.
+    #[must_use]
+    pub fn should_block_quic(&self, host_key: &str) -> bool {
+        self.should_block_quic_at(host_key, Instant::now())
+    }
+
+    /// Evaluates whether a proxied QUIC Initial packet to `host_key` should be blocked at `now`.
+    #[must_use]
+    pub fn should_block_quic_at(&self, host_key: &str, now: Instant) -> bool {
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&state) = map.get(host_key) {
+            match state {
+                AdaptiveQuicState::Blocked { updated_at }
+                    if now.saturating_duration_since(updated_at) < ADAPTIVE_QUIC_TTL =>
+                {
+                    return true;
+                }
+                AdaptiveQuicState::Allowed { since, updated_at }
+                    if now.saturating_duration_since(updated_at) < ADAPTIVE_QUIC_TTL =>
+                {
+                    map.insert(
+                        host_key.to_owned(),
+                        AdaptiveQuicState::Allowed {
+                            since,
+                            updated_at: now,
+                        },
+                    );
+                    return false;
+                }
+                AdaptiveQuicState::Probing { first_blocked_at } => {
+                    let elapsed = now.saturating_duration_since(first_blocked_at);
+                    if elapsed < ADAPTIVE_QUIC_TCP_FALLBACK_WINDOW {
+                        return true;
+                    }
+                    if elapsed <= ADAPTIVE_QUIC_PROBE_EXPIRY {
+                        map.insert(
+                            host_key.to_owned(),
+                            AdaptiveQuicState::Allowed {
+                                since: now,
+                                updated_at: now,
+                            },
+                        );
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self::enforce_cap(&mut map, host_key, now);
+        map.insert(
+            host_key.to_owned(),
+            AdaptiveQuicState::Probing {
+                first_blocked_at: now,
+            },
+        );
+        true
+    }
+
+    fn enforce_cap(map: &mut HashMap<String, AdaptiveQuicState>, key: &str, now: Instant) {
+        if map.contains_key(key) || map.len() < ADAPTIVE_QUIC_MAX_ENTRIES {
+            return;
+        }
+        map.retain(|_, st| now.saturating_duration_since(st.last_activity()) < ADAPTIVE_QUIC_TTL);
+        if map.len() >= ADAPTIVE_QUIC_MAX_ENTRIES
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, st)| st.last_activity())
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
 }
 
 /// Optional platform callback resolving a local socket pair to `(pid, process_name, process_path)`.
@@ -255,6 +451,16 @@ pub struct EstablishedUdpFlow {
     pub chain: Vec<String>,
 }
 
+/// Atomically swapped dynamic routing configuration shared across all live listeners so hot
+/// reloads take effect immediately without rebinding sockets or wiping `AdaptiveQuicDetector`.
+#[derive(Debug, Clone)]
+struct DynamicRouterConfig {
+    config: RouterConfig,
+    local_host_overrides: Option<Arc<LocalHostOverrides>>,
+    per_policy_block_quic: Arc<HashMap<String, BlockQuicMode>>,
+    direct_policy_names: Arc<HashSet<String>>,
+}
+
 /// Shared inbound router unifying HTTP, SOCKS5, Telegram MTProto, and TUN traffic (V001).
 pub struct InboundRouter {
     rules: Arc<RouterEngine>,
@@ -262,8 +468,8 @@ pub struct InboundRouter {
     policies: Arc<dyn PolicyLookup>,
     tracker: Arc<FlowTracker>,
     process_lookup: Option<ProcessLookupFn>,
-    config: RouterConfig,
-    local_host_overrides: Option<Arc<LocalHostOverrides>>,
+    dynamic: ArcSwap<DynamicRouterConfig>,
+    adaptive_quic: Arc<AdaptiveQuicDetector>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -305,31 +511,79 @@ impl InboundRouter {
         shutdown_tx: watch::Sender<bool>,
     ) -> Self {
         let shutdown_rx = shutdown_tx.subscribe();
+        let dynamic = DynamicRouterConfig {
+            config,
+            local_host_overrides: None,
+            per_policy_block_quic: Arc::new(HashMap::new()),
+            direct_policy_names: Arc::new(HashSet::new()),
+        };
         Self {
             rules,
             dns,
             policies,
             tracker,
             process_lookup,
-            config,
-            local_host_overrides: None,
+            dynamic: ArcSwap::from_pointee(dynamic),
+            adaptive_quic: Arc::new(AdaptiveQuicDetector::new()),
             shutdown_tx,
             shutdown_rx,
         }
     }
 
-    /// Attaches `[Host]` overrides applied to non-`DIRECT` domain dials when
-    /// `use-local-host-item-for-proxy = true`.
+    /// Attaches per-proxy `block-quic` overrides consulted when `config.block_quic == PerPolicy`.
     #[must_use]
-    pub fn with_local_host_overrides(mut self, overrides: Option<Arc<LocalHostOverrides>>) -> Self {
-        self.local_host_overrides = overrides;
+    pub fn with_per_policy_block_quic(
+        self,
+        overrides: Arc<HashMap<String, BlockQuicMode>>,
+    ) -> Self {
+        let mut next = (**self.dynamic.load()).clone();
+        next.per_policy_block_quic = overrides;
+        self.dynamic.store(Arc::new(next));
         self
     }
 
-    /// Returns the active `[Host]` proxy overrides, if `use-local-host-item-for-proxy = true`.
+    /// Attaches `[Proxy]` alias names that resolve to built-in `DIRECT` so terminal-hop `is_direct`
+    /// treats them identically to `DIRECT`.
     #[must_use]
-    pub fn local_host_overrides(&self) -> Option<&LocalHostOverrides> {
-        self.local_host_overrides.as_deref()
+    pub fn with_direct_policy_names(self, names: Arc<HashSet<String>>) -> Self {
+        let mut next = (**self.dynamic.load()).clone();
+        next.direct_policy_names = names;
+        self.dynamic.store(Arc::new(next));
+        self
+    }
+
+    /// Atomically updates dynamic routing settings on this long-lived [`InboundRouter`] so live
+    /// HTTP, SOCKS5, MTProto, and `utun` listeners observe changes immediately without resetting
+    /// [`AdaptiveQuicDetector`] (V001).
+    pub fn update_dynamic_config(
+        &self,
+        config: RouterConfig,
+        local_host_overrides: Option<Arc<LocalHostOverrides>>,
+        per_policy_block_quic: Arc<HashMap<String, BlockQuicMode>>,
+        direct_policy_names: Arc<HashSet<String>>,
+    ) {
+        self.dynamic.store(Arc::new(DynamicRouterConfig {
+            config,
+            local_host_overrides,
+            per_policy_block_quic,
+            direct_policy_names,
+        }));
+    }
+
+    /// Returns a reference to the shared [`AdaptiveQuicDetector`].
+    #[must_use]
+    pub fn adaptive_quic(&self) -> &AdaptiveQuicDetector {
+        &self.adaptive_quic
+    }
+
+    /// Attaches `[Host]` overrides applied to non-`DIRECT` domain dials when
+    /// `use-local-host-item-for-proxy = true`.
+    #[must_use]
+    pub fn with_local_host_overrides(self, overrides: Option<Arc<LocalHostOverrides>>) -> Self {
+        let mut next = (**self.dynamic.load()).clone();
+        next.local_host_overrides = overrides;
+        self.dynamic.store(Arc::new(next));
+        self
     }
 
     /// Returns the shared [`FlowTracker`] tracking all active and recently closed flows.
@@ -340,8 +594,8 @@ impl InboundRouter {
 
     /// Returns the active [`RouterConfig`].
     #[must_use]
-    pub const fn config(&self) -> RouterConfig {
-        self.config
+    pub fn config(&self) -> RouterConfig {
+        self.dynamic.load().config
     }
 
     /// Returns a clone of the daemon-wide shutdown receiver.
@@ -409,12 +663,13 @@ impl InboundRouter {
         domain_source: Option<DomainSource>,
         early: Bytes,
     ) -> Result<EstablishedTcpFlow, RouteError> {
+        let dyn_cfg = self.dynamic.load();
         let (mut resolved_target, mut resolved_source) =
             self.canonicalize_target(target, domain_source);
 
         // On real-IP flows with buffered first-flight bytes, recover TLS SNI or HTTP Host before
         // evaluating domain rules without consuming or altering the early payload.
-        if self.config.enable_sniff
+        if dyn_cfg.config.enable_sniff
             && resolved_target.host.as_ip().is_some()
             && !early.is_empty()
             && let SniffVerdict::Matched { domain, source } = sniff_tcp_bytes(&early)
@@ -449,7 +704,7 @@ impl InboundRouter {
             .evaluate(&meta, inbound_port, self.dns.as_ref())
             .await;
 
-        if self.config.exclude_simple_hostnames
+        if dyn_cfg.config.exclude_simple_hostnames
             && is_simple_hostname_target(&meta.target.host)
             && is_final_fallback_decision(&decision)
         {
@@ -475,8 +730,18 @@ impl InboundRouter {
             .resolve(&decision.action)
             .ok_or_else(|| RouteError::PolicyNotFound(decision.action.to_string()))?;
 
-        let is_direct = matches!(decision.action, RuleAction::Direct);
-        let dial_target = if !is_direct && let Some(overrides) = &self.local_host_overrides {
+        let is_direct = matches!(decision.action, RuleAction::Direct)
+            || is_direct_chain(&chain, &dyn_cfg.direct_policy_names);
+        // Record proxied TCP activity for `AdaptiveQuicDetector` so adaptive QUIC blocking detects
+        // TCP fallback within 1 second without churning state on `DIRECT` or non-443 traffic.
+        if !is_direct {
+            let effective_mode = effective_block_quic_mode(&dyn_cfg, &chain);
+            let tcp_host_key = target_host_key(&meta.target.host);
+            self.adaptive_quic
+                .record_tcp_scoped(&tcp_host_key, meta.target.port, effective_mode);
+        }
+
+        let dial_target = if !is_direct && let Some(overrides) = &dyn_cfg.local_host_overrides {
             overrides.rewrite_target(&meta.target)
         } else {
             meta.target.clone()
@@ -520,11 +785,12 @@ impl InboundRouter {
         domain_source: Option<DomainSource>,
         first_datagram: Option<&[u8]>,
     ) -> Result<EstablishedUdpFlow, RouteError> {
+        let dyn_cfg = self.dynamic.load();
         let (mut resolved_target, mut resolved_source) =
             self.canonicalize_target(target, domain_source);
 
         // Inspect first UDP datagram for QUIC v1/v2 Initial SNI whenever destination is a real IP.
-        if self.config.enable_sniff
+        if dyn_cfg.config.enable_sniff
             && resolved_target.host.as_ip().is_some()
             && let Some(dgram) = first_datagram
         {
@@ -561,7 +827,7 @@ impl InboundRouter {
             .evaluate(&meta, inbound_port, self.dns.as_ref())
             .await;
 
-        if self.config.exclude_simple_hostnames
+        if dyn_cfg.config.exclude_simple_hostnames
             && is_simple_hostname_target(&meta.target.host)
             && is_final_fallback_decision(&decision)
         {
@@ -570,21 +836,6 @@ impl InboundRouter {
 
         let is_quic =
             meta.domain_source == Some(DomainSource::SniffQuicSni) || meta.target.port == 443;
-        let is_direct_action = matches!(decision.action, RuleAction::Direct);
-
-        if is_quic && should_block_quic(self.config.block_quic, is_direct_action) {
-            self.tracker.record_rejected(build_flow_init(
-                &meta,
-                process_path,
-                &decision,
-                vec!["BLOCK-QUIC".to_owned()],
-                None,
-                false,
-            ));
-            return Err(RouteError::Rejected(
-                "blocked by block-quic policy".to_owned(),
-            ));
-        }
 
         if matches!(decision.action, RuleAction::Reject) {
             self.tracker.record_rejected(build_flow_init(
@@ -604,10 +855,43 @@ impl InboundRouter {
             .policies
             .resolve(&decision.action)
             .ok_or_else(|| RouteError::PolicyNotFound(decision.action.to_string()))?;
-        let mut effective_direct = is_direct_action;
+
+        let is_direct_resolved = matches!(decision.action, RuleAction::Direct)
+            || is_direct_chain(&chain, &dyn_cfg.direct_policy_names);
+
+        if is_quic {
+            let effective_mode = effective_block_quic_mode(&dyn_cfg, &chain);
+            let blocked = match effective_mode {
+                BlockQuicMode::Off => false,
+                BlockQuicMode::On => !is_direct_resolved,
+                BlockQuicMode::All => true,
+                BlockQuicMode::Adaptive | BlockQuicMode::PerPolicy => {
+                    if is_direct_resolved {
+                        false
+                    } else {
+                        let key = target_host_key(&meta.target.host);
+                        self.adaptive_quic.should_block_quic(&key)
+                    }
+                }
+            };
+            if blocked {
+                self.tracker.record_rejected(build_flow_init(
+                    &meta,
+                    process_path,
+                    &decision,
+                    vec!["BLOCK-QUIC".to_owned()],
+                    None,
+                    false,
+                ));
+                return Err(RouteError::Rejected(
+                    "blocked by block-quic policy".to_owned(),
+                ));
+            }
+        }
+        let mut effective_direct = is_direct_resolved;
 
         if !supports_udp {
-            if self.config.udp_unsupported_reject {
+            if dyn_cfg.config.udp_unsupported_reject {
                 // Default V001 invariant: never silently fall back to DIRECT when a proxy lacks
                 // UDP support, because silent fallback leaks UDP outside the tunnel.
                 self.tracker.record_rejected(build_flow_init(
@@ -632,11 +916,12 @@ impl InboundRouter {
             effective_direct = true;
         }
 
-        let dial_target = if !effective_direct && let Some(overrides) = &self.local_host_overrides {
-            overrides.rewrite_target(&meta.target)
-        } else {
-            meta.target.clone()
-        };
+        let dial_target =
+            if !effective_direct && let Some(overrides) = &dyn_cfg.local_host_overrides {
+                overrides.rewrite_target(&meta.target)
+            } else {
+                meta.target.clone()
+            };
         let dial_started = Instant::now();
         let datagram = dialer.dial_udp(&dial_target).await?;
         let handshake_ms = u64::try_from(dial_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -700,9 +985,10 @@ impl InboundRouter {
         let (mut resolved_target, mut resolved_source) = self.canonicalize_target(target, None);
         let mut early = Bytes::new();
 
-        if self.config.enable_sniff && resolved_target.host.as_ip().is_some() {
+        let dyn_cfg = self.dynamic.load();
+        if dyn_cfg.config.enable_sniff && resolved_target.host.as_ip().is_some() {
             let (sniffed, buffered) =
-                sniff_tcp_stream(&mut stream, self.config.sniff_timeout).await?;
+                sniff_tcp_stream(&mut stream, dyn_cfg.config.sniff_timeout).await?;
             early = buffered;
             if let Some((domain, source)) = sniffed {
                 resolved_target = TargetAddr::from_domain(domain, resolved_target.port);
@@ -881,11 +1167,30 @@ fn is_unresolved_fake_ip(target: &TargetAddr) -> bool {
     false
 }
 
-const fn should_block_quic(mode: BlockQuicMode, is_direct: bool) -> bool {
-    match mode {
-        BlockQuicMode::Off => false,
-        BlockQuicMode::On => !is_direct,
-        BlockQuicMode::All => true,
+fn is_direct_chain(chain: &[String], direct_policy_names: &HashSet<String>) -> bool {
+    chain.last().is_some_and(|leaf| {
+        leaf.eq_ignore_ascii_case("DIRECT") || direct_policy_names.contains(leaf)
+    })
+}
+
+fn effective_block_quic_mode(dyn_cfg: &DynamicRouterConfig, chain: &[String]) -> BlockQuicMode {
+    if dyn_cfg.config.block_quic != BlockQuicMode::PerPolicy {
+        return dyn_cfg.config.block_quic;
+    }
+    // Under `per-policy`, inspect the resolved proxy chain for an explicit `[Proxy]` `block-quic`
+    // override, defaulting to `Adaptive` (Surge 6.13.1 parity).
+    for hop in chain {
+        if let Some(&mode) = dyn_cfg.per_policy_block_quic.get(hop) {
+            return mode;
+        }
+    }
+    BlockQuicMode::Adaptive
+}
+
+fn target_host_key(host: &TargetHost) -> String {
+    match host {
+        TargetHost::Domain(name) => name.trim().trim_end_matches('.').to_ascii_lowercase(),
+        TargetHost::Ip(ip) => ip.to_string(),
     }
 }
 

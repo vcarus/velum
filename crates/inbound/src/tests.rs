@@ -2333,3 +2333,307 @@ FINAL,PROXY
         TargetAddr::from_domain("canonical.example.org", 443)
     );
 }
+
+#[tokio::test]
+async fn adaptive_quic_detector_handles_tcp_fallback_vs_quic_only_apps_and_per_policy() {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    // 1. Unit state-machine tests for AdaptiveQuicDetector (Surge 6.13.1
+    // SGQUICAdaptiveBlockDetector).
+    let detector = crate::AdaptiveQuicDetector::new();
+    let t0 = Instant::now();
+
+    // Branch A: QUIC blocked -> TCP fallback arrives within 1s -> subsequent QUIC stays blocked.
+    assert!(detector.should_block_quic_at("browser.example.com", t0));
+    detector.record_tcp_at("browser.example.com", t0 + Duration::from_millis(200));
+    assert!(detector.should_block_quic_at("browser.example.com", t0 + Duration::from_secs(2)));
+
+    // Branch B: QUIC blocked -> NO TCP fallback -> retry < 1s stays blocked -> retry >= 1s allowed!
+    assert!(detector.should_block_quic_at("quic-only.example.com", t0));
+    assert!(
+        detector.should_block_quic_at("quic-only.example.com", t0 + Duration::from_millis(500))
+    );
+    assert!(
+        !detector.should_block_quic_at("quic-only.example.com", t0 + Duration::from_millis(1200))
+    );
+    // Once allowed, subsequent QUIC packets continue to pass.
+    assert!(!detector.should_block_quic_at("quic-only.example.com", t0 + Duration::from_secs(5)));
+
+    // Orphan probe older than 15s resets instead of blindly allowing.
+    assert!(detector.should_block_quic_at("orphan.example.com", t0));
+    assert!(detector.should_block_quic_at("orphan.example.com", t0 + Duration::from_secs(20)));
+
+    // 2. Live InboundRouter test with `BlockQuicMode::Adaptive` and `BlockQuicMode::PerPolicy`.
+    let rules = Arc::new(RouterEngine::new(Arc::new(
+        RouterSnapshot::from_rules_text(
+            "DOMAIN,direct.example.com,DIRECT\nFINAL,PROXY\n",
+            &RuleResources::new(),
+            Arc::new(EmptyGeoAsn),
+        )
+        .expect("rules"),
+    )));
+    let direct = Arc::new(EchoDialer::new("DIRECT"));
+    let proxy = Arc::new(EchoDialer::new("PROXY"));
+    let policies = Arc::new(MockPolicyMap::new(direct.clone()).with_policy(
+        "PROXY",
+        proxy.clone(),
+        vec!["PROXY".to_owned()],
+        true,
+    ));
+    let dns = Arc::new(MockDns::new());
+
+    let dns_trait: Arc<dyn DnsResolver> = dns.clone();
+    let policies_trait: Arc<dyn PolicyLookup> = policies.clone();
+    let router = InboundRouter::new(
+        Arc::clone(&rules),
+        dns_trait,
+        policies_trait,
+        Arc::new(FlowTracker::new()),
+        None,
+        RouterConfig {
+            block_quic: BlockQuicMode::Adaptive,
+            ..RouterConfig::default()
+        },
+    );
+
+    // DIRECT QUIC is never blocked in Adaptive mode.
+    router
+        .open_udp_flow(
+            InboundSource::Socks5,
+            Some(1080),
+            None,
+            None,
+            TargetAddr::from_domain("direct.example.com", 443),
+            Some(DomainSource::ProxyLiteral),
+            None,
+        )
+        .await
+        .expect("DIRECT QUIC allowed under Adaptive");
+
+    // Proxied QUIC initial attempt is blocked; TCP dial marks host blocked permanently (for TTL).
+    let first_blk = router
+        .open_udp_flow(
+            InboundSource::Socks5,
+            Some(1080),
+            None,
+            None,
+            TargetAddr::from_domain("fallback.example.com", 443),
+            Some(DomainSource::ProxyLiteral),
+            None,
+        )
+        .await;
+    assert!(matches!(first_blk, Err(RouteError::Rejected(_))));
+    let _ = router
+        .dial_tcp(
+            InboundSource::Socks5,
+            Some(1080),
+            None,
+            None,
+            TargetAddr::from_domain("fallback.example.com", 443),
+            Some(DomainSource::ProxyLiteral),
+            bytes::Bytes::new(),
+        )
+        .await
+        .expect("TCP fallback succeeds");
+    let still_blk = router
+        .open_udp_flow(
+            InboundSource::Socks5,
+            Some(1080),
+            None,
+            None,
+            TargetAddr::from_domain("fallback.example.com", 443),
+            Some(DomainSource::ProxyLiteral),
+            None,
+        )
+        .await;
+    assert!(matches!(still_blk, Err(RouteError::Rejected(_))));
+
+    // PerPolicy with explicit `PROXY -> Off` allows proxied QUIC immediately without blocking.
+    let mut per_pol = HashMap::new();
+    per_pol.insert("PROXY".to_owned(), BlockQuicMode::Off);
+    let per_policy_router = InboundRouter::new(
+        rules,
+        dns,
+        policies,
+        Arc::new(FlowTracker::new()),
+        None,
+        RouterConfig {
+            block_quic: BlockQuicMode::PerPolicy,
+            ..RouterConfig::default()
+        },
+    )
+    .with_per_policy_block_quic(Arc::new(per_pol));
+    per_policy_router
+        .open_udp_flow(
+            InboundSource::Socks5,
+            Some(1080),
+            None,
+            None,
+            TargetAddr::from_domain("allowed.example.com", 443),
+            Some(DomainSource::ProxyLiteral),
+            None,
+        )
+        .await
+        .expect("PerPolicy Off allows QUIC immediately");
+}
+
+#[tokio::test]
+async fn terminal_direct_chain_update_dynamic_config_and_scoped_adaptive_tcp() {
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    // 1. [M1] Non-443 TCP and `Off` mode do NOT pre-seed `Blocked`, whereas port-443 `Adaptive`
+    //    TCP or TCP during an active `Probing` window transitions to `Blocked`.
+    let detector = crate::AdaptiveQuicDetector::new();
+    let t0 = Instant::now();
+    detector.record_tcp_scoped_at("ssh-only.example.com", 22, BlockQuicMode::Adaptive, t0);
+    // First QUIC packet must enter `Probing` (not `Blocked`), so retrying >= 1s later allows QUIC.
+    assert!(detector.should_block_quic_at("ssh-only.example.com", t0 + Duration::from_millis(10)));
+    assert!(
+        !detector.should_block_quic_at("ssh-only.example.com", t0 + Duration::from_millis(1200))
+    );
+
+    detector.record_tcp_scoped_at("off-mode.example.com", 443, BlockQuicMode::Off, t0);
+    assert!(detector.should_block_quic_at("off-mode.example.com", t0 + Duration::from_millis(10)));
+    assert!(
+        !detector.should_block_quic_at("off-mode.example.com", t0 + Duration::from_millis(1200))
+    );
+
+    // 2. [H1] Terminal-hop `DIRECT` via a group (`Select -> DIRECT`) or `[Proxy] DirectAlias =
+    //    direct` bypasses `Adaptive`/`On` QUIC blocking and `local_host_overrides`.
+    let rules = Arc::new(RouterEngine::new(Arc::new(
+        RouterSnapshot::from_rules_text(
+            "DOMAIN,group-direct.example.com,DirectGroup\n\
+             DOMAIN,alias-direct.example.com,DirectAlias\n\
+             FINAL,PROXY\n",
+            &RuleResources::new(),
+            Arc::new(EmptyGeoAsn),
+        )
+        .expect("rules"),
+    )));
+    let direct = Arc::new(EchoDialer::new("DIRECT"));
+    let alias_direct = Arc::new(EchoDialer::new("DirectAlias"));
+    let proxy = Arc::new(EchoDialer::new("PROXY"));
+    let policies = Arc::new(
+        MockPolicyMap::new(direct.clone())
+            .with_policy(
+                "DirectGroup",
+                direct.clone(),
+                vec!["DirectGroup".to_owned(), "DIRECT".to_owned()],
+                true,
+            )
+            .with_policy(
+                "DirectAlias",
+                alias_direct.clone(),
+                vec!["DirectAlias".to_owned()],
+                true,
+            )
+            .with_policy("PROXY", proxy.clone(), vec!["PROXY".to_owned()], true),
+    );
+    let dns = Arc::new(MockDns::new());
+    let overrides = Arc::new(crate::LocalHostOverrides {
+        entries: vec![(
+            "*.example.com".to_owned(),
+            crate::ProxyHostTarget::Ips(vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))]),
+        )],
+        ipv6: false,
+    });
+    let mut direct_names = HashSet::new();
+    direct_names.insert("DirectAlias".to_owned());
+
+    let dns_trait: Arc<dyn DnsResolver> = dns.clone();
+    let policies_trait: Arc<dyn PolicyLookup> = policies.clone();
+    let router = InboundRouter::new(
+        Arc::clone(&rules),
+        dns_trait,
+        policies_trait,
+        Arc::new(FlowTracker::new()),
+        None,
+        RouterConfig {
+            block_quic: BlockQuicMode::On,
+            ..RouterConfig::default()
+        },
+    )
+    .with_local_host_overrides(Some(Arc::clone(&overrides)))
+    .with_direct_policy_names(Arc::new(direct_names.clone()));
+
+    // Both `DirectGroup -> DIRECT` and `DirectAlias` allow QUIC under `BlockQuicMode::On`.
+    router
+        .open_udp_flow(
+            InboundSource::Socks5,
+            Some(1080),
+            None,
+            None,
+            TargetAddr::from_domain("group-direct.example.com", 443),
+            Some(DomainSource::ProxyLiteral),
+            None,
+        )
+        .await
+        .expect("Select -> DIRECT must allow QUIC under On");
+    router
+        .open_udp_flow(
+            InboundSource::Socks5,
+            Some(1080),
+            None,
+            None,
+            TargetAddr::from_domain("alias-direct.example.com", 443),
+            Some(DomainSource::ProxyLiteral),
+            None,
+        )
+        .await
+        .expect("DirectAlias must allow QUIC under On");
+
+    // Proxy-only `local_host_overrides` must NOT rewrite `DirectGroup` TCP target.
+    let _ = router
+        .dial_tcp(
+            InboundSource::Http,
+            Some(6152),
+            None,
+            None,
+            TargetAddr::from_domain("group-direct.example.com", 443),
+            Some(DomainSource::ProxyLiteral),
+            bytes::Bytes::new(),
+        )
+        .await
+        .expect("group-direct TCP");
+    assert_eq!(
+        direct.recorded().last().expect("direct rec").0,
+        TargetAddr::from_domain("group-direct.example.com", 443)
+    );
+
+    // 3. [H2] `update_dynamic_config` updates live mode in place while preserving adaptive state.
+    let blk = router
+        .open_udp_flow(
+            InboundSource::Socks5,
+            Some(1080),
+            None,
+            None,
+            TargetAddr::from_domain("persist-adaptive.example.com", 443),
+            Some(DomainSource::ProxyLiteral),
+            None,
+        )
+        .await;
+    assert!(matches!(blk, Err(RouteError::Rejected(_))));
+    router.adaptive_quic().record_tcp_scoped(
+        "persist-adaptive.example.com",
+        443,
+        BlockQuicMode::Adaptive,
+    );
+
+    router.update_dynamic_config(
+        RouterConfig {
+            block_quic: BlockQuicMode::Adaptive,
+            ..RouterConfig::default()
+        },
+        Some(overrides),
+        Arc::new(HashMap::new()),
+        Arc::new(direct_names),
+    );
+    // Preserved `Blocked` entry in `AdaptiveQuicDetector` keeps blocking after in-place reload.
+    assert!(
+        router
+            .adaptive_quic()
+            .should_block_quic("persist-adaptive.example.com")
+    );
+}

@@ -41,7 +41,7 @@ rule-dns-server = quic://rule-dns.example.org
 always-real-ip = *.example.net, portal.example.org
 read-etc-hosts = true
 use-local-host-item-for-proxy = true
-block-quic = auto
+block-quic = adaptive
 udp-policy-not-supported-behaviour = REJECT
 geoip-maxmind-url = https://example.com/Country.mmdb
 internet-test-url = http://example.com/generate_204
@@ -169,7 +169,7 @@ fn compile_extracts_all_general_proxy_group_host_and_rule_fields() {
     );
     assert!(g.read_etc_hosts);
     assert!(g.use_local_host_item_for_proxy);
-    assert_eq!(g.block_quic, BlockQuicMode::On);
+    assert_eq!(g.block_quic, BlockQuicMode::Adaptive);
     assert_eq!(
         g.udp_policy_not_supported_behaviour,
         UdpUnsupportedBehaviour::Reject
@@ -384,7 +384,7 @@ fn defaults_enforce_vif_lockdown_and_udp_reject() {
         UdpUnsupportedBehaviour::Reject
     );
     assert_eq!(profile.general.test_timeout_secs, DEFAULT_TEST_TIMEOUT_SECS);
-    assert_eq!(profile.general.block_quic, BlockQuicMode::Off);
+    assert_eq!(profile.general.block_quic, BlockQuicMode::Adaptive);
 }
 
 #[test]
@@ -1703,4 +1703,128 @@ FINAL,DIRECT
     let _ = std::fs::remove_file(&outside);
     let _ = std::fs::remove_file(root.join("child.dconf"));
     let _ = std::fs::remove_dir(&root);
+}
+
+#[test]
+fn policy_priority_parses_multipliers_and_rejects_invalid_entries() {
+    let conf = "\
+[Proxy]
+HK-03 = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret
+JP-01 = ss, 198.51.100.2, 443, encrypt-method=aes-256-gcm, password=secret
+
+[Proxy Group]
+SMART = smart, HK-03, JP-01, policy-priority=\"HK:0.8;03:0.9;JP:1.5\"
+";
+    let profile = ProfileDocument::parse(conf)
+        .expect("parse")
+        .compile()
+        .expect("compile");
+    let grp = profile.proxy_group("SMART").expect("SMART");
+    assert_eq!(grp.policy_priorities.len(), 3);
+    let hk_mult = crate::compute_policy_priority_multiplier("HK-03", &grp.policy_priorities);
+    assert!((hk_mult - 0.72).abs() < 1e-9, "got {hk_mult}");
+    let jp_mult = crate::compute_policy_priority_multiplier("JP-01", &grp.policy_priorities);
+    assert!((jp_mult - 1.5).abs() < 1e-9, "got {jp_mult}");
+
+    for bad in [
+        "policy-priority=\"HK:0.01\"",
+        "policy-priority=\"HK:25.0\"",
+        "policy-priority=\"HK\"",
+        "policy-priority=\":1.0\"",
+    ] {
+        let bad_conf = format!("[Proxy]\nHK = direct\n[Proxy Group]\nG = smart, HK, {bad}\n");
+        assert!(
+            ProfileDocument::parse(&bad_conf)
+                .expect("parse")
+                .compile()
+                .is_err(),
+            "expected error for {bad}"
+        );
+    }
+}
+
+#[test]
+fn surge_6_13_block_quic_and_ipv6_vif_auto_parity() {
+    // 1. `[General] block-quic = auto` must be rejected (valid `[General]` values are per-policy,
+    //    adaptive, all-proxy/on, always-allow/off, all).
+    let auto_general = "[General]\nblock-quic = auto\n";
+    assert!(
+        ProfileDocument::parse(auto_general)
+            .expect("parse")
+            .compile()
+            .is_err()
+    );
+
+    for (raw, expected) in [
+        ("per-policy", BlockQuicMode::PerPolicy),
+        ("adaptive", BlockQuicMode::Adaptive),
+        ("all-proxy", BlockQuicMode::On),
+        ("on", BlockQuicMode::On),
+        ("always-allow", BlockQuicMode::Off),
+        ("off", BlockQuicMode::Off),
+        ("all", BlockQuicMode::All),
+    ] {
+        let conf = format!("[General]\nblock-quic = {raw}\n");
+        let compiled = ProfileDocument::parse(&conf)
+            .expect("parse")
+            .compile()
+            .expect("compile");
+        assert_eq!(compiled.general.block_quic, expected, "raw={raw}");
+    }
+
+    // 2. Per-proxy `[Proxy] ..., block-quic=...` accepts `auto`, `adaptive`, `on`, `off`.
+    let proxy_conf = "\
+[General]
+block-quic = per-policy
+
+[Proxy]
+PAuto = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret, block-quic=auto
+POn = masque, edge.example.com, 443, block-quic=on
+POff = bauta, 198.51.100.2, 443, sni=edge.example.com, server-cert-fingerprint-sha256=AA:BB, block-quic=always-allow
+";
+    let p_compiled = ProfileDocument::parse(proxy_conf)
+        .expect("parse")
+        .compile()
+        .expect("compile");
+    let ProxyConfig::Shadowsocks(ss) = &p_compiled.proxy("PAuto").expect("PAuto").config else {
+        panic!("expected ss");
+    };
+    assert_eq!(ss.block_quic, crate::ProxyBlockQuic::Adaptive);
+    let ProxyConfig::Masque(mq) = &p_compiled.proxy("POn").expect("POn").config else {
+        panic!("expected masque");
+    };
+    assert_eq!(mq.block_quic, crate::ProxyBlockQuic::On);
+    let ProxyConfig::Bauta(bt) = &p_compiled.proxy("POff").expect("POff").config else {
+        panic!("expected bauta");
+    };
+    assert_eq!(bt.block_quic, crate::ProxyBlockQuic::Off);
+
+    // 3. `ipv6-vif = auto` enables IPv6 VIF strictly when `ipv6 = true` (independent of key order).
+    let vif_auto_off = "[General]\nipv6-vif = auto\nipv6 = false\n";
+    assert!(
+        !ProfileDocument::parse(vif_auto_off)
+            .expect("parse")
+            .compile()
+            .expect("compile")
+            .general
+            .ipv6_vif
+    );
+    let vif_auto_on = "[General]\nipv6-vif = auto\nipv6 = true\n";
+    assert!(
+        ProfileDocument::parse(vif_auto_on)
+            .expect("parse")
+            .compile()
+            .expect("compile")
+            .general
+            .ipv6_vif
+    );
+    let vif_always = "[General]\nipv6 = false\nipv6-vif = always\n";
+    assert!(
+        ProfileDocument::parse(vif_always)
+            .expect("parse")
+            .compile()
+            .expect("compile")
+            .general
+            .ipv6_vif
+    );
 }

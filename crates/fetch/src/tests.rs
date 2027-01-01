@@ -805,4 +805,28 @@ async fn resource_fetcher_sends_surge_user_agent_and_validates_override() {
     );
     assert!(downgrade_err.contains("https://sub.example.com/[REDACTED]"));
     assert!(downgrade_err.contains("http://sub.example.com/[REDACTED]"));
+
+    // [M4] `probe_http` sanitizes untrusted ANSI escape and control bytes in server status lines.
+    let (ansi_addr, ansi_shutdown) = spawn_http_server(|_req| {
+        b"HTTP/1.1 200 \x1b[31mOK\x07\x1b[0m\r\nContent-Length: 0\r\n\r\n".to_vec()
+    })
+    .await;
+    let probe_fetcher = ResourceFetcher::new()
+        .expect("probe fetcher")
+        .with_allow_loopback_http(true);
+    let probe_out = probe_fetcher
+        .probe_http(
+            &format!("http://127.0.0.1:{}/probe", ansi_addr.port()),
+            "HEAD",
+            &LoopbackDialer::direct(),
+            Duration::from_secs(2),
+        )
+        .await;
+    assert_eq!(probe_out.status_code, Some(200));
+    let sl = probe_out.status_line.expect("status line");
+    assert!(
+        !sl.bytes().any(|b| b < 0x20 || b == 0x7f),
+        "control/ESC bytes leaked in status_line: {sl:?}"
+    );
+    let _ = ansi_shutdown.send(());
 }
