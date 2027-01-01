@@ -237,6 +237,21 @@ public enum ShadowsocksCipher: String, Codable, Sendable, Equatable, Hashable, C
     }
 }
 
+/// Direct OS packet datapath preference matching `velum_config_surge::BautaDatapath`.
+public enum BautaDatapath: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case auto = "Auto"
+    case networkFramework = "NetworkFramework"
+    case socket = "Socket"
+
+    public var surgeValue: String {
+        switch self {
+        case .auto: return "auto"
+        case .networkFramework: return "network-framework"
+        case .socket: return "socket"
+        }
+    }
+}
+
 /// IP family dialing preference matching `velum_config_surge::IpVersionPref`.
 public enum IpVersionPref: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case dual = "Dual"
@@ -1535,6 +1550,9 @@ public struct GeneralView: Codable, Sendable, Equatable {
     public var useLocalHostItemForProxy: Bool
     public var blockQuic: BlockQuicMode
     public var udpPolicyNotSupportedBehaviour: UdpUnsupportedBehaviour
+    public var geoipMaxmindUrl: String?
+    public var internetTestUrl: String?
+    public var proxyTestUrl: String?
     public var testTimeoutSecs: UInt64
 
     public init(
@@ -1562,6 +1580,9 @@ public struct GeneralView: Codable, Sendable, Equatable {
         useLocalHostItemForProxy: Bool = false,
         blockQuic: BlockQuicMode = .adaptive,
         udpPolicyNotSupportedBehaviour: UdpUnsupportedBehaviour = .reject,
+        geoipMaxmindUrl: String? = nil,
+        internetTestUrl: String? = nil,
+        proxyTestUrl: String? = nil,
         testTimeoutSecs: UInt64 = 5
     ) {
         self.httpListen = httpListen
@@ -1588,6 +1609,9 @@ public struct GeneralView: Codable, Sendable, Equatable {
         self.useLocalHostItemForProxy = useLocalHostItemForProxy
         self.blockQuic = blockQuic
         self.udpPolicyNotSupportedBehaviour = udpPolicyNotSupportedBehaviour
+        self.geoipMaxmindUrl = geoipMaxmindUrl
+        self.internetTestUrl = internetTestUrl
+        self.proxyTestUrl = proxyTestUrl
         self.testTimeoutSecs = testTimeoutSecs
     }
 
@@ -1616,6 +1640,9 @@ public struct GeneralView: Codable, Sendable, Equatable {
         case useLocalHostItemForProxy = "use_local_host_item_for_proxy"
         case blockQuic = "block_quic"
         case udpPolicyNotSupportedBehaviour = "udp_policy_not_supported_behaviour"
+        case geoipMaxmindUrl = "geoip_maxmind_url"
+        case internetTestUrl = "internet_test_url"
+        case proxyTestUrl = "proxy_test_url"
         case testTimeoutSecs = "test_timeout_secs"
     }
 }
@@ -1640,6 +1667,8 @@ public struct ProxyView: Codable, Sendable, Equatable, Identifiable {
     public var cipher: ShadowsocksCipher?
     public var udpRelay: Bool?
     public var ipVersion: IpVersionPref?
+    public var datapath: BautaDatapath?
+    public var interface: String?
     public var underlyingProxy: String?
 
     public var id: String { "\(line)-\(name)" }
@@ -1663,6 +1692,8 @@ public struct ProxyView: Codable, Sendable, Equatable, Identifiable {
         cipher: ShadowsocksCipher? = nil,
         udpRelay: Bool? = nil,
         ipVersion: IpVersionPref? = nil,
+        datapath: BautaDatapath? = nil,
+        interface: String? = nil,
         underlyingProxy: String? = nil
     ) {
         self.name = name
@@ -1683,6 +1714,8 @@ public struct ProxyView: Codable, Sendable, Equatable, Identifiable {
         self.cipher = cipher
         self.udpRelay = udpRelay
         self.ipVersion = ipVersion
+        self.datapath = datapath
+        self.interface = interface
         self.underlyingProxy = underlyingProxy
     }
 
@@ -1705,6 +1738,8 @@ public struct ProxyView: Codable, Sendable, Equatable, Identifiable {
         case cipher
         case udpRelay = "udp_relay"
         case ipVersion = "ip_version"
+        case datapath
+        case interface
         case underlyingProxy = "underlying_proxy"
     }
 }
@@ -2112,6 +2147,100 @@ public struct LogEntry: Codable, Sendable, Equatable, Identifiable {
         case level
         case subsystem
         case message
+    }
+}
+
+/// Machine-local daemon settings view matching `velum_control::DaemonSettingsView`.
+public struct DaemonSettingsView: Codable, Sendable, Equatable {
+    public var profileDir: String
+    public var activeProfile: String
+    public var autoReloadProfile: Bool
+    public var effectiveLogLevel: LogLevel
+    public var logLevelOverride: LogLevel?
+    public var stateDir: String
+    public var geoipDefaultUrl: String
+    public var geoipCustomUrl: String?
+    public var effectiveGeoipUrl: String
+    public var autoUpdateGeoipWeekly: Bool
+    public var geoipLastUpdatedUnixMs: UInt64?
+    public var geoipInstalled: Bool
+
+    public init(
+        profileDir: String,
+        activeProfile: String,
+        autoReloadProfile: Bool = true,
+        effectiveLogLevel: LogLevel = .info,
+        logLevelOverride: LogLevel? = nil,
+        stateDir: String,
+        geoipDefaultUrl: String = "",
+        geoipCustomUrl: String? = nil,
+        effectiveGeoipUrl: String = "",
+        autoUpdateGeoipWeekly: Bool = true,
+        geoipLastUpdatedUnixMs: UInt64? = nil,
+        geoipInstalled: Bool = false
+    ) {
+        self.profileDir = profileDir
+        self.activeProfile = activeProfile
+        self.autoReloadProfile = autoReloadProfile
+        self.effectiveLogLevel = effectiveLogLevel
+        self.logLevelOverride = logLevelOverride
+        self.stateDir = stateDir
+        self.geoipDefaultUrl = geoipDefaultUrl
+        self.geoipCustomUrl = geoipCustomUrl
+        self.effectiveGeoipUrl = effectiveGeoipUrl
+        self.autoUpdateGeoipWeekly = autoUpdateGeoipWeekly
+        self.geoipLastUpdatedUnixMs = geoipLastUpdatedUnixMs
+        self.geoipInstalled = geoipInstalled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case profileDir = "profile_dir"
+        case activeProfile = "active_profile"
+        case autoReloadProfile = "auto_reload_profile"
+        case effectiveLogLevel = "effective_log_level"
+        case logLevelOverride = "log_level_override"
+        case stateDir = "state_dir"
+        case geoipDefaultUrl = "geoip_default_url"
+        case geoipCustomUrl = "geoip_custom_url"
+        case effectiveGeoipUrl = "effective_geoip_url"
+        case autoUpdateGeoipWeekly = "auto_update_geoip_weekly"
+        case geoipLastUpdatedUnixMs = "geoip_last_updated_unix_ms"
+        case geoipInstalled = "geoip_installed"
+    }
+}
+
+/// Partial machine-local settings patch matching `velum_control::DaemonSettingsPatch`.
+public struct DaemonSettingsPatch: Codable, Sendable, Equatable {
+    public var profileDir: String?
+    public var autoReloadProfile: Bool?
+    public var logLevelOverride: LogLevel?
+    public var clearLogLevelOverride: Bool
+    public var geoipCustomUrl: String?
+    public var autoUpdateGeoipWeekly: Bool?
+
+    public init(
+        profileDir: String? = nil,
+        autoReloadProfile: Bool? = nil,
+        logLevelOverride: LogLevel? = nil,
+        clearLogLevelOverride: Bool = false,
+        geoipCustomUrl: String? = nil,
+        autoUpdateGeoipWeekly: Bool? = nil
+    ) {
+        self.profileDir = profileDir
+        self.autoReloadProfile = autoReloadProfile
+        self.logLevelOverride = logLevelOverride
+        self.clearLogLevelOverride = clearLogLevelOverride
+        self.geoipCustomUrl = geoipCustomUrl
+        self.autoUpdateGeoipWeekly = autoUpdateGeoipWeekly
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case profileDir = "profile_dir"
+        case autoReloadProfile = "auto_reload_profile"
+        case logLevelOverride = "log_level_override"
+        case clearLogLevelOverride = "clear_log_level_override"
+        case geoipCustomUrl = "geoip_custom_url"
+        case autoUpdateGeoipWeekly = "auto_update_geoip_weekly"
     }
 }
 
@@ -2610,6 +2739,11 @@ public enum ControlRequest: Sendable, Equatable {
     case probeDns(domain: String, recordType: String)
     case queryLogs(minLevel: String?, subsystem: String?, afterSeq: UInt64?, limit: Int)
     case exportDiagnosticsBundle
+    case getDaemonSettings
+    case updateDaemonSettings(DaemonSettingsPatch)
+    case createProfile(name: String)
+    case deleteProfile(name: String)
+    case installProfileFromUrl(url: String, name: String?, activate: Bool)
 }
 
 extension ControlRequest: Codable {
@@ -2719,6 +2853,11 @@ extension ControlRequest: Codable {
             case afterSeq = "after_seq"
             case limit
         }
+    }
+    private struct InstallProfileFromUrlParams: Codable {
+        let url: String
+        let name: String?
+        let activate: Bool
     }
 
     public init(from decoder: Decoder) throws {
@@ -2854,6 +2993,19 @@ extension ControlRequest: Codable {
                 limit: p.limit
             )
         case "export_diagnostics_bundle": self = .exportDiagnosticsBundle
+        case "get_daemon_settings": self = .getDaemonSettings
+        case "update_daemon_settings":
+            let p = try container.decode(DaemonSettingsPatch.self, forKey: .params)
+            self = .updateDaemonSettings(p)
+        case "create_profile":
+            let p = try container.decode(NameParams.self, forKey: .params)
+            self = .createProfile(name: p.name)
+        case "delete_profile":
+            let p = try container.decode(NameParams.self, forKey: .params)
+            self = .deleteProfile(name: p.name)
+        case "install_profile_from_url":
+            let p = try container.decode(InstallProfileFromUrlParams.self, forKey: .params)
+            self = .installProfileFromUrl(url: p.url, name: p.name, activate: p.activate)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .method,
@@ -3040,6 +3192,23 @@ extension ControlRequest: Codable {
             )
         case .exportDiagnosticsBundle:
             try container.encode("export_diagnostics_bundle", forKey: .method)
+        case .getDaemonSettings:
+            try container.encode("get_daemon_settings", forKey: .method)
+        case let .updateDaemonSettings(patch):
+            try container.encode("update_daemon_settings", forKey: .method)
+            try container.encode(patch, forKey: .params)
+        case let .createProfile(name):
+            try container.encode("create_profile", forKey: .method)
+            try container.encode(NameParams(name: name), forKey: .params)
+        case let .deleteProfile(name):
+            try container.encode("delete_profile", forKey: .method)
+            try container.encode(NameParams(name: name), forKey: .params)
+        case let .installProfileFromUrl(url, name, activate):
+            try container.encode("install_profile_from_url", forKey: .method)
+            try container.encode(
+                InstallProfileFromUrlParams(url: url, name: name, activate: activate),
+                forKey: .params
+            )
         }
     }
 }
@@ -3074,6 +3243,7 @@ public enum ControlResponse: Sendable, Equatable {
     case dnsProbe(DnsProbeResult)
     case logs([LogEntry])
     case diagnosticsBundle(DiagnosticsBundle)
+    case daemonSettings(DaemonSettingsView)
     case error(code: ControlErrorCode, message: String)
 }
 
@@ -3198,6 +3368,10 @@ extension ControlResponse: Codable {
             self = .diagnosticsBundle(
                 try container.decode(DiagnosticsBundle.self, forKey: .data)
             )
+        case "daemon_settings":
+            self = .daemonSettings(
+                try container.decode(DaemonSettingsView.self, forKey: .data)
+            )
         case "error":
             let d = try container.decode(ErrorData.self, forKey: .data)
             self = .error(code: d.code, message: d.message)
@@ -3305,6 +3479,9 @@ extension ControlResponse: Codable {
         case let .diagnosticsBundle(bundle):
             try container.encode("diagnostics_bundle", forKey: .status)
             try container.encode(bundle, forKey: .data)
+        case let .daemonSettings(settings):
+            try container.encode("daemon_settings", forKey: .status)
+            try container.encode(settings, forKey: .data)
         case let .error(code, message):
             try container.encode("error", forKey: .status)
             try container.encode(ErrorData(code: code, message: message), forKey: .data)

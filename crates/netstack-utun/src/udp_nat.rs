@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tracing::{debug, trace};
 use velum_core_types::{PacketBuf, ProxyDatagram, TargetAddr};
 
@@ -19,7 +20,7 @@ use crate::stack::{NetstackConfig, TunFlowDispatcher, TunReject};
 use crate::wire::{build_udp_packet, wrap_udp_packet};
 
 const MAX_PENDING_PACKETS: usize = 8;
-const FLOW_SEND_QUEUE_CAP: usize = 64;
+const FLOW_SEND_QUEUE_CAP: usize = 256;
 const MAX_CONCURRENT_DNS_TASKS: usize = 256;
 const MAX_CONCURRENT_OPEN_TASKS: usize = 256;
 
@@ -53,7 +54,8 @@ enum UdpEntryState {
 struct UdpNatEntry {
     generation: u64,
     state: UdpEntryState,
-    last_active: Instant,
+    /// Milliseconds since `UdpNatTable::table_epoch`, updated lock-free on both TX and RX paths.
+    last_active_ms: Arc<AtomicU64>,
     lru_seq: u64,
 }
 
@@ -68,16 +70,24 @@ struct UdpNatInner {
 pub(crate) struct UdpNatTable {
     config: NetstackConfig,
     outbound_tx: mpsc::Sender<PacketBuf>,
+    timer_notify: Arc<Notify>,
+    table_epoch: Instant,
     inner: Mutex<UdpNatInner>,
     dns_permits: Arc<Semaphore>,
     open_permits: Arc<Semaphore>,
 }
 
 impl UdpNatTable {
-    pub(crate) fn new(config: NetstackConfig, outbound_tx: mpsc::Sender<PacketBuf>) -> Self {
+    pub(crate) fn new(
+        config: NetstackConfig,
+        outbound_tx: mpsc::Sender<PacketBuf>,
+        timer_notify: Arc<Notify>,
+    ) -> Self {
         Self {
             config,
             outbound_tx,
+            timer_notify,
+            table_epoch: Instant::now(),
             inner: Mutex::new(UdpNatInner {
                 flows: HashMap::new(),
                 lru_clock: 0,
@@ -86,6 +96,23 @@ impl UdpNatTable {
             dns_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_TASKS)),
             open_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_OPEN_TASKS)),
         }
+    }
+
+    fn elapsed_ms(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.table_epoch).as_millis())
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Returns the earliest idle-eviction deadline across tracked UDP NAT flows, or `None` when
+    /// the NAT table is empty (V005).
+    pub(crate) fn next_expiry_deadline(&self) -> Option<Instant> {
+        let guard = self.inner.lock().ok()?;
+        let min_ms = guard
+            .flows
+            .values()
+            .map(|entry| entry.last_active_ms.load(Ordering::Relaxed))
+            .min()?;
+        Some(self.table_epoch + Duration::from_millis(min_ms) + self.config.udp_idle_timeout)
     }
 
     pub(crate) fn flow_count(&self) -> usize {
@@ -244,8 +271,10 @@ impl UdpNatTable {
         }
 
         let key = UdpFlowKey { src, dst };
+        let now_ms = self.elapsed_ms(now);
         let mut active_send: Option<(u16, mpsc::Sender<PacketBuf>)> = None;
         let mut open_gen: Option<u64> = None;
+        let mut inserted_into_empty = false;
 
         {
             let mut guard = self.inner.lock().expect("udp nat lock poisoned");
@@ -253,7 +282,7 @@ impl UdpNatTable {
             let lru_seq = guard.lru_clock;
 
             if let Some(entry) = guard.flows.get_mut(&key) {
-                entry.last_active = now;
+                entry.last_active_ms.store(now_ms, Ordering::Relaxed);
                 entry.lru_seq = lru_seq;
                 match &mut entry.state {
                     UdpEntryState::Active {
@@ -281,6 +310,7 @@ impl UdpNatTable {
                     }
                 }
             } else {
+                inserted_into_empty = guard.flows.is_empty();
                 if guard.flows.len() >= self.config.max_udp_flows
                     && let Some((evict_key, cancel)) = find_lru_victim(&guard.flows)
                 {
@@ -296,12 +326,16 @@ impl UdpNatTable {
                     UdpNatEntry {
                         generation,
                         state: UdpEntryState::Pending { queued: Vec::new() },
-                        last_active: now,
+                        last_active_ms: Arc::new(AtomicU64::new(now_ms)),
                         lru_seq,
                     },
                 );
                 open_gen = Some(generation);
             }
+        }
+
+        if inserted_into_empty {
+            self.timer_notify.notify_one();
         }
 
         if let Some((effective_l3_mtu, send_tx)) = active_send {
@@ -390,7 +424,7 @@ impl UdpNatTable {
                     let (send_tx, mut send_rx) = mpsc::channel::<PacketBuf>(FLOW_SEND_QUEUE_CAP);
                     let (cancel_tx, mut local_cancel_rx) = watch::channel(false);
 
-                    let pending_extra = {
+                    let (pending_extra, flow_last_active_ms) = {
                         let mut guard = nat.inner.lock().expect("udp nat lock poisoned");
                         let Some(entry) = guard.flows.get_mut(&key) else {
                             return;
@@ -409,8 +443,10 @@ impl UdpNatTable {
                             send_tx: send_tx.clone(),
                             cancel_tx,
                         };
-                        entry.last_active = Instant::now();
-                        extra
+                        entry
+                            .last_active_ms
+                            .store(nat.elapsed_ms(Instant::now()), Ordering::Relaxed);
+                        (extra, Arc::clone(&entry.last_active_ms))
                     };
 
                     let datagram: Arc<dyn ProxyDatagram> = Arc::from(session.datagram);
@@ -488,12 +524,10 @@ impl UdpNatTable {
                                     if let Some(cb) = &on_rx {
                                         cb(rx_bytes);
                                     }
-                                    if let Ok(mut guard) = recv_nat.inner.lock()
-                                        && let Some(entry) = guard.flows.get_mut(&key)
-                                        && entry.generation == my_gen
-                                    {
-                                        entry.last_active = Instant::now();
-                                    }
+                                    flow_last_active_ms.store(
+                                        recv_nat.elapsed_ms(Instant::now()),
+                                        Ordering::Relaxed,
+                                    );
                                     if let Ok(pkt) = wrap_udp_packet(dst, src, rx_payload) {
                                         recv_nat.emit_outbound(pkt);
                                     }
@@ -525,12 +559,15 @@ impl UdpNatTable {
 
     /// Evicts UDP flows idle for at least `config.udp_idle_timeout`.
     pub(crate) fn evict_idle(&self, now: Instant) {
-        let timeout = self.config.udp_idle_timeout;
+        let now_ms = self.elapsed_ms(now);
+        let timeout_ms =
+            u64::try_from(self.config.udp_idle_timeout.as_millis()).unwrap_or(u64::MAX);
         let mut cancels = Vec::new();
         {
             let mut guard = self.inner.lock().expect("udp nat lock poisoned");
             guard.flows.retain(|_, entry| {
-                let expired = now.saturating_duration_since(entry.last_active) >= timeout;
+                let last_ms = entry.last_active_ms.load(Ordering::Relaxed);
+                let expired = now_ms.saturating_sub(last_ms) >= timeout_ms;
                 if expired && let UdpEntryState::Active { cancel_tx, .. } = &entry.state {
                     cancels.push(cancel_tx.clone());
                 }

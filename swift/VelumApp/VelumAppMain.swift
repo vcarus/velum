@@ -4,27 +4,83 @@ import SharedUI
 import SwiftUI
 import VelumMac
 
-/// Shared application runtime bridging `VelumAppDelegate` (`NSStatusItem` + `NSMenu`) and the
-/// SwiftUI `Window("Velum", id: "main")` scene (V001).
+/// Shared application runtime bridging `VelumAppDelegate` (`NSStatusItem` + `NSMenu`), Dock
+/// activation policy, theme appearance, and the SwiftUI `Window("Velum", id: "main")` scene (V001).
 @MainActor
 final class VelumAppRuntime {
     static let shared = VelumAppRuntime()
 
     let store: VelumStore
     let navigation: VelumNavigationState
+    let preferences: VelumPreferences
     var openMainWindowAction: (() -> Void)?
     private var fallbackWindow: NSWindow?
+    private var windowCloseObserver: NSObjectProtocol?
 
     private init() {
         self.store = VelumStore()
         self.navigation = VelumNavigationState(selectedSection: .activity)
+        self.preferences = VelumPreferences.shared
+        self.preferences.onDockPolicyChanged = { [weak self] _ in
+            self?.syncDockIconPolicy()
+        }
+        self.windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let closing = notification.object as? NSWindow
+            Task { @MainActor [weak self] in
+                self?.handleWindowWillClose(closing)
+            }
+        }
+    }
+
+    private func isMainDashboardWindow(_ window: NSWindow) -> Bool {
+        window.identifier?.rawValue == "main" || window.title == "Velum"
+    }
+
+    func hasVisibleMainWindow(excluding closing: NSWindow? = nil) -> Bool {
+        NSApp.windows.contains { win in
+            win !== closing
+                && isMainDashboardWindow(win)
+                && (win.isVisible || win.isMiniaturized)
+        }
+    }
+
+    func syncDockIconPolicy(excluding closing: NSWindow? = nil) {
+        guard let app = NSApp else { return }
+        let desired: NSApplication.ActivationPolicy
+        switch preferences.dockIconPolicy {
+        case .always:
+            desired = .regular
+        case .never:
+            desired = .accessory
+        case .whenMainWindowOpen:
+            desired = hasVisibleMainWindow(excluding: closing) ? .regular : .accessory
+        }
+        if app.activationPolicy() != desired {
+            app.setActivationPolicy(desired)
+        }
+    }
+
+    private func handleWindowWillClose(_ closing: NSWindow?) {
+        if preferences.dockIconPolicy == .whenMainWindowOpen {
+            syncDockIconPolicy(excluding: closing)
+        }
     }
 
     func showMainWindow() {
+        if preferences.dockIconPolicy == .whenMainWindowOpen
+            || preferences.dockIconPolicy == .always
+        {
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
+        }
         NSApp.activate(ignoringOtherApps: true)
         if let existing = NSApp.windows.first(where: {
-            ($0.identifier?.rawValue == "main" || $0.title == "Velum")
-                && ($0.isVisible || $0.isMiniaturized)
+            isMainDashboardWindow($0) && ($0.isVisible || $0.isMiniaturized)
         }) {
             if existing.isMiniaturized {
                 existing.deminiaturize(nil)
@@ -56,6 +112,17 @@ final class VelumAppRuntime {
         self.fallbackWindow = window
     }
 
+    func hideInitialMainWindowIfNeeded() {
+        guard !preferences.showMainWindowOnLaunch else {
+            showMainWindow()
+            return
+        }
+        for win in NSApp.windows where isMainDashboardWindow(win) && win.isVisible {
+            win.close()
+        }
+        syncDockIconPolicy()
+    }
+
     func openRequestsInspector() {
         navigation.openRequests(client: nil)
         showMainWindow()
@@ -72,23 +139,28 @@ final class VelumAppRuntime {
     }
 }
 
-/// AppKit application delegate hosting the native `NSStatusItem` + `NSMenu` `StatusBarController`
-/// and starting daemon polling on launch so boot-time `LockdownHold` updates the status icon
-/// immediately (V001).
+/// AppKit application delegate hosting the native `NSStatusItem` + `NSMenu` `StatusBarController`,
+/// restoring persisted theme and Dock activation policy, and starting daemon polling on launch so
+/// boot-time `LockdownHold` updates the status icon immediately (V001).
 @MainActor
 final class VelumAppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let runtime = VelumAppRuntime.shared
+        runtime.preferences.applyAppearance()
         runtime.store.startPolling()
         statusBarController = StatusBarController(
             store: runtime.store,
+            preferences: runtime.preferences,
             onShowMainWindow: { runtime.showMainWindow() },
             onOpenRequests: { runtime.openRequestsInspector() },
             onOpenProcess: { name in runtime.openProcess(name) },
             onOpenModules: { runtime.openModulesManager() }
         )
+        DispatchQueue.main.async {
+            runtime.hideInitialMainWindowIfNeeded()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -115,6 +187,7 @@ private struct MainWindowRootView: View {
                 runtime.openMainWindowAction = {
                     openWindow(id: "main")
                 }
+                runtime.syncDockIconPolicy()
             }
     }
 }

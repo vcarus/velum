@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -27,17 +28,54 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
-    /// Parses a case-insensitive log level string (`error`, `warn`, `warning`, `info`, `debug`,
-    /// `trace`).
+    /// Parses a case-insensitive log level string (`error`, `warn`, `warning`, `info`, `notify`,
+    /// `debug`, `verbose`, `trace`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "error" => Some(Self::Error),
             "warn" | "warning" => Some(Self::Warn),
-            "info" => Some(Self::Info),
-            "debug" => Some(Self::Debug),
+            "info" | "notify" => Some(Self::Info),
+            "debug" | "verbose" => Some(Self::Debug),
             "trace" => Some(Self::Trace),
             _ => None,
+        }
+    }
+
+    /// Returns the canonical lowercase string for this log level.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+
+    /// Encodes severity into a compact `u8` for lock-free atomic threshold filtering without `as`
+    /// casts.
+    #[must_use]
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Error => 0,
+            Self::Warn => 1,
+            Self::Info => 2,
+            Self::Debug => 3,
+            Self::Trace => 4,
+        }
+    }
+
+    /// Decodes a stored atomic severity byte back into [`LogLevel`].
+    #[must_use]
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Error,
+            1 => Self::Warn,
+            2 => Self::Info,
+            3 => Self::Debug,
+            _ => Self::Trace,
         }
     }
 }
@@ -66,6 +104,7 @@ struct LogBufferInner {
 /// Thread-safe bounded ring buffer (`2,048` entries) scrubbing secrets before retaining logs
 /// (V001).
 pub struct RedactedLogBuffer {
+    max_level: AtomicU8,
     inner: Mutex<LogBufferInner>,
 }
 
@@ -87,6 +126,7 @@ impl RedactedLogBuffer {
     pub fn with_capacity(capacity: usize) -> Self {
         let cap = capacity.max(1);
         Self {
+            max_level: AtomicU8::new(LogLevel::Trace.to_u8()),
             inner: Mutex::new(LogBufferInner {
                 next_seq: 1,
                 entries: VecDeque::with_capacity(cap),
@@ -95,9 +135,24 @@ impl RedactedLogBuffer {
         }
     }
 
+    /// Returns the current runtime maximum verbosity captured by [`Self::push`].
+    #[must_use]
+    pub fn max_level(&self) -> LogLevel {
+        LogLevel::from_u8(self.max_level.load(Ordering::Relaxed))
+    }
+
+    /// Updates the runtime maximum verbosity captured by [`Self::push`] lock-free without
+    /// modifying profile files.
+    pub fn set_max_level(&self, level: LogLevel) {
+        self.max_level.store(level.to_u8(), Ordering::Relaxed);
+    }
+
     /// Scrubs secrets from `message`, stores the redacted [`LogEntry`], and returns its sequence
-    /// number.
+    /// number (returning `0` without locking when `level` exceeds [`Self::max_level`]).
     pub fn push(&self, level: LogLevel, subsystem: impl Into<String>, message: &str) -> u64 {
+        if level > self.max_level() {
+            return 0;
+        }
         let redacted = redact_secrets(message);
         let mut guard = self.lock();
         let seq = guard.next_seq;

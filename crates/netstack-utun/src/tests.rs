@@ -30,8 +30,8 @@ use crate::stack::{
     NetstackConfig, NetstackEngine, SynVerdict, TunFlowDispatcher, TunReject, TunUdpSession,
 };
 use crate::tcp_pcb::{
-    DEFAULT_TCP_RECV_WINDOW, INITIAL_RTO, TIME_WAIT_DURATION, TcpEvent, TcpPcb, TcpState,
-    next_state,
+    DEFAULT_TCP_RECV_WINDOW, DEFAULT_TCP_SEND_BUFFER, INITIAL_RTO, LOCAL_WINDOW_SCALE,
+    SCALED_TCP_RECV_WINDOW, TIME_WAIT_DURATION, TcpEvent, TcpPcb, TcpState, next_state,
 };
 use crate::virtual_tcp::VirtualTcpStream;
 use crate::wire::{
@@ -2923,4 +2923,402 @@ fn wide_checksum_sum_matches_byte_pair_reference_across_all_lengths_and_patterns
             "internet_checksum mismatch on 0xff len={len}"
         );
     }
+}
+
+#[tokio::test]
+async fn demand_driven_timer_delay_is_none_when_empty_or_idle_established_and_wakes_on_timers() {
+    let streams: Arc<Mutex<Vec<VirtualTcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let streams_clone = Arc::clone(&streams);
+    let disp = Arc::new(TestDispatcher {
+        on_tcp: Some(Box::new(move |stream, _, _| {
+            streams_clone.lock().unwrap().push(stream);
+        })),
+        ..TestDispatcher::default()
+    });
+    let cfg = NetstackConfig {
+        udp_idle_timeout: Duration::from_secs(30),
+        ..NetstackConfig::default()
+    };
+    let (engine, mut rx) = NetstackEngine::new(cfg, disp);
+    let t0 = Instant::now();
+
+    // Empty engine has zero armed timers so `run_tun_pump` sleeps with 0.00 wakeups/s.
+    assert_eq!(engine.next_timer_delay(t0), None);
+
+    // Establish 16 idle TCP connections with empty TX queues.
+    let mut seq_state: Vec<(SocketAddr, SocketAddr, u32, u32)> = Vec::new();
+    for i in 0u16..16 {
+        let client = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), 42000 + i);
+        let server = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 18, 1, 10)), 443);
+        let c_isn = 10_000 + u32::from(i) * 100;
+        engine.ingest_packet_at(
+            build_tcp_packet(
+                client,
+                server,
+                &TcpSegmentSpec {
+                    seq: c_isn,
+                    ack: 0,
+                    flags: TCP_SYN,
+                    window: 65535,
+                    options: TcpOptions {
+                        mss: Some(1460),
+                        window_scale: Some(6),
+                    },
+                },
+                &[],
+            )
+            .unwrap(),
+            t0,
+        );
+        // Half-open SynReceived arms an RTO deadline bounded by INITIAL_RTO.
+        let syn_delay = engine
+            .next_timer_delay(t0)
+            .expect("SynReceived must arm RTO timer");
+        assert!(syn_delay <= INITIAL_RTO);
+
+        let (_, syn_ack, _) = parse_outbound_tcp(&rx.recv().await.unwrap());
+        let s_ack = syn_ack.seq.wrapping_add(1);
+        engine.ingest_packet_at(
+            build_tcp_packet(
+                client,
+                server,
+                &TcpSegmentSpec {
+                    seq: c_isn + 1,
+                    ack: s_ack,
+                    flags: TCP_ACK,
+                    window: 4096,
+                    options: TcpOptions::default(),
+                },
+                &[],
+            )
+            .unwrap(),
+            t0,
+        );
+        seq_state.push((client, server, c_isn + 1, s_ack));
+    }
+
+    assert_eq!(engine.tcp_flow_count(), 16);
+    assert_eq!(engine.tcp_pcb_heap_bytes(), 0);
+    // All 16 ESTABLISHED connections are idle with empty unacked TX queues -> NO timer armed.
+    assert_eq!(
+        engine.next_timer_delay(t0),
+        None,
+        "16 idle ESTABLISHED TCP connections must arm zero timers"
+    );
+
+    // Writing outbound payload on stream 0 arms RTO promptly.
+    let mut s0 = streams.lock().unwrap().remove(0);
+    s0.write_all(b"hello-rto").await.unwrap();
+    let (_, data_hdr, data_payload) = parse_outbound_tcp(&rx.recv().await.unwrap());
+    assert_eq!(data_payload, b"hello-rto");
+    let rto_delay = engine
+        .next_timer_delay(Instant::now())
+        .expect("unacked TX data must arm RTO timer");
+    assert!(rto_delay <= INITIAL_RTO);
+
+    // Acknowledging the transmitted bytes clears RTO back to None.
+    let (c0, srv0, c0_seq, _) = seq_state[0];
+    let acked_seq = data_hdr
+        .seq
+        .wrapping_add(u32::try_from(data_payload.len()).unwrap());
+    engine.ingest_packet_at(
+        build_tcp_packet(
+            c0,
+            srv0,
+            &TcpSegmentSpec {
+                seq: c0_seq,
+                ack: acked_seq,
+                flags: TCP_ACK,
+                window: 4096,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+        Instant::now(),
+    );
+    assert_eq!(
+        engine.next_timer_delay(Instant::now()),
+        None,
+        "acknowledging all unacked TX data must return timer delay to None"
+    );
+
+    // Closing stream 0 cleanly into TIME_WAIT arms a TIME_WAIT deadline bounded by TIME_WAIT_DURATION.
+    s0.shutdown().await.unwrap();
+    let (_, fin_hdr, _) = parse_outbound_tcp(&rx.recv().await.unwrap());
+    assert!(fin_hdr.is_fin());
+    let t_close = Instant::now();
+    engine.ingest_packet_at(
+        build_tcp_packet(
+            c0,
+            srv0,
+            &TcpSegmentSpec {
+                seq: c0_seq,
+                ack: fin_hdr.seq.wrapping_add(1),
+                flags: TCP_FIN | TCP_ACK,
+                window: 4096,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+        t_close,
+    );
+    let _ = rx.recv().await.unwrap(); // final ACK for peer FIN
+    let tw_delay = engine
+        .next_timer_delay(t_close)
+        .expect("TIME_WAIT must arm expiry timer");
+    assert!(tw_delay <= TIME_WAIT_DURATION);
+
+    // Expire TIME_WAIT -> back to None.
+    engine.tick(t_close + TIME_WAIT_DURATION + Duration::from_secs(1));
+    assert_eq!(engine.tcp_flow_count(), 15);
+    assert_eq!(engine.next_timer_delay(t_close + TIME_WAIT_DURATION), None);
+
+    // Inserting a UDP NAT entry arms a delay bounded by udp_idle_timeout and quantized >= 250ms.
+    let udp_src: SocketAddr = "198.18.0.1:53001".parse().unwrap();
+    let udp_dst: SocketAddr = "198.18.1.20:4444".parse().unwrap();
+    let t_udp = Instant::now();
+    engine.ingest_packet_at(build_udp_packet(udp_src, udp_dst, b"ping").unwrap(), t_udp);
+    assert_eq!(engine.udp_flow_count(), 1);
+    let udp_delay = engine
+        .next_timer_delay(t_udp)
+        .expect("active UDP NAT flow must arm idle expiry timer");
+    assert!(udp_delay >= Duration::from_millis(250));
+    assert!(udp_delay <= Duration::from_secs(30));
+
+    // Evicting idle UDP flow clears the timer back to None.
+    engine.tick(t_udp + Duration::from_secs(31));
+    assert_eq!(engine.udp_flow_count(), 0);
+    assert_eq!(
+        engine.next_timer_delay(t_udp + Duration::from_secs(31)),
+        None
+    );
+}
+
+#[tokio::test]
+async fn run_tun_pump_demand_driven_timer_wakes_and_retransmits_syn_ack() {
+    let disp = Arc::new(TestDispatcher::default());
+    let (engine, outbound_rx) = NetstackEngine::new(NetstackConfig::default(), disp);
+    let engine = Arc::new(engine);
+
+    let (tun_in_tx, tun_in_rx) = mpsc::channel(16);
+    let (tun_out_tx, mut tun_out_rx) = mpsc::channel(16);
+    let tun: Arc<dyn TunDevice> = Arc::new(MockTun {
+        in_rx: tokio::sync::Mutex::new(tun_in_rx),
+        out_tx: tun_out_tx,
+    });
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let pump = tokio::spawn(Arc::clone(&engine).run_tun_pump(tun, outbound_rx, shutdown_rx));
+
+    // Give the timer loop a moment to settle into its 0-wakeup Notify wait while idle.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(engine.next_timer_delay(Instant::now()), None);
+
+    // Inject a SYN and do not ACK: timer_notify must wake the sleeping timer loop and trigger
+    // an RTO SYN|ACK retransmission shortly after INITIAL_RTO (200 ms).
+    let client: SocketAddr = "198.18.0.1:45555".parse().unwrap();
+    let server: SocketAddr = "198.18.1.55:443".parse().unwrap();
+    tun_in_tx
+        .send(
+            build_tcp_packet(
+                client,
+                server,
+                &TcpSegmentSpec {
+                    seq: 700,
+                    ack: 0,
+                    flags: TCP_SYN,
+                    window: 65535,
+                    options: TcpOptions {
+                        mss: Some(1460),
+                        window_scale: Some(3),
+                    },
+                },
+                &[],
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(1), tun_out_rx.recv())
+        .await
+        .expect("initial SYN|ACK timeout")
+        .unwrap();
+    let (_, first_hdr, _) = parse_outbound_tcp(&first);
+    assert!(first_hdr.is_syn() && first_hdr.is_ack());
+
+    let retransmit = tokio::time::timeout(Duration::from_secs(2), tun_out_rx.recv())
+        .await
+        .expect("demand-driven timer must wake and retransmit SYN|ACK")
+        .unwrap();
+    let (_, rex_hdr, _) = parse_outbound_tcp(&retransmit);
+    assert!(rex_hdr.is_syn() && rex_hdr.is_ack());
+    assert_eq!(rex_hdr.seq, first_hdr.seq);
+
+    let _ = shutdown_tx.send(true);
+    pump.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn virtual_tcp_rfc7323_window_scale_handshake_unscaled_fallback_and_burst() {
+    let streams: Arc<Mutex<Vec<VirtualTcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let streams_clone = Arc::clone(&streams);
+    let disp = Arc::new(TestDispatcher {
+        on_tcp: Some(Box::new(move |stream, _, _| {
+            streams_clone.lock().unwrap().push(stream);
+        })),
+        ..TestDispatcher::default()
+    });
+    let (engine, mut rx) = NetstackEngine::new(NetstackConfig::default(), disp);
+
+    // 1) Handshake WITH Window Scale (`peer_ws = 20`, clamped to 14 per RFC 7323 Section 2.3):
+    //    SYN|ACK advertises `window_scale = Some(LOCAL_WINDOW_SCALE)` (3) with unscaled window
+    //    65,535, and subsequent ACKs scale the 256 KiB receive buffer by >> 3.
+    let client_ws: SocketAddr = "198.18.0.1:46001".parse().unwrap();
+    let server_ws: SocketAddr = "198.18.1.60:443".parse().unwrap();
+    engine.ingest_packet(
+        build_tcp_packet(
+            client_ws,
+            server_ws,
+            &TcpSegmentSpec {
+                seq: 1000,
+                ack: 0,
+                flags: TCP_SYN,
+                window: 65535,
+                options: TcpOptions {
+                    mss: Some(4000),
+                    window_scale: Some(20),
+                },
+            },
+            &[],
+        )
+        .unwrap(),
+    );
+    let (_, syn_ack, _) = parse_outbound_tcp(&rx.recv().await.unwrap());
+    assert_eq!(syn_ack.options.window_scale, Some(LOCAL_WINDOW_SCALE));
+    assert_eq!(
+        syn_ack.window, 65_535,
+        "RFC 7323 Section 2.2: SYN|ACK window must never be scaled"
+    );
+    let s_ack = syn_ack.seq.wrapping_add(1);
+    // Non-SYN ACK advertises window = 16 -> scaled by 14 = 262,144 B peer send window.
+    engine.ingest_packet(
+        build_tcp_packet(
+            client_ws,
+            server_ws,
+            &TcpSegmentSpec {
+                seq: 1001,
+                ack: s_ack,
+                flags: TCP_ACK,
+                window: 16,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+    );
+    let mut stream_ws = streams.lock().unwrap().remove(0);
+
+    // Burst 192 KiB (> 64 KiB!) in one flight without reading from `stream_ws`: must fit inside
+    // the 256 KiB scaled receive window with remaining scaled window > 0.
+    let burst_len = 192 * 1024usize;
+    let payload_chunk = vec![0x5Au8; 4000];
+    let mut cseq = 1001u32;
+    let mut sent = 0usize;
+    let mut last_ack_hdr = None;
+    while sent < burst_len {
+        let n = (burst_len - sent).min(payload_chunk.len());
+        engine.ingest_packet(
+            build_tcp_packet(
+                client_ws,
+                server_ws,
+                &TcpSegmentSpec {
+                    seq: cseq,
+                    ack: s_ack,
+                    flags: TCP_ACK,
+                    window: 16,
+                    options: TcpOptions::default(),
+                },
+                &payload_chunk[..n],
+            )
+            .unwrap(),
+        );
+        cseq = cseq.wrapping_add(u32::try_from(n).unwrap());
+        sent += n;
+        let (_, ack_hdr, _) = parse_outbound_tcp(&rx.recv().await.unwrap());
+        last_ack_hdr = Some(ack_hdr);
+    }
+    let last_ack = last_ack_hdr.unwrap();
+    assert_eq!(last_ack.ack, cseq);
+    let expected_rem = (SCALED_TCP_RECV_WINDOW - burst_len) >> usize::from(LOCAL_WINDOW_SCALE);
+    assert_eq!(usize::from(last_ack.window), expected_rem);
+    assert!(last_ack.window > 0);
+
+    // Drain all 192 KiB from the virtual stream and verify zero idle heap bytes afterwards.
+    let mut drained = vec![0u8; burst_len];
+    stream_ws.read_exact(&mut drained).await.unwrap();
+    assert!(drained.iter().all(|&b| b == 0x5A));
+    let (_, reopen_ack, _) = parse_outbound_tcp(&rx.recv().await.unwrap());
+    assert_eq!(
+        usize::from(reopen_ack.window),
+        SCALED_TCP_RECV_WINDOW >> usize::from(LOCAL_WINDOW_SCALE)
+    );
+    assert_eq!(engine.tcp_pcb_heap_bytes(), 0);
+
+    // Server -> client single-flight burst of 128 KiB (> 64 KiB!) succeeds without waiting for
+    // intermediate ACKs because peer window = 16 << 14 = 256 KiB and send buffer = 512 KiB.
+    assert_eq!(DEFAULT_TCP_SEND_BUFFER, 512 * 1024);
+    let tx_burst = vec![0xA5u8; 128 * 1024];
+    stream_ws.write_all(&tx_burst).await.unwrap();
+    let mut received_tx = 0usize;
+    let mut max_seq = s_ack;
+    while received_tx < tx_burst.len() {
+        let (_, hdr, seg) = parse_outbound_tcp(&rx.recv().await.unwrap());
+        received_tx += seg.len();
+        max_seq = hdr.seq.wrapping_add(u32::try_from(seg.len()).unwrap());
+    }
+    assert_eq!(received_tx, tx_burst.len());
+    // ACK all 128 KiB -> heap returns to 0 B.
+    engine.ingest_packet(
+        build_tcp_packet(
+            client_ws,
+            server_ws,
+            &TcpSegmentSpec {
+                seq: cseq,
+                ack: max_seq,
+                flags: TCP_ACK,
+                window: 16,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+    );
+    assert_eq!(engine.tcp_pcb_heap_bytes(), 0);
+
+    // 2) Handshake WITHOUT Window Scale: SYN|ACK omits window_scale and caps rwnd at 65,535 B.
+    let client_no_ws: SocketAddr = "198.18.0.1:46002".parse().unwrap();
+    let server_no_ws: SocketAddr = "198.18.1.61:443".parse().unwrap();
+    engine.ingest_packet(
+        build_tcp_packet(
+            client_no_ws,
+            server_no_ws,
+            &TcpSegmentSpec {
+                seq: 500,
+                ack: 0,
+                flags: TCP_SYN,
+                window: 65535,
+                options: TcpOptions {
+                    mss: Some(1460),
+                    window_scale: None,
+                },
+            },
+            &[],
+        )
+        .unwrap(),
+    );
+    let (_, no_ws_syn_ack, _) = parse_outbound_tcp(&rx.recv().await.unwrap());
+    assert_eq!(no_ws_syn_ack.options.window_scale, None);
+    assert_eq!(usize::from(no_ws_syn_ack.window), DEFAULT_TCP_RECV_WINDOW);
 }

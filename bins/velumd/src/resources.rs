@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::{Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use tracing::warn;
@@ -14,14 +15,22 @@ use velum_config_surge::{
     IpVersionPref, NamedProxy, ProxyConfig, RuleExpr, RuleKind, ShadowsocksProxyConfig,
     VelumProfile, compile_proxy_line, parse_ss_cipher,
 };
-use velum_control::{ExternalResourceKind, ExternalResourceStatus, redact_url_token};
+use velum_control::{
+    DEFAULT_GEOIP_MMDB_URL, ExternalResourceKind, ExternalResourceStatus, redact_url_token,
+};
 use velum_core_types::{OutboundDialer, TargetHost};
-use velum_fetch::{RefreshOutcome, ResourceCache, ResourceFetcher};
+use velum_fetch::{FetchOutcome, RefreshOutcome, ResourceCache, ResourceFetcher};
 use velum_rule_engine::{EmptyGeoAsn, GeoAsnLookup, MaxMindGeoAsn, RuleResources};
 use zeroize::Zeroizing;
 
+use crate::engine::atomic_write_private_file;
+use crate::settings::{geoip_mmdb_path, now_unix_ms};
+
 /// Default periodic refresh interval (12 hours) when a group or resource omits `update-interval`.
 pub const DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS: u64 = 43_200;
+
+/// Maximum accepted GeoIP MMDB payload size (`64 MiB`) when downloading `Country.mmdb`.
+pub const MAX_GEOIP_MMDB_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum concurrent remote resource HTTPS fetches in flight during one refresh pass so 25+
 /// `RULE-SET` and `DOMAIN-SET` URLs complete in parallel without exhausting descriptors.
@@ -57,9 +66,13 @@ pub struct ResourceDescriptor {
     pub update_interval_secs: Option<u64>,
 }
 
-/// Collects every remote or file-backed external resource referenced by `profile`.
+/// Collects every remote or file-backed external resource referenced by `profile`, using
+/// `effective_geoip_url_override` (when supplied) for the `Country.mmdb` entry.
 #[must_use]
-pub fn collect_resource_descriptors(profile: &VelumProfile) -> Vec<ResourceDescriptor> {
+pub fn collect_resource_descriptors_with_geoip(
+    profile: &VelumProfile,
+    effective_geoip_url_override: Option<&str>,
+) -> Vec<ResourceDescriptor> {
     let mut out = Vec::new();
     let mut seen_rule_sets = BTreeSet::new();
     let mut seen_domain_sets = BTreeSet::new();
@@ -109,12 +122,23 @@ pub fn collect_resource_descriptors(profile: &VelumProfile) -> Vec<ResourceDescr
         }
     }
 
-    if let Some(mmdb_url) = &profile.general.geoip_maxmind_url {
+    let mmdb_url = effective_geoip_url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .general
+                .geoip_maxmind_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(mmdb_url) = mmdb_url {
         out.push(ResourceDescriptor {
             name: "Country.mmdb".to_owned(),
             kind: ExternalResourceKind::GeoIpMmdb,
             cache_key: cache_key_for("mmdb", mmdb_url),
-            url: mmdb_url.clone(),
+            url: mmdb_url.to_owned(),
             regex_filter: None,
             update_interval_secs: None,
         });
@@ -123,21 +147,40 @@ pub fn collect_resource_descriptors(profile: &VelumProfile) -> Vec<ResourceDescr
     out
 }
 
+/// Collects every remote or file-backed external resource referenced by `profile`.
+#[must_use]
+pub fn collect_resource_descriptors(profile: &VelumProfile) -> Vec<ResourceDescriptor> {
+    collect_resource_descriptors_with_geoip(profile, None)
+}
+
 /// Loads all external resources for `profile` strictly cache-first (or from local files when a
 /// non-HTTP path is configured), ensuring offline startup never blocks on network fetches (V001).
 pub async fn load_external_resources_cache_first(
     profile: &VelumProfile,
     cache: &ResourceCache,
     profile_dir: &Path,
+    state_dir: &Path,
+    effective_geoip_url: &str,
 ) -> LoadedExternalResources {
-    let descriptors = collect_resource_descriptors(profile);
+    let descriptors = collect_resource_descriptors_with_geoip(
+        profile,
+        Some(if effective_geoip_url.trim().is_empty() {
+            DEFAULT_GEOIP_MMDB_URL
+        } else {
+            effective_geoip_url
+        }),
+    );
     let mut rule_resources = RuleResources::new();
     let mut group_subscription_proxies: HashMap<String, Vec<NamedProxy>> = HashMap::new();
     let mut statuses = Vec::with_capacity(descriptors.len());
     let mut mmdb_bytes: Option<Vec<u8>> = None;
 
     for desc in descriptors {
-        let loaded = load_single_cached_or_local(&desc, cache, profile_dir).await;
+        let loaded = if desc.kind == ExternalResourceKind::GeoIpMmdb {
+            load_geoip_cached_or_local(&desc, cache, profile_dir, state_dir).await
+        } else {
+            load_single_cached_or_local(&desc, cache, profile_dir).await
+        };
         let (entry_count, fetched_unix_secs, etag) = match loaded {
             Some((bytes, fetched, etag)) => {
                 let count = ingest_resource_payload(
@@ -170,6 +213,83 @@ pub async fn load_external_resources_cache_first(
         group_subscription_proxies,
         statuses,
     }
+}
+
+/// Returns `true` when `name` targets the MaxMind GeoIP MMDB database (`mmdb`, `geoip`, or
+/// `Country.mmdb`, case-insensitive).
+#[must_use]
+pub fn is_geoip_resource_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("mmdb")
+        || trimmed.eq_ignore_ascii_case("geoip")
+        || trimmed.eq_ignore_ascii_case("country.mmdb")
+}
+
+/// Downloads `url` via `fetcher` over `dialer` (bounded to [`MAX_GEOIP_MMDB_BYTES`]), validates it
+/// as a readable MaxMind Country/Combined MMDB via [`MaxMindGeoAsn`], atomically writes
+/// `<state_dir>/Country.mmdb` (`0600`), and returns the updated Unix timestamp in milliseconds.
+pub async fn download_and_install_geoip_mmdb(
+    url: &str,
+    state_dir: &Path,
+    fetcher: &ResourceFetcher,
+    dialer: &dyn OutboundDialer,
+) -> Result<u64> {
+    if !is_http_url(url) {
+        bail!("GeoIP refresh URL must use https:// (or loopback http:// in tests)");
+    }
+    let outcome = fetcher
+        .fetch(url, None, dialer)
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to download GeoIP MMDB: {err}"))?;
+    let bytes = match outcome {
+        FetchOutcome::Ok(res) => res.body,
+        FetchOutcome::NotModified { .. } => {
+            bail!("unexpected 304 Not Modified during unconditional GeoIP fetch");
+        }
+    };
+    if bytes.is_empty() || bytes.len() > MAX_GEOIP_MMDB_BYTES {
+        bail!(
+            "GeoIP MMDB payload size {} bytes is outside allowed bounds (1..={MAX_GEOIP_MMDB_BYTES})",
+            bytes.len()
+        );
+    }
+    let shared = Arc::new(bytes.to_vec());
+    validate_mmdb_bytes(&shared)?;
+
+    let dest = geoip_mmdb_path(state_dir);
+    atomic_write_private_file(&dest, &shared)?;
+    Ok(now_unix_ms())
+}
+
+fn validate_mmdb_bytes(bytes: &Arc<Vec<u8>>) -> Result<()> {
+    if MaxMindGeoAsn::from_combined_bytes(Arc::clone(bytes)).is_ok()
+        || MaxMindGeoAsn::from_country_bytes(Arc::clone(bytes)).is_ok()
+    {
+        return Ok(());
+    }
+    bail!("downloaded GeoIP file is not a valid MaxMind MMDB database")
+}
+
+async fn load_geoip_cached_or_local(
+    desc: &ResourceDescriptor,
+    cache: &ResourceCache,
+    profile_dir: &Path,
+    state_dir: &Path,
+) -> Option<(Vec<u8>, Option<u64>, Option<String>)> {
+    if !is_http_url(&desc.url) {
+        return load_single_cached_or_local(desc, cache, profile_dir).await;
+    }
+    let mmdb_file = geoip_mmdb_path(state_dir);
+    if let Ok(bytes) = tokio::fs::read(&mmdb_file).await {
+        let mtime = tokio::fs::metadata(&mmdb_file)
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        return Some((bytes, mtime, None));
+    }
+    load_single_cached_or_local(desc, cache, profile_dir).await
 }
 
 /// Refreshes deduplicated remote HTTP(S) external resources matching `filter_name` (or all remote
@@ -634,6 +754,7 @@ fn parse_ss_uri_line(uri: &str, line_no: usize) -> Option<NamedProxy> {
             eih: Vec::new(),
             ip_version: IpVersionPref::Dual,
             block_quic: velum_config_surge::ProxyBlockQuic::Adaptive,
+            interface: None,
             underlying_proxy: None,
         }),
     })

@@ -1530,3 +1530,121 @@ private actor MockHelperAdminTransport: VelumHelperAdminTransport {
         }
     }
 }
+
+final class ProxyShareLinkAndDaemonSettingsTests: XCTestCase {
+    func testParseSip002ShadowsocksShareLink() throws {
+        // Base64URL("aes-256-gcm:my-secret-pass")
+        let userInfo = Data("aes-256-gcm:my-secret-pass".utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let uri = "ss://\(userInfo)@edge.example.com:8388#Tokyo%20Node"
+        let parsed = try ProxyShareLinkParser.parse(uri)
+        XCTAssertEqual(parsed.scheme, "ss")
+        XCTAssertEqual(parsed.name, "Tokyo Node")
+        XCTAssertEqual(parsed.host, "edge.example.com")
+        XCTAssertEqual(parsed.port, 8388)
+        XCTAssertEqual(parsed.cipher, .aes256Gcm)
+        XCTAssertEqual(parsed.password, "my-secret-pass")
+    }
+
+    func testParseLegacyShadowsocksShareLink() throws {
+        let payload = Data("2022-blake3-aes-256-gcm:PSK123456@198.51.100.10:443".utf8)
+            .base64EncodedString()
+        let uri = "ss://\(payload)#Legacy%20SS2022"
+        let parsed = try ProxyShareLinkParser.parse(uri)
+        XCTAssertEqual(parsed.scheme, "ss")
+        XCTAssertEqual(parsed.name, "Legacy SS2022")
+        XCTAssertEqual(parsed.host, "198.51.100.10")
+        XCTAssertEqual(parsed.port, 443)
+        XCTAssertEqual(parsed.cipher, .blake3_2022Aes256Gcm)
+        XCTAssertEqual(parsed.password, "PSK123456")
+    }
+
+    func testParseMasqueAndBautaShareLinks() throws {
+        let bauta = try ProxyShareLinkParser.parse("bauta://alice:s3cr3t@192.0.2.5:8443#EdgeBauta")
+        XCTAssertEqual(bauta.scheme, "bauta")
+        XCTAssertEqual(bauta.name, "EdgeBauta")
+        XCTAssertEqual(bauta.host, "192.0.2.5")
+        XCTAssertEqual(bauta.port, 8443)
+        XCTAssertEqual(bauta.username, "alice")
+        XCTAssertEqual(bauta.password, "s3cr3t")
+
+        let https = try ProxyShareLinkParser.parse("https://proxy.example.com:8443#CorpMasque")
+        XCTAssertEqual(https.scheme, "masque")
+        XCTAssertEqual(https.name, "CorpMasque")
+        XCTAssertEqual(https.host, "proxy.example.com")
+        XCTAssertEqual(https.port, 8443)
+        XCTAssertNil(https.username)
+        XCTAssertNil(https.password)
+    }
+
+    func testRejectUnsupportedShareLinkSchemesAndPlugins() {
+        XCTAssertThrowsError(try ProxyShareLinkParser.parse("vmess://abc")) { err in
+            XCTAssertEqual(err as? ProxyShareLinkError, .unsupportedScheme)
+        }
+        XCTAssertThrowsError(try ProxyShareLinkParser.parse("socks5://192.0.2.1:1080")) { err in
+            XCTAssertEqual(err as? ProxyShareLinkError, .unsupportedScheme)
+        }
+        let userInfo = Data("aes-256-gcm:pw".utf8).base64EncodedString()
+        XCTAssertThrowsError(
+            try ProxyShareLinkParser.parse(
+                "ss://\(userInfo)@198.51.100.1:443?plugin=obfs-local%3Bobfs%3Dhttp#Obfs"
+            )
+        ) { err in
+            XCTAssertEqual(err as? ProxyShareLinkError, .unsupportedPlugin)
+        }
+    }
+
+    func testDaemonSettingsAndProfileControlRpcRoundTrip() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let requests: [ControlRequest] = [
+            .getDaemonSettings,
+            .updateDaemonSettings(
+                DaemonSettingsPatch(
+                    profileDir: "/tmp/profiles",
+                    autoReloadProfile: false,
+                    logLevelOverride: .debug,
+                    clearLogLevelOverride: false,
+                    geoipCustomUrl: "https://example.com/Country.mmdb",
+                    autoUpdateGeoipWeekly: true
+                )
+            ),
+            .createProfile(name: "Work"),
+            .deleteProfile(name: "Work"),
+            .installProfileFromUrl(
+                url: "https://example.com/default.conf",
+                name: "Remote",
+                activate: true
+            ),
+        ]
+        for req in requests {
+            let data = try encoder.encode(req)
+            let decoded = try decoder.decode(ControlRequest.self, from: data)
+            XCTAssertEqual(decoded, req)
+        }
+
+        let resp = ControlResponse.daemonSettings(
+            DaemonSettingsView(
+                profileDir: "/tmp/profiles",
+                activeProfile: "Default",
+                autoReloadProfile: true,
+                effectiveLogLevel: .info,
+                logLevelOverride: nil,
+                stateDir: "/tmp/state",
+                geoipDefaultUrl: "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/Country.mmdb",
+                geoipCustomUrl: nil,
+                effectiveGeoipUrl: "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/Country.mmdb",
+                autoUpdateGeoipWeekly: true,
+                geoipLastUpdatedUnixMs: 1_700_000_000_000,
+                geoipInstalled: true
+            )
+        )
+        let data = try encoder.encode(resp)
+        let decoded = try decoder.decode(ControlResponse.self, from: data)
+        XCTAssertEqual(decoded, resp)
+    }
+}

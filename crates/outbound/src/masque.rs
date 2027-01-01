@@ -56,7 +56,11 @@ const CHAIN_DATAGRAM_QUEUE: usize = 128;
 const CHAIN_UDP_RECONNECT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Bounded channel capacity bridging an [`InProcessUdpFlow`] into [`ProxyDatagram`].
-const MASQUE_UDP_FLOW_QUEUE: usize = 64;
+const MASQUE_UDP_FLOW_QUEUE: usize = 256;
+
+/// Maximum queued outbound CONNECT-UDP datagrams drained per pump wakeup to amortize scheduling
+/// overhead across bursts without starving inbound receives (V005).
+const MASQUE_UDP_TX_BURST_MAX: usize = 16;
 
 /// Aborts a spawned background pump task immediately when its owning transport or flow drops.
 struct AbortOnDrop(JoinHandle<()>);
@@ -1195,11 +1199,31 @@ impl MasqueUdpDatagram {
                 tokio::select! {
                     biased;
                     maybe_out = out_rx.recv() => {
-                        let Some(pkt) = maybe_out else {
+                        let Some(first_pkt) = maybe_out else {
                             break;
                         };
-                        if let Err(err) = flow.send(pkt.payload()).await {
+                        if let Err(err) = flow.send(first_pkt.payload()).await {
                             let _ = in_tx.send(Err(map_udp_flow_error(err))).await;
+                            break;
+                        }
+                        let mut stop_pump = false;
+                        for _ in 1..MASQUE_UDP_TX_BURST_MAX {
+                            match out_rx.try_recv() {
+                                Ok(pkt) => {
+                                    if let Err(err) = flow.send(pkt.payload()).await {
+                                        let _ = in_tx.send(Err(map_udp_flow_error(err))).await;
+                                        stop_pump = true;
+                                        break;
+                                    }
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    stop_pump = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if stop_pump {
                             break;
                         }
                     }

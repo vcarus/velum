@@ -10,12 +10,13 @@ pub mod dns_builder;
 pub mod engine;
 pub mod modules;
 pub mod resources;
+pub mod settings;
 pub mod tun_bridge;
 
 pub use cli::{Cli, ResolvedPaths};
 pub use control::RedactedLogLayer;
 pub use engine::{
-    BoundAddrs, CheckReport, EngineOptions, VelumRuntime, check_profile, check_profile_with_dirs,
-    validated_default_utun_mtu,
+    BUILTIN_DEFAULT_PROFILE, BoundAddrs, CheckReport, EngineOptions, VelumRuntime, check_profile,
+    check_profile_with_dirs, validated_default_utun_mtu,
 };
 pub use tun_bridge::DaemonTunDispatcher;

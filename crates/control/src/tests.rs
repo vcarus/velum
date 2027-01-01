@@ -352,6 +352,32 @@ impl ControlHandler for MockControlHandler {
                         recent_logs: self.logs.query(None, None, None, 50),
                     })
                 }
+                ControlRequest::GetDaemonSettings | ControlRequest::UpdateDaemonSettings(_) => {
+                    ControlResponse::DaemonSettings(crate::DaemonSettingsView {
+                        profile_dir: "/tmp/profiles".to_owned(),
+                        active_profile: "default".to_owned(),
+                        auto_reload_profile: true,
+                        effective_log_level: LogLevel::Info,
+                        log_level_override: None,
+                        state_dir: "/tmp/state".to_owned(),
+                        geoip_default_url: crate::DEFAULT_GEOIP_MMDB_URL.to_owned(),
+                        geoip_custom_url: None,
+                        effective_geoip_url: crate::DEFAULT_GEOIP_MMDB_URL.to_owned(),
+                        auto_update_geoip_weekly: true,
+                        geoip_last_updated_unix_ms: None,
+                        geoip_installed: false,
+                    })
+                }
+                ControlRequest::CreateProfile { .. }
+                | ControlRequest::DeleteProfile { .. }
+                | ControlRequest::InstallProfileFromUrl { .. } => {
+                    ControlResponse::Profiles(vec![ProfileInfo {
+                        name: "default".to_owned(),
+                        active: true,
+                        proxy_count: 1,
+                        rule_count: 1,
+                    }])
+                }
             }
         })
     }
@@ -924,4 +950,74 @@ async fn control_rpc_mid_frame_stall_times_out_cleanly() {
         .await
         .expect_err("partial payload stall must time out");
     assert!(matches!(err2, RpcError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut));
+}
+
+#[test]
+fn log_buffer_dynamic_max_level_filters_without_losing_severe_entries() {
+    let buf = RedactedLogBuffer::new();
+    assert_eq!(buf.max_level(), LogLevel::Trace);
+
+    buf.set_max_level(LogLevel::Warn);
+    assert_eq!(buf.max_level(), LogLevel::Warn);
+
+    assert_eq!(buf.push(LogLevel::Debug, "dns", "ignored debug"), 0);
+    assert_eq!(buf.push(LogLevel::Info, "dns", "ignored info"), 0);
+    let seq1 = buf.push(LogLevel::Warn, "dns", "kept warn");
+    let seq2 = buf.push(LogLevel::Error, "dns", "kept error");
+    assert!(seq1 > 0 && seq2 > seq1);
+    assert_eq!(buf.len(), 2);
+
+    buf.set_max_level(LogLevel::Debug);
+    let seq3 = buf.push(LogLevel::Debug, "dns", "now captured debug");
+    assert!(seq3 > seq2);
+    assert_eq!(buf.len(), 3);
+}
+
+#[test]
+fn daemon_settings_and_profile_management_rpc_round_trip() {
+    let reqs = vec![
+        ControlRequest::GetDaemonSettings,
+        ControlRequest::UpdateDaemonSettings(crate::DaemonSettingsPatch {
+            profile_dir: Some("/tmp/velum-profiles".to_owned()),
+            auto_reload_profile: Some(false),
+            log_level_override: Some(LogLevel::Debug),
+            clear_log_level_override: false,
+            geoip_custom_url: Some("https://example.com/Country.mmdb".to_owned()),
+            auto_update_geoip_weekly: Some(true),
+        }),
+        ControlRequest::CreateProfile {
+            name: "Work".to_owned(),
+        },
+        ControlRequest::DeleteProfile {
+            name: "Work".to_owned(),
+        },
+        ControlRequest::InstallProfileFromUrl {
+            url: "https://example.com/profile.conf".to_owned(),
+            name: Some("Remote".to_owned()),
+            activate: true,
+        },
+    ];
+    for req in reqs {
+        let json = serde_json::to_string(&req).expect("serialize request");
+        let parsed: ControlRequest = serde_json::from_str(&json).expect("deserialize request");
+        assert_eq!(parsed, req);
+    }
+
+    let resp = ControlResponse::DaemonSettings(crate::DaemonSettingsView {
+        profile_dir: "/tmp/velum-profiles".to_owned(),
+        active_profile: "Default".to_owned(),
+        auto_reload_profile: true,
+        effective_log_level: LogLevel::Info,
+        log_level_override: None,
+        state_dir: "/tmp/velum-state".to_owned(),
+        geoip_default_url: crate::DEFAULT_GEOIP_MMDB_URL.to_owned(),
+        geoip_custom_url: None,
+        effective_geoip_url: crate::DEFAULT_GEOIP_MMDB_URL.to_owned(),
+        auto_update_geoip_weekly: true,
+        geoip_last_updated_unix_ms: Some(1_700_000_000_000),
+        geoip_installed: true,
+    });
+    let json = serde_json::to_string(&resp).expect("serialize response");
+    let parsed: ControlResponse = serde_json::from_str(&json).expect("deserialize response");
+    assert_eq!(parsed, resp);
 }

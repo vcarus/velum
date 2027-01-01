@@ -6,6 +6,8 @@ Velum uses Surge-grammar INI profiles parsed into a lossless Concrete Syntax Tre
 
 `ProfileDocument` preserves blank lines, full-line comments (`#`, `;`, `//`), inline comments, section ordering, and key ordering across edits made by `velumctl` or `Velum.app`. Programmatic updates rewrite only the targeted key or rule line so hand-maintained profiles remain diff-friendly.
 
+On cold start when the configured profile directory contains no `.conf` files, `velumd` materializes the minimal tracked template from `docs/Default.conf` (`0600`) without injecting any default `rule-dns-server`. Users can also relocate profile storage to a custom directory via `velumctl profile set-dir <PATH>` or `More -> Profile` in `Velum.app`.
+
 Rules can be disabled in place without deletion by prefixing the line with `#!velum-disabled `. The compiler records disabled lines with `enabled = false` while leaving their position and comments intact in the profile file.
 
 Unsupported Surge sections such as `[MITM]`, `[Script]`, `[URL Rewrite]`, and `[Header Rewrite]` are preserved inertly in the CST and skipped during compilation with a non-fatal warning. Unsupported proxy types and unsupported rule types receive the same inert preservation so existing Surge profiles can be validated and edited without losing lines.
@@ -39,7 +41,8 @@ The `[General]` section configures local inbound listeners, Enhanced Mode routin
 | `use-local-host-item-for-proxy` | boolean | `false` | Applies `[Host]` overrides to proxied targets as well as `DIRECT` targets. |
 | `block-quic` | `per-policy` / `adaptive` / `all-proxy` / `always-allow` / `all` | `adaptive` | Controls UDP/443 QUIC blocking (`adaptive` blocks initial proxied QUIC and permits retries if no TCP fallback occurs within 1 second; `per-policy` defers to each proxy's `block-quic=auto\|adaptive\|on\|off`; `all-proxy`/`on` blocks proxied QUIC; `always-allow`/`off` allows QUIC; `all` blocks all QUIC including `DIRECT`). |
 | `udp-policy-not-supported-behaviour` | `REJECT` / `DIRECT` | `REJECT` | Action when a UDP flow matches a policy without UDP relay support; defaults to `REJECT` and never silently falls back to `DIRECT`. |
-| `geoip-maxmind-url` | URL | none | Download URL for the MaxMind GeoLite2 Country MMDB database. |
+| `loglevel` | `error` / `warn` / `info` / `notify` / `debug` / `verbose` / `trace` | `info` | Default daemon log capture verbosity when no machine-local `velumctl log-level` override is active. |
+| `geoip-maxmind-url` | URL | none | Download URL for the MaxMind GeoLite2 Country MMDB database (resolved behind machine-local `geoip_custom_url` and ahead of the built-in `Country.mmdb` preset). |
 | `internet-test-url` | URL | none | HTTP URL used to verify direct Internet reachability and to test the `DIRECT` policy. |
 | `proxy-test-url` | URL | none | HTTP URL used by `velumctl test-policy`, `velumctl test-group`, and `smart` TCP latency probes (daemon runtime fallback `http://cp.cloudflare.com/generate_204`). |
 | `proxy-test-udp` | `host:port`, `ip`, or `domain@server[:port]` | none | UDP DNS target used when probing UDP latency (`--udp`; daemon runtime fallback `1.1.1.1:53`). |
@@ -79,13 +82,14 @@ The `bauta` proxy type runs `volto::client::InProcessClient` inside `velumd` ove
 | `fec-burst-mb` | Optional with `fec=true` | `1..=16` | FEC token-bucket burst limit in megabytes; rejected when `fec = false`. |
 | `fec-rate-mbps` | Optional with `fec=true` | `1..=32` | FEC token-bucket refill cap in megabits per second; rejected when `fec = false`. |
 | `initial-rtt-ms` | Optional | `10..=10000` | Initial QUIC RTT estimate in milliseconds. |
-| `datapath` | Optional | `auto`, `network-framework`, `socket` | Direct OS UDP datapath selector (`auto` uses `network-framework` on Apple and `socket` elsewhere). |
+| `datapath` | Optional | `auto`, `network-framework`, `socket` | Direct OS UDP datapath selector (`auto` selects `socket` automatically for loopback, `192.168.128.0/17`, and non-primary bridge interfaces where Apple `Network.framework` channels are unavailable, and `network-framework` on Apple primary interfaces). |
 | `ip-version` | Optional | `dual`, `v4-only`, `v6-only`, `prefer-v4`, `prefer-v6` | Address family preference when dialing the server (default `dual`). |
+| `interface` | Optional | BSD interface name (for example `en0`) | Explicit egress network interface preference stored in `[Proxy]` metadata. |
 | `underlying-proxy` | Optional | policy name | Routes this outbound's QUIC UDP packets through another UDP-capable proxy. |
 
 ### Standard and pinned masque outbound
 
-The `masque` proxy type speaks standard HTTP/3 `CONNECT` and RFC 9298 `CONNECT-UDP` over `quinn` and `aws-lc-rs`. When neither `server-cert-fingerprint-sha256` nor `ml-dsa-cert-fingerprint-sha256` is configured, Velum verifies the server certificate against the platform trust store via `rustls-platform-verifier`. When a fingerprint pin is configured, `masque` uses pinned TLS verification and supports `sni`, `username`, `password`, `ml-dsa-algorithm`, `ip-version`, and `underlying-proxy`.
+The `masque` proxy type speaks standard HTTP/3 `CONNECT` and RFC 9298 `CONNECT-UDP` over `quinn` and `aws-lc-rs`. When neither `server-cert-fingerprint-sha256` nor `ml-dsa-cert-fingerprint-sha256` is configured, Velum verifies the server certificate against the platform trust store via `rustls-platform-verifier`. When a fingerprint pin is configured, `masque` uses pinned TLS verification and supports `sni`, `username`, `password`, `ml-dsa-algorithm`, `datapath` (`auto`, `network-framework`, `socket`), `ip-version`, `interface`, and `underlying-proxy`.
 
 ### Shadowsocks outbound
 
@@ -100,7 +104,7 @@ The `ss` proxy type implements classical AEAD and Shadowsocks-2022 TCP and UDP t
 | `2022-blake3-aes-256-gcm` | Shadowsocks-2022 | 32-byte Base64 PSK | Yes |
 | `2022-blake3-chacha20-poly1305` | Shadowsocks-2022 | 32-byte Base64 PSK | No |
 
-Supported `ss` options are `encrypt-method` (also accepted as `method` or `cipher`), `password`, `udp-relay` (default `false`; UDP flows return HTTP 403 rejection when `false`), `eih` (colon-separated Base64 identity keys for SIP023 Extensible Identity Headers, or colon-separated `iPSK:uPSK` directly inside `password` for AES-2022 ciphers), `ip-version`, and `underlying-proxy`.
+Supported `ss` options are `encrypt-method` (also accepted as `method` or `cipher`), `password`, `udp-relay` (default `false`; UDP flows return HTTP 403 rejection when `false`), `eih` (colon-separated Base64 identity keys for SIP023 Extensible Identity Headers, or colon-separated `iPSK:uPSK` directly inside `password` for AES-2022 ciphers), `ip-version`, `interface`, and `underlying-proxy`.
 
 ### Chaining via underlying-proxy and cumulative MTU overhead
 

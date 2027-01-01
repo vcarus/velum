@@ -131,12 +131,21 @@ fn is_excluded_subnet_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
             let is_fake_ip = a == 198 && (b & 0xfe) == 18;
-            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || is_fake_ip
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || is_fake_ip
         }
         IpAddr::V6(v6) => {
             let segs = v6.segments();
             let is_fake_ip = segs[0] == 0xfd00 && segs[1] == 0x0198 && segs[2] == 0x0018;
-            v6.is_loopback() || is_ipv6_link_local(v6) || v6.is_unspecified() || is_fake_ip
+            v6.is_loopback()
+                || is_ipv6_link_local(v6)
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_fake_ip
         }
     }
 }
@@ -171,34 +180,105 @@ pub fn detect_connected_subnets() -> Vec<ConnectedSubnet> {
 
 #[cfg(target_os = "macos")]
 fn detect_macos_connected_subnets() -> Vec<ConnectedSubnet> {
-    let Ok(raw_entries) = crate::macos_ffi::enumerate_interfaces() else {
-        return Vec::new();
-    };
-    let required_flags = u32::try_from(libc::IFF_UP | libc::IFF_RUNNING).unwrap_or(0);
-    let excluded_flags = u32::try_from(libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT).unwrap_or(0);
+    use std::collections::HashSet;
 
     let mut subnets = Vec::new();
-    for entry in raw_entries {
-        if (entry.flags & required_flags) != required_flags || (entry.flags & excluded_flags) != 0 {
-            continue;
-        }
-        if is_tunnel_or_excluded_subnet_interface(&entry.name) {
-            continue;
-        }
-        let (Some(addr), Some(mask)) = (entry.addr, entry.netmask) else {
-            continue;
-        };
-        if addr.is_ipv4() != mask.is_ipv4() || is_excluded_subnet_ip(addr) {
-            continue;
-        }
-        let Some(prefix_len) = netmask_to_prefix_len(mask) else {
-            continue;
-        };
-        if let Some(subnet) = ConnectedSubnet::new(entry.name, entry.index, addr, prefix_len) {
+    let mut seen: HashSet<(NonZeroU32, IpAddr, u8)> = HashSet::new();
+    let mut push_dedup = |subnet: ConnectedSubnet| {
+        if seen.insert((subnet.index, subnet.network, subnet.prefix_len)) {
             subnets.push(subnet);
         }
+    };
+
+    if let Ok(raw_entries) = crate::macos_ffi::enumerate_interfaces() {
+        let required_flags = u32::try_from(libc::IFF_UP | libc::IFF_RUNNING).unwrap_or(0);
+        let excluded_flags = u32::try_from(libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT).unwrap_or(0);
+
+        for entry in raw_entries {
+            if (entry.flags & required_flags) != required_flags
+                || (entry.flags & excluded_flags) != 0
+            {
+                continue;
+            }
+            if is_tunnel_or_excluded_subnet_interface(&entry.name) {
+                continue;
+            }
+            let (Some(addr), Some(mask)) = (entry.addr, entry.netmask) else {
+                continue;
+            };
+            if addr.is_ipv4() != mask.is_ipv4() || is_excluded_subnet_ip(addr) {
+                continue;
+            }
+            let Some(prefix_len) = netmask_to_prefix_len(mask) else {
+                continue;
+            };
+            if let Some(subnet) = ConnectedSubnet::new(entry.name, entry.index, addr, prefix_len) {
+                push_dedup(subnet);
+            }
+        }
     }
+
+    // Merge active non-default routed subnets from `NET_RT_DUMP` so routed private/container
+    // subnets behind local bridges (for example OrbStack networks behind `bridge101`) are found
+    // even when they are not directly assigned to a host interface via `getifaddrs` (V005).
+    for (ifname, index, dst_ip, prefix_len) in crate::macos_ffi::enumerate_routed_subnets() {
+        if is_tunnel_or_excluded_subnet_interface(&ifname) || is_excluded_subnet_ip(dst_ip) {
+            continue;
+        }
+        let min_prefix = if dst_ip.is_ipv6() { 16 } else { 8 };
+        if prefix_len < min_prefix {
+            continue;
+        }
+        if let Some(subnet) = ConnectedSubnet::new(ifname, index, dst_ip, prefix_len) {
+            push_dedup(subnet);
+        }
+    }
+
     subnets
+}
+
+/// Resolves a BSD interface name (such as `"en0"` or `"bridge101"`) to its non-zero kernel
+/// interface index on macOS; returns `None` on non-macOS targets or unknown names (V005).
+#[must_use]
+pub fn resolve_interface_index_by_name(name: &str) -> Option<NonZeroU32> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_ffi::nametoindex(name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Resolves a non-zero kernel interface index back to its BSD interface name on macOS; returns
+/// `None` on non-macOS targets or unknown indices (V005).
+#[must_use]
+pub fn interface_name_for_index(index: NonZeroU32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_ffi::ifindex_to_name(index.get())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = index;
+        None
+    }
+}
+
+/// Returns `true` when `name` identifies a macOS virtual bridge or VM network interface
+/// (`bridge*` or `vmenet*`, case-insensitive).
+pub(crate) fn is_virtual_bridge_interface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("bridge") || lower.starts_with("vmenet")
+}
+
+/// Returns `true` on macOS when `index` resolves to a virtual bridge or VM network interface
+/// (`bridge*` or `vmenet*`, case-insensitive), and `false` elsewhere (V005).
+#[must_use]
+pub fn is_virtual_bridge_interface_index(index: NonZeroU32) -> bool {
+    interface_name_for_index(index).is_some_and(|name| is_virtual_bridge_interface_name(&name))
 }
 
 fn find_longest_prefix_match(subnets: &[ConnectedSubnet], dst: IpAddr) -> Option<NonZeroU32> {

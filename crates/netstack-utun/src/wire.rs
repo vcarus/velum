@@ -694,7 +694,10 @@ pub fn build_tcp_packet(
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::{IPV6_HEADER_LEN, MAX_IPV6_EXT_HEADERS, parse_ipv4, parse_ipv6};
+    use super::{
+        IPV6_HEADER_LEN, MAX_IPV6_EXT_HEADERS, MAX_TCP_WINDOW_SCALE, parse_ipv4, parse_ipv6,
+        parse_tcp_options,
+    };
 
     // Proves `parse_ipv4` never panics on arbitrary raw bytes of length `0..=44` (covering the
     // full 20..=44 B IHL header checksum window) and enforces exact slice bounds (V001, volto D169).
@@ -735,6 +738,20 @@ mod kani_proofs {
             assert!(hdr.l4_offset + payload.len() == hdr.total_len);
             assert!(hdr.total_len <= len);
             assert!(payload.len() <= len);
+        }
+    }
+
+    // Proves `parse_tcp_options` never panics on arbitrary 0..=20 B TCP option slices and always
+    // clamps RFC 7323 Section 2.3 Window Scale shift counts to `<= 14` (V005, volto D169).
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn proof_parse_tcp_options_window_scale_clamping() {
+        let raw: [u8; 20] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 20);
+        let opts = parse_tcp_options(&raw[..len]);
+        if let Some(shift) = opts.window_scale {
+            assert!(shift <= MAX_TCP_WINDOW_SCALE);
         }
     }
 }

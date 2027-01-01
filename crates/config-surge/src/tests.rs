@@ -1828,3 +1828,77 @@ POff = bauta, 198.51.100.2, 443, sni=edge.example.com, server-cert-fingerprint-s
             .ipv6_vif
     );
 }
+
+#[test]
+fn masque_datapath_proxy_interface_and_default_profile_compile_cleanly() {
+    let conf = "\
+[General]
+loglevel = debug
+geoip-maxmind-url = https://example.com/Country.mmdb
+
+[Proxy]
+B1 = bauta, 198.51.100.1, 443, sni=b1.example.com, server-cert-fingerprint-sha256=AA:BB, datapath=socket, interface=en0
+M1 = masque, edge.example.com, 443, datapath=network-framework, interface=en1
+S1 = ss, 198.51.100.2, 443, encrypt-method=aes-256-gcm, password=secret, interface=en2
+";
+    let mut doc = ProfileDocument::parse(conf).expect("parse");
+    let compiled = doc.compile().expect("compile");
+    assert!(
+        compiled.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        compiled.warnings
+    );
+    assert_eq!(compiled.general.loglevel.as_deref(), Some("debug"));
+    assert_eq!(
+        compiled.general.geoip_maxmind_url.as_deref(),
+        Some("https://example.com/Country.mmdb")
+    );
+
+    let ProxyConfig::Bauta(b1) = &compiled.proxy("B1").expect("B1").config else {
+        panic!("expected bauta");
+    };
+    assert_eq!(b1.datapath, crate::BautaDatapath::Socket);
+    assert_eq!(b1.interface.as_deref(), Some("en0"));
+
+    let ProxyConfig::Masque(m1) = &compiled.proxy("M1").expect("M1").config else {
+        panic!("expected masque");
+    };
+    assert_eq!(m1.datapath, crate::BautaDatapath::NetworkFramework);
+    assert_eq!(m1.interface.as_deref(), Some("en1"));
+
+    let ProxyConfig::Shadowsocks(s1) = &compiled.proxy("S1").expect("S1").config else {
+        panic!("expected ss");
+    };
+    assert_eq!(s1.interface.as_deref(), Some("en2"));
+
+    // CST round-trip preserves geoip-maxmind-url verbatim.
+    doc.set_general_key("geoip-maxmind-url", "https://cdn.example.com/Geo.mmdb");
+    let reparsed = ProfileDocument::parse(&doc.to_string())
+        .expect("reparse")
+        .compile()
+        .expect("recompile");
+    assert_eq!(
+        reparsed.general.geoip_maxmind_url.as_deref(),
+        Some("https://cdn.example.com/Geo.mmdb")
+    );
+
+    // Tracked docs/Default.conf compiles with zero warnings and never injects rule-dns-server.
+    let default_conf = include_str!("../../../docs/Default.conf");
+    let def_compiled = ProfileDocument::parse(default_conf)
+        .expect("parse Default.conf")
+        .compile()
+        .expect("compile Default.conf");
+    assert!(
+        def_compiled.warnings.is_empty(),
+        "Default.conf must compile cleanly: {:?}",
+        def_compiled.warnings
+    );
+    assert!(def_compiled.general.rule_dns_server.is_empty());
+    assert_eq!(def_compiled.general.loglevel.as_deref(), Some("info"));
+    assert_eq!(def_compiled.general.dns_server, vec!["system"]);
+    assert!(!def_compiled.general.vif_lockdown);
+    assert_eq!(
+        def_compiled.general.udp_policy_not_supported_behaviour,
+        crate::UdpUnsupportedBehaviour::Reject
+    );
+}

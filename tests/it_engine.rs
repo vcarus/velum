@@ -449,6 +449,119 @@ fn velumd_and_velumctl_blackbox_cli_rpc_fakeip_and_hot_reload() {
     assert!(restored_rule.status.success());
     assert!(String::from_utf8_lossy(&restored_rule.stdout).contains("action=REJECT"));
 
+    // Verify `velumctl rule match`, `export-env`, `log-level`, `logs --since-seq`, `profile`, and
+    // structured `--json` error envelopes.
+    let rule_match = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "rule",
+            "match",
+            "hot.example.net",
+            "443",
+        ])
+        .output()
+        .expect("run velumctl rule match");
+    assert!(rule_match.status.success());
+    assert!(String::from_utf8_lossy(&rule_match.stdout).contains("action=REJECT"));
+
+    let export_env = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "export-env",
+        ])
+        .output()
+        .expect("run velumctl export-env");
+    assert!(export_env.status.success());
+    let export_env_str = String::from_utf8_lossy(&export_env.stdout);
+    assert!(export_env_str.contains("export https_proxy=http://"));
+    assert!(export_env_str.contains("all_proxy=socks5://"));
+
+    let set_log_lvl = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "log-level",
+            "debug",
+        ])
+        .output()
+        .expect("run velumctl log-level debug");
+    assert!(set_log_lvl.status.success());
+    assert!(String::from_utf8_lossy(&set_log_lvl.stdout).contains("log_level=debug"));
+
+    let reset_log_lvl = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "log-level",
+            "follow-profile",
+        ])
+        .output()
+        .expect("run velumctl log-level follow-profile");
+    assert!(reset_log_lvl.status.success());
+    assert!(String::from_utf8_lossy(&reset_log_lvl.stdout).contains("source=follow-profile"));
+
+    let logs_since = Command::new(&velumctl_bin)
+        .args([
+            "--json",
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "logs",
+            "--since-seq",
+            "0",
+            "--limit",
+            "5",
+        ])
+        .output()
+        .expect("run velumctl logs --since-seq");
+    assert!(logs_since.status.success());
+
+    let create_prof = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "profile",
+            "create",
+            "Second",
+        ])
+        .output()
+        .expect("run velumctl profile create");
+    assert!(create_prof.status.success());
+    assert!(String::from_utf8_lossy(&create_prof.stdout).contains("Second"));
+
+    let delete_prof = Command::new(&velumctl_bin)
+        .args([
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "profile",
+            "delete",
+            "Second",
+        ])
+        .output()
+        .expect("run velumctl profile delete");
+    assert!(delete_prof.status.success());
+
+    let json_err = Command::new(&velumctl_bin)
+        .args([
+            "--json",
+            "--socket",
+            control_sock.to_str().expect("utf8"),
+            "profile",
+            "delete",
+            "default",
+        ])
+        .output()
+        .expect("run velumctl --json profile delete active");
+    assert!(!json_err.status.success());
+    let json_err_stdout = String::from_utf8_lossy(&json_err.stdout);
+    assert!(
+        json_err_stdout.contains("\"error\"")
+            && json_err_stdout.contains("\"message\"")
+            && json_err_stdout.contains("active"),
+        "expected structured json error envelope, got: {json_err_stdout}"
+    );
+
     // Verify original comment preserved in profile CST on disk.
     let saved = std::fs::read_to_string(&conf_path).expect("read saved conf");
     assert!(saved.contains("# Root black-box test profile"));

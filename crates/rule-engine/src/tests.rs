@@ -1383,3 +1383,326 @@ proptest! {
         }
     }
 }
+
+/// Pure linear reference evaluator over a `RULE-SET`'s entries matching the exact pre-accelerator
+/// loop in `RouterSnapshot`.
+fn linear_eval_ruleset_entries(
+    entries: &[crate::RuleSetEntry],
+    meta: &SessionMeta,
+    inbound_port: Option<u16>,
+    resolved_ips: Option<&[IpAddr]>,
+    geo_asn: &dyn GeoAsnLookup,
+    force_no_resolve: bool,
+) -> Result<Option<(usize, Option<IpAddr>)>, ()> {
+    let ctx = crate::rule::EvalCtx {
+        meta,
+        inbound_port,
+        resolved_ips,
+        geo_asn,
+        force_no_resolve,
+    };
+    for (idx, entry) in entries.iter().enumerate() {
+        match entry.condition.eval(&ctx) {
+            crate::rule::CondEval::Matched(ip) => return Ok(Some((idx, ip))),
+            crate::rule::CondEval::NeedsDns => return Err(()),
+            crate::rule::CondEval::NotMatched => {}
+        }
+    }
+    Ok(None)
+}
+
+fn arb_ruleset_entry_line() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("DOMAIN,api.example.com".to_owned()),
+        Just("DOMAIN,sub.alpha.org".to_owned()),
+        Just("DOMAIN-SUFFIX,example.com".to_owned()),
+        Just("DOMAIN-SUFFIX,alpha.org".to_owned()),
+        Just("DOMAIN-SUFFIX,sub.alpha.org".to_owned()),
+        Just("DOMAIN-KEYWORD,shop".to_owned()),
+        Just("DOMAIN-KEYWORD,cdn".to_owned()),
+        Just("DEST-PORT,443".to_owned()),
+        Just("DEST-PORT,80".to_owned()),
+        Just("IP-CIDR,0.0.0.0/0,no-resolve".to_owned()),
+        Just("IP-CIDR,0.0.0.0/0".to_owned()),
+        Just("IP-CIDR,255.255.255.255/32,no-resolve".to_owned()),
+        Just("IP-CIDR,10.0.0.0/8,no-resolve".to_owned()),
+        Just("IP-CIDR,10.1.0.0/16".to_owned()),
+        Just("IP-CIDR,10.1.2.0/24,no-resolve".to_owned()),
+        Just("IP-CIDR,10.1.2.3/32".to_owned()),
+        Just("IP-CIDR,192.168.1.0/24,no-resolve".to_owned()),
+        Just("IP-CIDR,203.0.113.0/24".to_owned()),
+        Just("IP-CIDR6,::/0,no-resolve".to_owned()),
+        Just("IP-CIDR6,ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128,no-resolve".to_owned()),
+        Just("IP-CIDR6,64:ff9b::/96,no-resolve".to_owned()),
+        Just("IP-CIDR6,2001:db8::/32".to_owned()),
+        Just("IP-CIDR6,2001:db8:1::/48,no-resolve".to_owned()),
+        Just("GEOIP,CN,no-resolve".to_owned()),
+        Just("GEOIP,US".to_owned()),
+        Just("IP-ASN,13335,no-resolve".to_owned()),
+        Just("AND,((DEST-PORT,80),(IP-CIDR,10.1.2.0/24))".to_owned()),
+        Just("OR,((DOMAIN-KEYWORD,video),(IP-CIDR,192.168.1.0/24,no-resolve))".to_owned()),
+        Just("NOT,((DEST-PORT,443))".to_owned()),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+    #[test]
+    fn proptest_ruleset_accelerator_matches_linear_scan_exactly(
+        lines in prop::collection::vec(arb_ruleset_entry_line(), 0..40),
+        force_no_resolve in any::<bool>(),
+        port in prop_oneof![Just(80u16), Just(443u16), Just(8080u16)],
+        domain in prop_oneof![
+            Just("api.example.com"),
+            Just("www.example.com"),
+            Just("sub.alpha.org"),
+            Just("shop.cdn.net"),
+            Just("video.unknown.tld"),
+            Just("miss.other.tld"),
+        ],
+        ip_idx_a in 0usize..10,
+        ip_idx_b in 0usize..10,
+    ) {
+        let test_ips: [IpAddr; 10] = [
+            IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+            IpAddr::V4(Ipv4Addr::new(10, 1, 9, 9)),
+            IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42)),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+            IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
+            IpAddr::V6("2001:db8:1::1".parse().unwrap()),
+            IpAddr::V6("2001:db8:2::1".parse().unwrap()),
+            IpAddr::V6("64:ff9b::10.1.2.3".parse().unwrap()),
+            IpAddr::V6("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap()),
+        ];
+
+        let ruleset_text = lines.join("\n");
+        let mut resources = RuleResources::new();
+        resources.insert_rule_set_text("prop.list", ruleset_text.clone());
+
+        let mut geo = StaticGeoAsnMap::new();
+        geo.insert_country(
+            IpCidrNet::v4(Ipv4Addr::new(203, 0, 113, 7), 32).unwrap(),
+            "US",
+        );
+        geo.insert_country(
+            IpCidrNet::v4(Ipv4Addr::new(192, 168, 1, 42), 32).unwrap(),
+            "CN",
+        );
+        geo.insert_asn(IpCidrNet::v4(Ipv4Addr::new(10, 1, 2, 3), 32).unwrap(), 13335);
+        let geo: Arc<dyn GeoAsnLookup> = Arc::new(geo);
+
+        let no_resolve_opt = if force_no_resolve { ",no-resolve" } else { "" };
+        let rule_line = format!("RULE-SET,prop.list,REJECT{no_resolve_opt},pre-matching\nFINAL,DIRECT");
+        let snap = RouterSnapshot::from_rules_text(&rule_line, &resources, Arc::clone(&geo))
+            .expect("compile snapshot");
+        let (entries, _) = parse_rule_set("prop.list", &ruleset_text, force_no_resolve);
+
+        // 1) Phase 1 unresolved domain check.
+        let meta_dom = domain_meta(domain, port);
+        let p1_actual = snap.evaluate_phase1_readonly(&meta_dom, Some(7890));
+        let p1_linear = linear_eval_ruleset_entries(
+            &entries,
+            &meta_dom,
+            Some(7890),
+            None,
+            geo.as_ref(),
+            force_no_resolve,
+        );
+        match (p1_actual, p1_linear) {
+            (Phase1Result::NeedsTier2Dns { resume_index, .. }, Err(())) => {
+                prop_assert_eq!(resume_index, 0);
+            }
+            (Phase1Result::Decided(dec), Ok(Some((entry_idx, exp_ip)))) => {
+                prop_assert_eq!(dec.action, RuleAction::Reject);
+                prop_assert_eq!(dec.attribution.rule_set_line, Some(entries[entry_idx].source_line));
+                prop_assert_eq!(
+                    dec.attribution.rule_summary.as_ref(),
+                    entries[entry_idx].summary.as_ref()
+                );
+                prop_assert_eq!(dec.resolved_ip, exp_ip);
+            }
+            (Phase1Result::Decided(dec), Ok(None)) => {
+                prop_assert_eq!(dec.action, RuleAction::Direct);
+                prop_assert_eq!(dec.attribution.rule_set_line, None);
+            }
+            (other, exp) => {
+                prop_assert!(false, "Phase1 mismatch: actual={other:?}, linear={exp:?}");
+            }
+        }
+
+        // 2) Phase 2 multi-IP slice check (preserving exact rule_set_line + resolved_ip).
+        let multi_ips = [test_ips[ip_idx_a], test_ips[ip_idx_b]];
+        let p2_actual = snap.evaluate_phase2_readonly(&meta_dom, Some(7890), 0, Ok(&multi_ips));
+        let p2_linear = linear_eval_ruleset_entries(
+            &entries,
+            &meta_dom,
+            Some(7890),
+            Some(&multi_ips),
+            geo.as_ref(),
+            force_no_resolve,
+        )
+        .expect("Phase 2 never returns NeedsDns");
+        match p2_linear {
+            Some((entry_idx, exp_ip)) => {
+                prop_assert_eq!(p2_actual.action, RuleAction::Reject);
+                prop_assert_eq!(
+                    p2_actual.attribution.rule_set_line,
+                    Some(entries[entry_idx].source_line)
+                );
+                prop_assert_eq!(
+                    p2_actual.attribution.rule_summary.as_ref(),
+                    entries[entry_idx].summary.as_ref()
+                );
+                prop_assert_eq!(p2_actual.resolved_ip, exp_ip.or(Some(multi_ips[0])));
+            }
+            None => {
+                prop_assert_eq!(p2_actual.action, RuleAction::Direct);
+                prop_assert_eq!(p2_actual.attribution.rule_set_line, None);
+            }
+        }
+
+        // 3) IP-literal Phase 1 check (including IPv4-mapped IPv6 and NAT64).
+        let meta_ip = ip_meta(test_ips[ip_idx_a], port);
+        let ip_slice = [test_ips[ip_idx_a]];
+        let ip_actual = snap.evaluate_phase1_readonly(&meta_ip, Some(7890));
+        let ip_linear = linear_eval_ruleset_entries(
+            &entries,
+            &meta_ip,
+            Some(7890),
+            Some(&ip_slice),
+            geo.as_ref(),
+            force_no_resolve,
+        )
+        .expect("IP target never returns NeedsDns");
+        match (ip_actual, ip_linear) {
+            (Phase1Result::Decided(dec), Some((entry_idx, exp_ip))) => {
+                prop_assert_eq!(dec.action, RuleAction::Reject);
+                prop_assert_eq!(dec.attribution.rule_set_line, Some(entries[entry_idx].source_line));
+                prop_assert_eq!(dec.resolved_ip, exp_ip.or(Some(test_ips[ip_idx_a])));
+            }
+            (Phase1Result::Decided(dec), None) => {
+                prop_assert_eq!(dec.action, RuleAction::Direct);
+                prop_assert_eq!(dec.attribution.rule_set_line, None);
+            }
+            (other, exp) => {
+                prop_assert!(false, "IP Phase1 mismatch: actual={other:?}, linear={exp:?}");
+            }
+        }
+
+        // 4) DNS pre-matching equivalence.
+        let pre_actual = snap.evaluate_dns_pre_match(domain);
+        let pre_linear = entries
+            .iter()
+            .position(|e| e.condition.eval_domain_only(domain) == Some(true));
+        match (pre_actual, pre_linear) {
+            (Some(dec), Some(entry_idx)) => {
+                prop_assert_eq!(dec.action, RuleAction::Reject);
+                prop_assert_eq!(dec.attribution.rule_set_line, Some(entries[entry_idx].source_line));
+            }
+            (None, None) => {}
+            (other, exp) => {
+                prop_assert!(false, "pre-match mismatch: actual={other:?}, linear={exp:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ruleset_accelerator_65k_rules_across_27_rulesets_scaling_latency() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    const NUM_SETS: usize = 27;
+    const TOTAL_DOMAINS: usize = 50_000;
+    const TOTAL_CIDRS: usize = 15_000;
+
+    let mut resources = RuleResources::new();
+    let mut top_rules = String::new();
+
+    for set_idx in 0..NUM_SETS {
+        let mut body = String::with_capacity(64 * 1024);
+        let dom_start = set_idx * TOTAL_DOMAINS / NUM_SETS;
+        let dom_end = (set_idx + 1) * TOTAL_DOMAINS / NUM_SETS;
+        for d in dom_start..dom_end {
+            let _ = writeln!(body, "DOMAIN-SUFFIX,svc-{d:05}.s{set_idx:02}.example.net");
+        }
+        let cidr_start = set_idx * TOTAL_CIDRS / NUM_SETS;
+        let cidr_end = (set_idx + 1) * TOTAL_CIDRS / NUM_SETS;
+        for c in cidr_start..cidr_end {
+            if c % 5 == 0 {
+                // IPv6 /48 entry
+                let hi = (c >> 16) & 0xffff;
+                let lo = c & 0xffff;
+                let _ = writeln!(body, "IP-CIDR6,2001:db8:{hi:x}:{lo:x}::/64,no-resolve");
+            } else {
+                // IPv4 /24 entry across 11.x.y.0/24..14.x.y.0/24
+                let a = 11 + ((c >> 16) & 0x3);
+                let b = (c >> 8) & 0xff;
+                let octet3 = c & 0xff;
+                let _ = writeln!(body, "IP-CIDR,{a}.{b}.{octet3}.0/24,no-resolve");
+            }
+        }
+        let name = format!("set-{set_idx:02}.list");
+        resources.insert_rule_set_text(name.clone(), body);
+        let _ = writeln!(top_rules, "RULE-SET,{name},Policy{set_idx:02},no-resolve");
+    }
+    top_rules.push_str("FINAL,DIRECT\n");
+
+    let compile_start = Instant::now();
+    let snap = RouterSnapshot::from_rules_text(&top_rules, &resources, Arc::new(EmptyGeoAsn))
+        .expect("compile 65k rules across 27 rulesets");
+    let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
+
+    let head_meta = domain_meta("edge.svc-00010.s00.example.net", 443);
+    let mid_meta = domain_meta("edge.svc-25000.s13.example.net", 443);
+    let tail_ip_c = TOTAL_CIDRS - 1;
+    let tail_a = u8::try_from(11 + ((tail_ip_c >> 16) & 0x3)).unwrap();
+    let tail_b = u8::try_from((tail_ip_c >> 8) & 0xff).unwrap();
+    let tail_c = u8::try_from(tail_ip_c & 0xff).unwrap();
+    let tail_cidr_meta = ip_meta(IpAddr::V4(Ipv4Addr::new(tail_a, tail_b, tail_c, 42)), 443);
+    let miss_meta = domain_meta("unmatched.fallthrough.invalid", 443);
+
+    // Sanity check exact routing decisions before timing.
+    assert!(matches!(
+        snap.evaluate_phase1_readonly(&head_meta, None),
+        Phase1Result::Decided(ref d) if d.action == RuleAction::Policy("Policy00".into())
+    ));
+    assert!(matches!(
+        snap.evaluate_phase1_readonly(&mid_meta, None),
+        Phase1Result::Decided(ref d) if d.action == RuleAction::Policy("Policy13".into())
+    ));
+    assert!(matches!(
+        snap.evaluate_phase1_readonly(&tail_cidr_meta, None),
+        Phase1Result::Decided(ref d) if d.action == RuleAction::Policy("Policy26".into())
+    ));
+    assert!(matches!(
+        snap.evaluate_phase1_readonly(&miss_meta, None),
+        Phase1Result::Decided(ref d) if d.action == RuleAction::Direct
+    ));
+
+    let iters = 2_000u32;
+    let bench = |meta: &SessionMeta| -> f64 {
+        let start = Instant::now();
+        for _ in 0..iters {
+            let res = snap.evaluate_phase1_readonly(meta, None);
+            std::hint::black_box(res);
+        }
+        start.elapsed().as_secs_f64() * 1_000_000.0 / f64::from(iters)
+    };
+
+    let head_us = bench(&head_meta);
+    let mid_us = bench(&mid_meta);
+    let tail_us = bench(&tail_cidr_meta);
+    let miss_us = bench(&miss_meta);
+    eprintln!(
+        "65k rules / 27 rulesets: compile={compile_ms:.1}ms head={head_us:.2}us mid={mid_us:.2}us tail_cidr={tail_us:.2}us fallthrough={miss_us:.2}us"
+    );
+
+    // Release builds stay well under 10 us across all four cases; keep debug builds bounded too.
+    let ceiling_us = if cfg!(debug_assertions) { 250.0 } else { 10.0 };
+    assert!(head_us < ceiling_us, "head_us={head_us:.2} >= {ceiling_us}");
+    assert!(mid_us < ceiling_us, "mid_us={mid_us:.2} >= {ceiling_us}");
+    assert!(tail_us < ceiling_us, "tail_us={tail_us:.2} >= {ceiling_us}");
+    assert!(miss_us < ceiling_us, "miss_us={miss_us:.2} >= {ceiling_us}");
+}

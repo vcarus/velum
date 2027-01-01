@@ -24,7 +24,7 @@ use velum_config_surge::{
 };
 use velum_control::{
     ConfigMutation, ConnectionFilter, ControlClient, ControlRequest, ControlResponse,
-    DEFAULT_CONTROL_SOCKET, OutboundMode, ProfileView,
+    DEFAULT_CONTROL_SOCKET, DaemonSettingsPatch, LogLevel, OutboundMode, ProfileView,
 };
 use velum_core_types::TransportProtocol;
 use velum_platform_apple::{
@@ -171,11 +171,66 @@ enum RuleCommand {
         #[arg(long)]
         in_port: Option<u16>,
     },
+    /// Dry-run two-phase rule matching and outbound chain selection (Surge-CLI style alias).
+    Match {
+        /// Destination domain or IP literal.
+        host: String,
+        /// Destination port (`1..=65535`).
+        port: u16,
+        /// Simulate UDP traffic instead of TCP.
+        #[arg(long)]
+        udp: bool,
+        /// Optional simulated originating process name.
+        #[arg(long)]
+        process: Option<String>,
+        /// Optional simulated inbound listener port (`IN-PORT`).
+        #[arg(long)]
+        in_port: Option<u16>,
+    },
     /// Show per-rule cumulative match counters (and optionally reset them).
     Stats {
         /// Reset hit counters to zero after printing.
         #[arg(long)]
         reset: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfileCommand {
+    /// List available `.conf` profiles in the active profile directory.
+    List,
+    /// Print the active profile directory path.
+    Dir,
+    /// Switch the machine-local profile directory (materializing `Default.conf` if empty).
+    SetDir {
+        /// Existing filesystem directory path.
+        path: PathBuf,
+    },
+    /// Create a new minimal `.conf` profile from the built-in default template.
+    Create {
+        /// Profile name (without `.conf`).
+        name: String,
+    },
+    /// Download, validate, and install a `.conf` profile from a remote HTTP(S) URL.
+    InstallUrl {
+        /// Remote profile URL.
+        url: String,
+        /// Optional explicit profile name (derived from URL when omitted).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Switch to the installed profile immediately after saving.
+        #[arg(long)]
+        activate: bool,
+    },
+    /// Switch the active profile and hot-reload the engine.
+    Switch {
+        /// Target profile name.
+        name: String,
+    },
+    /// Delete a non-active `.conf` profile from the active profile directory.
+    Delete {
+        /// Profile name to remove.
+        name: String,
     },
 }
 
@@ -448,10 +503,28 @@ enum Command {
         /// Subsystem prefix filter.
         #[arg(long)]
         subsystem: Option<String>,
+        /// Exclusive sequence cursor for incremental tailing (alias: `--after-seq`).
+        #[arg(long = "since-seq", alias = "after-seq", value_name = "SEQ")]
+        since_seq: Option<u64>,
         /// Maximum entries to return (`0` returns all).
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Query or update the live machine-local runtime log verbosity (`error`, `warn`, `info`,
+    /// `debug`, `trace`, or `follow-profile`) without modifying `.conf`.
+    LogLevel {
+        /// Desired runtime log level or `follow-profile`; omit to inspect current level.
+        level: Option<String>,
+    },
+    /// Manage `.conf` profiles and the active profile directory (`list`, `dir`, `set-dir`,
+    /// `create`, `install-url`, `switch`, `delete`).
+    Profile {
+        /// Profile management action.
+        #[command(subcommand)]
+        action: ProfileCommand,
+    },
+    /// Print POSIX shell `export` lines pointing at Velum's local HTTP and SOCKS5 listeners.
+    ExportEnv,
     /// Export a secret-redacted diagnostics bundle as JSON.
     Diagnostics {
         /// Optional file path to write the bundle (defaults to stdout).
@@ -533,9 +606,25 @@ enum Command {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    run(cli).await
+    let json = cli.json;
+    match run(cli).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            if json {
+                let payload = serde_json::json!({
+                    "error": {
+                        "message": format!("{err:#}"),
+                    }
+                });
+                println!("{payload}");
+            } else {
+                eprintln!("Error: {err:#}");
+            }
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -687,6 +776,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Logs {
             level,
             subsystem,
+            since_seq,
             limit,
         } => {
             let resp = rpc_call(
@@ -694,13 +784,16 @@ async fn run(cli: Cli) -> Result<()> {
                 ControlRequest::QueryLogs {
                     min_level: level,
                     subsystem,
-                    after_seq: None,
+                    after_seq: since_seq,
                     limit,
                 },
             )
             .await?;
             print_response(&resp, json)
         }
+        Command::LogLevel { level } => cmd_log_level(level.as_deref(), &socket, json).await,
+        Command::Profile { action } => cmd_profile(action, &socket, json).await,
+        Command::ExportEnv => cmd_export_env(&socket, json).await,
         Command::Diagnostics { out } => {
             let resp = rpc_call(&socket, ControlRequest::ExportDiagnosticsBundle).await?;
             match resp {
@@ -1182,6 +1275,149 @@ async fn cmd_import_surge(
     Ok(())
 }
 
+async fn cmd_log_level(level: Option<&str>, socket: &Path, json: bool) -> Result<()> {
+    let resp = match level.map(str::trim).filter(|s| !s.is_empty()) {
+        None => rpc_call(socket, ControlRequest::GetDaemonSettings).await?,
+        Some(raw) if raw.eq_ignore_ascii_case("follow-profile") => {
+            rpc_call(
+                socket,
+                ControlRequest::UpdateDaemonSettings(DaemonSettingsPatch {
+                    clear_log_level_override: true,
+                    ..DaemonSettingsPatch::default()
+                }),
+            )
+            .await?
+        }
+        Some(raw) => {
+            let parsed = LogLevel::parse(raw).ok_or_else(|| {
+                anyhow!(
+                    "invalid log level '{raw}' (expected error, warn, info, debug, trace, or follow-profile)"
+                )
+            })?;
+            rpc_call(
+                socket,
+                ControlRequest::UpdateDaemonSettings(DaemonSettingsPatch {
+                    log_level_override: Some(parsed),
+                    ..DaemonSettingsPatch::default()
+                }),
+            )
+            .await?
+        }
+    };
+    if json {
+        return print_response(&resp, true);
+    }
+    match resp {
+        ControlResponse::DaemonSettings(s) => {
+            let source = match s.log_level_override {
+                Some(_) => "override",
+                None => "follow-profile",
+            };
+            println!(
+                "log_level={} (source={source})",
+                s.effective_log_level.as_str()
+            );
+            Ok(())
+        }
+        other => print_response(&other, false),
+    }
+}
+
+async fn cmd_profile(action: ProfileCommand, socket: &Path, json: bool) -> Result<()> {
+    match action {
+        ProfileCommand::List => {
+            let resp = rpc_call(socket, ControlRequest::ListProfiles).await?;
+            print_response(&resp, json)
+        }
+        ProfileCommand::Dir => {
+            let resp = rpc_call(socket, ControlRequest::GetDaemonSettings).await?;
+            if json {
+                return print_response(&resp, true);
+            }
+            if let ControlResponse::DaemonSettings(s) = resp {
+                println!("{}", s.profile_dir);
+                Ok(())
+            } else {
+                print_response(&resp, false)
+            }
+        }
+        ProfileCommand::SetDir { path } => {
+            let resp = rpc_call(
+                socket,
+                ControlRequest::UpdateDaemonSettings(DaemonSettingsPatch {
+                    profile_dir: Some(path.display().to_string()),
+                    ..DaemonSettingsPatch::default()
+                }),
+            )
+            .await?;
+            print_response(&resp, json)
+        }
+        ProfileCommand::Create { name } => {
+            let resp = rpc_call(socket, ControlRequest::CreateProfile { name }).await?;
+            print_response(&resp, json)
+        }
+        ProfileCommand::InstallUrl {
+            url,
+            name,
+            activate,
+        } => {
+            let resp = rpc_call(
+                socket,
+                ControlRequest::InstallProfileFromUrl {
+                    url,
+                    name,
+                    activate,
+                },
+            )
+            .await?;
+            print_response(&resp, json)
+        }
+        ProfileCommand::Switch { name } => {
+            let resp = rpc_call(socket, ControlRequest::SwitchProfile { name }).await?;
+            print_response(&resp, json)
+        }
+        ProfileCommand::Delete { name } => {
+            let resp = rpc_call(socket, ControlRequest::DeleteProfile { name }).await?;
+            print_response(&resp, json)
+        }
+    }
+}
+
+async fn cmd_export_env(socket: &Path, json: bool) -> Result<()> {
+    let overview = match rpc_call(socket, ControlRequest::GetOverview).await? {
+        ControlResponse::Overview(ov) => ov,
+        other => bail!("unexpected response: {other:?}"),
+    };
+    let http = overview
+        .http_listen
+        .as_deref()
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1:6152");
+    let socks5 = overview
+        .socks5_listen
+        .as_deref()
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1:6153");
+    let command = format!(
+        "export https_proxy=http://{http} http_proxy=http://{http} all_proxy=socks5://{socks5}"
+    );
+    if json {
+        let payload = serde_json::json!({
+            "http_listen": http,
+            "socks5_listen": socks5,
+            "command": command,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("{command}");
+    }
+    Ok(())
+}
+
 async fn cmd_mode(
     mode: Option<OutboundModeArg>,
     policy: Option<String>,
@@ -1307,6 +1543,23 @@ async fn cmd_rule(action: RuleCommand, socket: &Path, json: bool) -> Result<()> 
             process,
             in_port,
         } => ControlRequest::ExplainRule {
+            host,
+            port,
+            protocol: if udp {
+                TransportProtocol::Udp
+            } else {
+                TransportProtocol::Tcp
+            },
+            process_name: process,
+            inbound_port: in_port,
+        },
+        RuleCommand::Match {
+            host,
+            port,
+            udp,
+            process,
+            in_port,
+        } => ControlRequest::DryRunRule {
             host,
             port,
             protocol: if udp {
@@ -2414,6 +2667,18 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
         }
         ControlResponse::DiagnosticsBundle(bundle) => {
             println!("{}", serde_json::to_string_pretty(bundle)?);
+        }
+        ControlResponse::DaemonSettings(s) => {
+            println!(
+                "profile_dir={} | active_profile={} | auto_reload={} | log_level={} (override={:?}) | geoip_url={} | geoip_installed={}",
+                s.profile_dir,
+                s.active_profile,
+                s.auto_reload_profile,
+                s.effective_log_level.as_str(),
+                s.log_level_override,
+                velum_control::redact_url_token(&s.effective_geoip_url),
+                s.geoip_installed,
+            );
         }
         ControlResponse::Error { code, message } => {
             bail!("daemon error ({code:?}): {message}")

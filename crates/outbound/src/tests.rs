@@ -2046,3 +2046,47 @@ fn model_check_ss2022_session_replay_tracker_four_session_lru_rollover() {
     assert_eq!(transitions, 2_801 * 15);
     assert_eq!(fifth_session_evictions, 2_401 * 3);
 }
+
+#[tokio::test]
+async fn direct_udp_datagram_reuses_recv_buffer_and_fast_paths_lock_free_snapshot() {
+    use velum_core_types::ProxyDatagram as _;
+
+    let (echo_addr, echo_task) = spawn_udp_echo_server().await;
+    let direct = DirectOutbound::new("DIRECT", None, IpVersionPref::Dual, None);
+    let dgram = Arc::new(direct.create_udp_datagram_for_test());
+    let target = TargetAddr::from_socket_addr(echo_addr);
+
+    // Start `recv()` before any socket slot exists to verify `socket_added` wakes it once the
+    // first `send()` populates the `ArcSwap` snapshot.
+    let recv_dgram = Arc::clone(&dgram);
+    let first_recv = tokio::spawn(async move { recv_dgram.recv().await });
+    tokio::task::yield_now().await;
+
+    dgram
+        .send(&target, PacketBuf::from_payload(b"pkt-0"))
+        .await
+        .expect("initial UDP send");
+    let (from, pkt) = tokio::time::timeout(Duration::from_secs(2), first_recv)
+        .await
+        .expect("recv timeout")
+        .expect("join")
+        .expect("recv ok");
+    assert_eq!(from, target);
+    assert_eq!(pkt.payload(), b"pkt-0");
+
+    // Exercise 64 steady-state packets on the lock-free single-socket fast path + reusable buffer.
+    for i in 1u32..=64 {
+        let body = format!("burst-payload-{i:04}");
+        dgram
+            .send(&target, PacketBuf::from_payload(body.as_bytes()))
+            .await
+            .expect("burst send");
+        let (_, echoed) = tokio::time::timeout(Duration::from_secs(2), dgram.recv())
+            .await
+            .expect("burst recv timeout")
+            .expect("burst recv ok");
+        assert_eq!(echoed.payload(), body.as_bytes());
+    }
+
+    echo_task.abort();
+}

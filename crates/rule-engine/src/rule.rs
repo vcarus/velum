@@ -6,7 +6,10 @@ use std::sync::Arc;
 use velum_core_types::{SessionMeta, TargetHost};
 
 use crate::trie::trim_domain;
-use crate::{DomainSetMatcher, GeoAsnLookup, IpCidrNet, PortSpec, ProtocolPredicate, RuleAction};
+use crate::{
+    DomainSetMatcher, GeoAsnLookup, IpCidrNet, PortSpec, ProtocolPredicate, RuleAction,
+    RuleSetAccelerator,
+};
 
 /// Predicate evaluated by a rule or logical combinator.
 #[derive(Debug, Clone)]
@@ -89,12 +92,33 @@ pub enum CompiledRuleKind {
         rules: Vec<RuleSetEntry>,
         /// When `true`, overrides all IP/GeoIP/ASN entries inside the rule set to `no-resolve`.
         force_no_resolve: bool,
+        /// Precompiled domain-trie and disjoint CIDR-interval accelerator for `rules`.
+        accelerator: Arc<RuleSetAccelerator>,
     },
     /// Catch-all `FINAL` rule, optionally fast-tracking Tier-2 DNS transport failures.
     Final {
         /// Surge `dns-failed` modifier: immediately take `FINAL` when Tier-2 DNS transport fails.
         dns_failed: bool,
     },
+}
+
+impl CompiledRuleKind {
+    /// Builds a [`CompiledRuleKind::RuleSet`] together with its order-preserving
+    /// [`RuleSetAccelerator`] (V005).
+    #[must_use]
+    pub fn rule_set(
+        name: impl Into<Arc<str>>,
+        rules: Vec<RuleSetEntry>,
+        force_no_resolve: bool,
+    ) -> Self {
+        let accelerator = Arc::new(RuleSetAccelerator::compile(&rules));
+        Self::RuleSet {
+            name: name.into(),
+            rules,
+            force_no_resolve,
+            accelerator,
+        }
+    }
 }
 
 /// One compiled top-level rule in Surge top-to-bottom evaluation order.

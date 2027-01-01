@@ -274,6 +274,9 @@ fn compile_general_section(
             "udp-policy-not-supported-behaviour" => {
                 general.udp_policy_not_supported_behaviour = parse_udp_unsupported(val, line_no)?;
             }
+            "loglevel" => {
+                general.loglevel = non_empty_opt(val);
+            }
             "geoip-maxmind-url" => {
                 general.geoip_maxmind_url = non_empty_opt(val);
             }
@@ -490,6 +493,7 @@ fn parse_bauta_proxy(
         datapath: BautaDatapath::Auto,
         ip_version: IpVersionPref::Dual,
         block_quic: ProxyBlockQuic::Adaptive,
+        interface: None,
         underlying_proxy: None,
     };
 
@@ -543,8 +547,9 @@ fn parse_bauta_proxy(
             }
             "ip-version" => cfg.ip_version = parse_ip_version(&val, line_no)?,
             "block-quic" => cfg.block_quic = parse_proxy_block_quic(&val, line_no)?,
+            "interface" => cfg.interface = non_empty_opt(&val),
             "underlying-proxy" => cfg.underlying_proxy = non_empty_opt(&val),
-            "tfo" | "fast-open" | "mptcp" | "tos" | "test-url" | "test-timeout" | "interface" => {}
+            "tfo" | "fast-open" | "mptcp" | "tos" | "test-url" | "test-timeout" => {}
             _ => {
                 warnings.push(ProfileWarning::new(
                     Some(line_no),
@@ -606,8 +611,10 @@ fn parse_masque_proxy(
         ml_dsa_cert_fingerprint_sha256: None,
         ml_dsa_algorithm: None,
         ech_config: None,
+        datapath: BautaDatapath::Auto,
         ip_version: IpVersionPref::Dual,
         block_quic: ProxyBlockQuic::Adaptive,
+        interface: None,
         underlying_proxy: None,
     };
 
@@ -640,10 +647,14 @@ fn parse_masque_proxy(
             }
             "ml-dsa-algorithm" => cfg.ml_dsa_algorithm = Some(parse_ml_dsa_alg(&val, line_no)?),
             "ech-config" => cfg.ech_config = non_empty_opt(&val),
+            "datapath" => {
+                cfg.datapath = parse_bauta_datapath(&val, line_no)?;
+            }
             "ip-version" => cfg.ip_version = parse_ip_version(&val, line_no)?,
             "block-quic" => cfg.block_quic = parse_proxy_block_quic(&val, line_no)?,
+            "interface" => cfg.interface = non_empty_opt(&val),
             "underlying-proxy" => cfg.underlying_proxy = non_empty_opt(&val),
-            "tfo" | "fast-open" | "mptcp" | "tos" | "test-url" | "test-timeout" | "interface" => {}
+            "tfo" | "fast-open" | "mptcp" | "tos" | "test-url" | "test-timeout" => {}
             _ => {
                 warnings.push(ProfileWarning::new(
                     Some(line_no),
@@ -687,6 +698,7 @@ fn parse_ss_proxy(
     let mut eih: Vec<Zeroizing<String>> = Vec::new();
     let mut ip_version = IpVersionPref::Dual;
     let mut block_quic = ProxyBlockQuic::Adaptive;
+    let mut interface = None;
     let mut underlying_proxy = None;
 
     for token in &tokens[3..] {
@@ -748,6 +760,7 @@ fn parse_ss_proxy(
             }
             "ip-version" => ip_version = parse_ip_version(&val, line_no)?,
             "block-quic" => block_quic = parse_proxy_block_quic(&val, line_no)?,
+            "interface" => interface = non_empty_opt(&val),
             "underlying-proxy" => underlying_proxy = non_empty_opt(&val),
             // Out-of-scope obfs and ShadowTLS transports cannot run as plain Shadowsocks (V001).
             "obfs" | "obfs-host" | "obfs-uri"
@@ -779,7 +792,7 @@ fn parse_ss_proxy(
                 return Ok(None);
             }
             "obfs" | "obfs-host" | "obfs-uri" | "tfo" | "fast-open" | "mptcp" | "tos"
-            | "test-url" | "test-timeout" | "interface" => {}
+            | "test-url" | "test-timeout" => {}
             _ => {
                 warnings.push(ProfileWarning::new(
                     Some(line_no),
@@ -815,6 +828,7 @@ fn parse_ss_proxy(
         eih,
         ip_version,
         block_quic,
+        interface,
         underlying_proxy,
     }))
 }

@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::trace;
 use velum_core_types::{BoxFuture, PacketBuf, ProxyDatagram, TargetAddr, TunDevice};
 
@@ -24,7 +24,8 @@ use crate::wire::{
 
 const OUTBOUND_CHANNEL_CAP: usize = 4096;
 const TUN_BATCH_MAX: usize = 64;
-const TIMER_TICK_INTERVAL: Duration = Duration::from_millis(50);
+const MIN_TIMER_SLEEP_FLOOR: Duration = Duration::from_millis(10);
+const UDP_TIMER_MIN_QUANTUM: Duration = Duration::from_millis(250);
 
 /// Configuration parameters for [`NetstackEngine`].
 #[derive(Debug, Clone)]
@@ -158,6 +159,7 @@ pub struct NetstackEngine {
     config: NetstackConfig,
     dispatcher: Arc<dyn TunFlowDispatcher>,
     outbound_tx: mpsc::Sender<PacketBuf>,
+    timer_notify: Arc<Notify>,
     udp_nat: Arc<UdpNatTable>,
     tcp_stack: Arc<VirtualTcpStack>,
 }
@@ -171,12 +173,22 @@ impl NetstackEngine {
         dispatcher: Arc<dyn TunFlowDispatcher>,
     ) -> (Self, mpsc::Receiver<PacketBuf>) {
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAP);
-        let udp_nat = Arc::new(UdpNatTable::new(config.clone(), outbound_tx.clone()));
-        let tcp_stack = Arc::new(VirtualTcpStack::new(config.clone(), outbound_tx.clone()));
+        let timer_notify = Arc::new(Notify::new());
+        let udp_nat = Arc::new(UdpNatTable::new(
+            config.clone(),
+            outbound_tx.clone(),
+            Arc::clone(&timer_notify),
+        ));
+        let tcp_stack = Arc::new(VirtualTcpStack::new(
+            config.clone(),
+            outbound_tx.clone(),
+            Arc::clone(&timer_notify),
+        ));
         let engine = Self {
             config,
             dispatcher,
             outbound_tx,
+            timer_notify,
             udp_nat,
             tcp_stack,
         };
@@ -306,6 +318,29 @@ impl NetstackEngine {
         self.udp_nat.evict_idle(now);
     }
 
+    /// Computes the delay until the earliest armed TCP RTO/persist/`TIME_WAIT` or UDP NAT idle
+    /// expiry timer relative to `now`, returning `None` when no timer is active so `run_tun_pump`
+    /// sleeps with zero idle wakeups (V005).
+    #[must_use]
+    pub fn next_timer_delay(&self, now: Instant) -> Option<Duration> {
+        let tcp_delay = self
+            .tcp_stack
+            .next_timer_deadline()
+            .map(|dl| dl.saturating_duration_since(now));
+        let udp_delay = self.udp_nat.next_expiry_deadline().map(|dl| {
+            let min_quantum = UDP_TIMER_MIN_QUANTUM.min(self.config.udp_idle_timeout);
+            dl.saturating_duration_since(now)
+                .max(min_quantum)
+                .min(self.config.udp_idle_timeout)
+        });
+        match (tcp_delay, udp_delay) {
+            (Some(t), Some(u)) => Some(t.min(u)),
+            (Some(t), None) => Some(t),
+            (None, Some(u)) => Some(u),
+            (None, None) => None,
+        }
+    }
+
     /// Runs the async `utun` packet pump driving `tun` batch recv/send and periodic TCP/UDP timers
     /// until `shutdown` signals `true` or `tun` returns a fatal I/O error.
     pub async fn run_tun_pump(
@@ -378,19 +413,39 @@ impl NetstackEngine {
             }
         });
 
-        let mut ticker = tokio::time::interval(TIMER_TICK_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let timer_engine = Arc::clone(&self);
         let timer_loop = async move {
             loop {
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            break;
+                // Enable the waiter before inspecting table deadlines so any concurrent timer
+                // arming on TX, FIN, SYN-ACK, or new UDP NAT insert cannot miss waking this loop.
+                let notified = timer_engine.timer_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                match timer_engine.next_timer_delay(Instant::now()) {
+                    Some(delay) => {
+                        let sleep_dur = delay.max(MIN_TIMER_SLEEP_FLOOR);
+                        tokio::select! {
+                            _ = shutdown.changed() => {
+                                if *shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            () = &mut notified => {}
+                            () = tokio::time::sleep(sleep_dur) => {
+                                timer_engine.tick(Instant::now());
+                            }
                         }
                     }
-                    _ = ticker.tick() => {
-                        timer_engine.tick(Instant::now());
+                    None => {
+                        tokio::select! {
+                            _ = shutdown.changed() => {
+                                if *shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            () = &mut notified => {}
+                        }
                     }
                 }
             }

@@ -491,7 +491,14 @@ public struct EditProxySheet: View {
     @State private var fecRateMbps: String
     @State private var ssCipher: ShadowsocksCipher
     @State private var udpRelay: Bool
+    @State private var networkInterface: String
     @State private var underlyingProxy: String
+    @State private var showShareLinkSheet: Bool = false
+    @State private var shareLinkInput: String = ""
+    @State private var shareLinkError: String? = nil
+    @State private var testingLatency: Bool = false
+    @State private var latencyStatusText: String? = nil
+    @State private var latencyIsError: Bool = false
 
     public init(store: VelumStore, existing: ProxyView?, isPresented: Binding<Bool>) {
         self.store = store
@@ -510,6 +517,7 @@ public struct EditProxySheet: View {
         self._fecRateMbps = State(initialValue: existing?.fecRateMbps.map(String.init) ?? "")
         self._ssCipher = State(initialValue: existing?.cipher ?? .blake3_2022Aes256Gcm)
         self._udpRelay = State(initialValue: existing?.udpRelay ?? true)
+        self._networkInterface = State(initialValue: existing?.interface ?? "")
         self._underlyingProxy = State(initialValue: existing?.underlyingProxy ?? "")
     }
 
@@ -519,6 +527,14 @@ public struct EditProxySheet: View {
                 Text(existing == nil ? "Add Proxy" : "Edit Proxy: \(existing?.name ?? "")")
                     .font(.title3.weight(.semibold))
                 Spacer()
+                Menu("Share Link") {
+                    Button("Import...") {
+                        shareLinkInput = ""
+                        shareLinkError = nil
+                        showShareLinkSheet = true
+                    }
+                }
+                .controlSize(.small)
                 Picker("Protocol", selection: $protocolKind) {
                     Text("Bauta").tag("bauta")
                     Text("MASQUE").tag("masque")
@@ -553,7 +569,13 @@ public struct EditProxySheet: View {
                     labeledField("Name", text: $name)
                     labeledField("Server Host", text: $host)
                     labeledField("Port", text: $port)
+
+                    Text("Egress Control")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
                     labeledField("Underlying Proxy", text: $underlyingProxy)
+                    labeledField("Network Interface", placeholder: "e.g. en0", text: $networkInterface)
 
                     if protocolKind == "ss" {
                         VStack(alignment: .leading, spacing: 4) {
@@ -615,27 +637,119 @@ public struct EditProxySheet: View {
 
             Divider()
 
-            HStack {
+            HStack(spacing: 10) {
+                Button("Test Current Settings...") {
+                    testCurrentSettings()
+                }
+                .buttonStyle(.bordered)
+                .disabled(
+                    testingLatency
+                        || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+
+                if testingLatency {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if let latencyStatusText {
+                    Text(latencyStatusText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(latencyIsError ? .red : .green)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer()
                 Button("Cancel") { isPresented = false }
                     .buttonStyle(.bordered)
-                Spacer()
-                Button("Save Proxy") { saveProxy() }
+                Button("Done") { saveProxy() }
                     .buttonStyle(.borderedProminent)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(20)
         #if os(macOS)
-        .frame(minWidth: 580)
+        .frame(minWidth: 620)
+        #endif
+        .sheet(isPresented: $showShareLinkSheet) {
+            shareLinkImportSheet
+        }
+    }
+
+    private var shareLinkImportSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Import Share Link")
+                .font(.headline)
+            Text("Supports ss:// (SIP002 or legacy), https://, masque://, and bauta:// links.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("ss://... or https://...", text: $shareLinkInput)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+            if let shareLinkError {
+                Text(shareLinkError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { showShareLinkSheet = false }
+                    .buttonStyle(.bordered)
+                Button("Apply") { applyShareLink() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(shareLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        #if os(macOS)
+        .frame(minWidth: 440)
         #endif
     }
 
-    private func labeledField(_ label: String, text: Binding<String>) -> some View {
+    private func applyShareLink() {
+        do {
+            let parsed = try ProxyShareLinkParser.parse(shareLinkInput)
+            if let parsedName = parsed.name, !parsedName.isEmpty {
+                name = parsedName
+            }
+            host = parsed.host
+            port = String(parsed.port)
+            protocolKind = parsed.scheme
+            if parsed.scheme == "ss" {
+                if let parsedCipher = parsed.cipher {
+                    ssCipher = parsedCipher
+                }
+                if let parsedPass = parsed.password {
+                    password = parsedPass
+                }
+                udpRelay = true
+            } else {
+                if let parsedUser = parsed.username {
+                    username = parsedUser
+                }
+                if let parsedPass = parsed.password {
+                    password = parsedPass
+                }
+                if !isIpLiteral(parsed.host) {
+                    sni = parsed.host
+                }
+            }
+            shareLinkError = nil
+            showShareLinkSheet = false
+        } catch {
+            shareLinkError = error.localizedDescription
+        }
+    }
+
+    private func labeledField(
+        _ label: String,
+        placeholder: String? = nil,
+        text: Binding<String>
+    ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            TextField(label, text: text)
+            TextField(placeholder ?? label, text: text)
                 .textFieldStyle(.roundedBorder)
         }
     }
@@ -751,6 +865,11 @@ public struct EditProxySheet: View {
             }
         }
 
+        let trimmedInterface = networkInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedInterface.isEmpty {
+            parts.append("interface=\(formatSurgeValue(trimmedInterface))")
+        }
+
         let trimmedUnderlying = underlyingProxy.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedUnderlying.isEmpty {
             parts.append("underlying-proxy=\(formatSurgeValue(trimmedUnderlying))")
@@ -760,6 +879,104 @@ public struct EditProxySheet: View {
         Task {
             if await store.applyMutations([.upsertProxy(name: trimmedName, specRhs: spec)]) {
                 isPresented = false
+            }
+        }
+    }
+
+    private func buildSpecForTest() -> (String, String)? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidSurgeIdentifier(trimmedName),
+              !trimmedHost.isEmpty,
+              let parsedPort = UInt16(trimmedPort),
+              parsedPort > 0
+        else { return nil }
+
+        var parts = [protocolKind, formatSurgeValue(trimmedHost), String(parsedPort)]
+        if protocolKind == "ss" {
+            guard !password.isEmpty else { return nil }
+            parts.append("encrypt-method=\(ssCipher.surgeMethodName)")
+            parts.append("password=\(formatSurgeValue(password))")
+            parts.append("udp-relay=\(udpRelay ? "true" : "false")")
+        } else {
+            let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedUser.isEmpty != !password.isEmpty { return nil }
+            if !trimmedUser.isEmpty {
+                parts.append("username=\(formatSurgeValue(trimmedUser))")
+                parts.append("password=\(formatSurgeValue(password))")
+            }
+            let trimmedSni = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedSni.isEmpty { parts.append("sni=\(formatSurgeValue(trimmedSni))") }
+            let trimmedCertPin = certPin.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedCertPin.isEmpty {
+                parts.append("server-cert-fingerprint-sha256=\(formatSurgeValue(trimmedCertPin))")
+            }
+            let trimmedMlDsaPin = mlDsaPin.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedMlDsaPin.isEmpty {
+                parts.append("ml-dsa-cert-fingerprint-sha256=\(formatSurgeValue(trimmedMlDsaPin))")
+            }
+            if !mlDsaAlgorithm.isEmpty {
+                parts.append("ml-dsa-algorithm=\(mlDsaAlgorithm)")
+            }
+            if protocolKind == "bauta" {
+                let trimmedEch = echConfig.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedObf = obfuscationKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedEch.isEmpty { parts.append("ech-config=\(formatSurgeValue(trimmedEch))") }
+                if !trimmedObf.isEmpty { parts.append("obfuscation-key=\(formatSurgeValue(trimmedObf))") }
+                if fec { parts.append("fec=true") }
+            }
+        }
+        let trimmedInterface = networkInterface.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedInterface.isEmpty {
+            parts.append("interface=\(formatSurgeValue(trimmedInterface))")
+        }
+        let trimmedUnderlying = underlyingProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedUnderlying.isEmpty {
+            parts.append("underlying-proxy=\(formatSurgeValue(trimmedUnderlying))")
+        }
+        return (trimmedName, parts.joined(separator: ", "))
+    }
+
+    private func testCurrentSettings() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+        testingLatency = true
+        latencyStatusText = nil
+        latencyIsError = false
+        Task {
+            defer { testingLatency = false }
+            let isExisting = existing?.name == trimmedName
+            if !isExisting {
+                guard let (policyName, spec) = buildSpecForTest() else {
+                    latencyStatusText = "Complete required fields before testing"
+                    latencyIsError = true
+                    return
+                }
+                let saved = await store.applyMutations([
+                    .upsertProxy(name: policyName, specRhs: spec)
+                ])
+                guard saved else {
+                    latencyStatusText = store.lastError ?? "Failed to apply settings"
+                    latencyIsError = true
+                    return
+                }
+            }
+            let results = await store.testPolicyLatency(policy: trimmedName, udp: false)
+            if let first = results.first {
+                if let rtt = first.tcpRttMs {
+                    latencyStatusText = "\(rtt) ms"
+                    latencyIsError = false
+                } else if let err = first.error {
+                    latencyStatusText = err
+                    latencyIsError = true
+                } else {
+                    latencyStatusText = "No response"
+                    latencyIsError = true
+                }
+            } else {
+                latencyStatusText = store.lastError ?? "Probe failed"
+                latencyIsError = true
             }
         }
     }

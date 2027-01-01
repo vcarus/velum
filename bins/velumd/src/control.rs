@@ -15,10 +15,10 @@ use velum_config_surge::{
 };
 use velum_control::{
     ConfigDiffOverlayItem, ConfigDiffReport, ConfigMutation, ConnectionFilter, ConnectionSnapshot,
-    ControlErrorCode, ControlHandler, ControlRequest, ControlResponse, DiagnosticsBundle,
-    DryRunRuleResult, FakeIpEntry, GroupMemberStatus, HttpProbeReport, LatencyProbeResult,
-    LockdownState, LogLevel, OutboundMode, OverviewSnapshot, PoliciesSnapshot, PolicyCard,
-    ProfileInfo, ProfileView, ProxyGroupCard, RuleExplainReport, RuleExplainStepView,
+    ControlErrorCode, ControlHandler, ControlRequest, ControlResponse, DaemonSettingsPatch,
+    DiagnosticsBundle, DryRunRuleResult, FakeIpEntry, GroupMemberStatus, HttpProbeReport,
+    LatencyProbeResult, LockdownState, LogLevel, OutboundMode, OverviewSnapshot, PoliciesSnapshot,
+    PolicyCard, ProfileInfo, ProfileView, ProxyGroupCard, RuleExplainReport, RuleExplainStepView,
     RuleHitStatView, SurgeImportPreview, TelegramLinksResponse, TrafficTotals,
     apply_config_mutations, redact_url_token,
 };
@@ -26,16 +26,16 @@ use velum_core_types::{
     BoxFuture, DnsResolver, DnsTier, DomainSource, InboundSource, SessionMeta, TargetAddr,
     TargetHost, TransportProtocol,
 };
-use velum_fetch::{ParsedUrl, RefreshOutcome};
+use velum_fetch::{FetchOutcome, ParsedUrl, RefreshOutcome};
 use velum_inbound::FlowSnapshot;
 use velum_policy_group::{GroupKind, ProbeTarget, probe_tcp_http, probe_udp_dns_domain};
 use velum_rule_engine::{Phase1Result, RuleAction};
 
 use crate::dns_builder::run_dns_probe;
 use crate::engine::{
-    CaptiveBypassError, DEFAULT_PROBE_HTTP_URL, DEFAULT_PROBE_UDP_TARGET, DaemonState,
-    atomic_write_private_file, parse_udp_probe_spec, validate_profile_text_with_modules,
-    validated_default_utun_mtu,
+    BUILTIN_DEFAULT_PROFILE, CaptiveBypassError, DEFAULT_PROBE_HTTP_URL, DEFAULT_PROBE_UDP_TARGET,
+    DaemonState, atomic_write_private_file, materialize_default_profile_if_needed,
+    parse_udp_probe_spec, validate_profile_text_with_modules, validated_default_utun_mtu,
 };
 use crate::modules::{
     ModuleRecord, build_module_views, derive_module_id, is_safe_module_id, load_module_registry,
@@ -43,6 +43,7 @@ use crate::modules::{
     write_module_file,
 };
 use crate::resources::{cache_key_for, is_http_url};
+use crate::settings::save_daemon_settings;
 use crate::tun_bridge::EnhancedModeError;
 
 /// Default Fake-TLS cover domain used when regenerating an `ee` secret without an explicit
@@ -259,6 +260,22 @@ impl DaemonControlHandler {
                     external_resources: resources,
                     recent_logs,
                 })
+            }
+            ControlRequest::GetDaemonSettings => {
+                ControlResponse::DaemonSettings(self.state.daemon_settings_view())
+            }
+            ControlRequest::UpdateDaemonSettings(patch) => {
+                self.handle_update_daemon_settings(patch).await
+            }
+            ControlRequest::CreateProfile { name } => self.handle_create_profile(&name),
+            ControlRequest::DeleteProfile { name } => self.handle_delete_profile(&name),
+            ControlRequest::InstallProfileFromUrl {
+                url,
+                name,
+                activate,
+            } => {
+                self.handle_install_profile_from_url(&url, name.as_deref(), activate)
+                    .await
             }
         }
     }
@@ -785,7 +802,8 @@ impl DaemonControlHandler {
             .unwrap_or_else(|p| p.into_inner())
             .name
             .clone();
-        let entries = match std::fs::read_dir(&self.state.profile_dir) {
+        let profile_dir = self.state.current_profile_dir();
+        let entries = match std::fs::read_dir(&profile_dir) {
             Ok(rd) => rd,
             Err(err) => {
                 return error_resp(
@@ -828,7 +846,10 @@ impl DaemonControlHandler {
             );
         }
         let _reload_guard = self.state.reload_lock.lock().await;
-        let target_path = self.state.profile_dir.join(format!("{name}.conf"));
+        let target_path = self
+            .state
+            .current_profile_dir()
+            .join(format!("{name}.conf"));
         let raw = match tokio::fs::read_to_string(&target_path).await {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -854,7 +875,10 @@ impl DaemonControlHandler {
             .apply_profile_locked(name.to_owned(), target_path, raw)
             .await
         {
-            Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
+            Ok(compiled) => {
+                self.persist_active_profile_name(name);
+                ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled))
+            }
             Err(err) => {
                 *self
                     .state
@@ -883,11 +907,10 @@ impl DaemonControlHandler {
         // Run full CST + semantic + proxy chain + group DAG + rule validation BEFORE acquiring
         // `reload_lock` or overwriting the on-disk `.conf` so invalid edits never stall or corrupt
         // the saved profile (V001).
-        if let Err(err) = validate_profile_text_with_modules(
-            &content,
-            &self.state.profile_dir,
-            &self.state.state_dir,
-        ) {
+        let cur_profile_dir = self.state.current_profile_dir();
+        if let Err(err) =
+            validate_profile_text_with_modules(&content, &cur_profile_dir, &self.state.state_dir)
+        {
             return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
         }
         let _reload_guard = self.state.reload_lock.lock().await;
@@ -963,11 +986,10 @@ impl DaemonControlHandler {
             return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
         }
         let serialized = working_doc.to_string();
-        if let Err(err) = validate_profile_text_with_modules(
-            &serialized,
-            &self.state.profile_dir,
-            &self.state.state_dir,
-        ) {
+        let cur_profile_dir = self.state.current_profile_dir();
+        if let Err(err) =
+            validate_profile_text_with_modules(&serialized, &cur_profile_dir, &self.state.state_dir)
+        {
             return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
         }
         if let Err(err) = backup_profile_prev(&path) {
@@ -1111,8 +1133,8 @@ impl DaemonControlHandler {
 
         let updated_modules = {
             let _mod_guard = self.state.module_lock.lock().await;
-            if let Err(err) = write_module_file(&self.state.profile_dir, &derived_id, &raw_content)
-            {
+            let cur_profile_dir = self.state.current_profile_dir();
+            if let Err(err) = write_module_file(&cur_profile_dir, &derived_id, &raw_content) {
                 return error_resp(ControlErrorCode::Internal, err.to_string());
             }
 
@@ -1178,7 +1200,8 @@ impl DaemonControlHandler {
                     format!("module '{id}' not found"),
                 );
             }
-            if let Err(err) = remove_module_file(&self.state.profile_dir, id) {
+            let cur_profile_dir = self.state.current_profile_dir();
+            if let Err(err) = remove_module_file(&cur_profile_dir, id) {
                 return error_resp(ControlErrorCode::Internal, err.to_string());
             }
             if let Err(err) = save_module_registry(&self.state.state_dir, &registry) {
@@ -1299,7 +1322,10 @@ impl DaemonControlHandler {
             Ok(pair) => pair,
             Err(err) => return error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
         };
-        let dest = self.state.profile_dir.join(format!("{profile_name}.conf"));
+        let dest = self
+            .state
+            .current_profile_dir()
+            .join(format!("{profile_name}.conf"));
         if let Err(err) = atomic_write_private_file(&dest, doc.to_string().as_bytes()) {
             return error_resp(ControlErrorCode::Internal, err.to_string());
         }
@@ -1830,9 +1856,10 @@ impl DaemonControlHandler {
             Ok(text) => text,
             Err(err) => return error_resp(ControlErrorCode::Internal, err.to_string()),
         };
+        let cur_profile_dir = self.state.current_profile_dir();
         if let Err(err) = validate_profile_text_with_modules(
             &prev_content,
-            &self.state.profile_dir,
+            &cur_profile_dir,
             &self.state.state_dir,
         ) {
             return error_resp(
@@ -1973,6 +2000,323 @@ impl DaemonControlHandler {
             alpn: outcome.alpn,
             error: outcome.error,
         })
+    }
+    fn persist_active_profile_name(&self, name: &str) {
+        let snapshot = {
+            let mut settings = self
+                .state
+                .daemon_settings
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            settings.active_profile_name = Some(name.to_owned());
+            settings.clone()
+        };
+        let _ = save_daemon_settings(&self.state.state_dir, &snapshot);
+    }
+
+    async fn handle_update_daemon_settings(&self, patch: DaemonSettingsPatch) -> ControlResponse {
+        let new_profile_dir = if let Some(ref raw_dir) = patch.profile_dir {
+            let trimmed = raw_dir.trim();
+            if trimmed.is_empty() {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    "profile_dir must not be empty".to_owned(),
+                );
+            }
+            let path = std::path::PathBuf::from(trimmed);
+            if !path.is_dir() {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    format!("profile directory '{}' does not exist", path.display()),
+                );
+            }
+            Some(path)
+        } else {
+            None
+        };
+
+        let mut switched_dir: Option<std::path::PathBuf> = None;
+        let updated_settings = {
+            let mut settings = self
+                .state
+                .daemon_settings
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(ref dir) = new_profile_dir {
+                settings.custom_profile_dir = Some(dir.clone());
+                switched_dir = Some(dir.clone());
+            }
+            if let Some(auto_reload) = patch.auto_reload_profile {
+                settings.auto_reload_profile = auto_reload;
+            }
+            if patch.clear_log_level_override {
+                settings.log_level_override = None;
+            } else if let Some(level) = patch.log_level_override {
+                settings.log_level_override = Some(level);
+            }
+            if let Some(raw_geoip) = patch.geoip_custom_url {
+                let trimmed = raw_geoip.trim();
+                settings.geoip_custom_url = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+            }
+            if let Some(weekly) = patch.auto_update_geoip_weekly {
+                settings.auto_update_geoip_weekly = weekly;
+            }
+            settings.clone()
+        };
+
+        if let Err(err) = save_daemon_settings(&self.state.state_dir, &updated_settings) {
+            return error_resp(
+                ControlErrorCode::Internal,
+                format!("failed to persist daemon-settings.json: {err}"),
+            );
+        }
+
+        // Apply log level change immediately without mutating any `.conf` file.
+        let active_profile = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .clone();
+        self.state.sync_log_level(&active_profile);
+
+        if let Some(next_dir) = switched_dir {
+            let _reload_guard = self.state.reload_lock.lock().await;
+            let prev_dir = self.state.current_profile_dir();
+            let candidate_path = next_dir.join("Default.conf");
+            let (resolved_path, resolved_name) =
+                match materialize_default_profile_if_needed(&candidate_path, &next_dir, false) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        return error_resp(
+                            ControlErrorCode::Internal,
+                            format!("failed to initialize profile folder: {err}"),
+                        );
+                    }
+                };
+            let raw = match tokio::fs::read_to_string(&resolved_path).await {
+                Ok(text) => text,
+                Err(err) => {
+                    return error_resp(
+                        ControlErrorCode::Internal,
+                        format!(
+                            "failed to read profile '{}': {err}",
+                            resolved_path.display()
+                        ),
+                    );
+                }
+            };
+            *self
+                .state
+                .profile_dir
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = next_dir.clone();
+            if let Err(err) = self
+                .state
+                .apply_profile_locked(resolved_name.clone(), resolved_path, raw)
+                .await
+            {
+                *self
+                    .state
+                    .profile_dir
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner()) = prev_dir;
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    velum_control::redact_secrets(&err.to_string()),
+                );
+            }
+            self.persist_active_profile_name(&resolved_name);
+        }
+
+        ControlResponse::DaemonSettings(self.state.daemon_settings_view())
+    }
+
+    fn handle_create_profile(&self, name: &str) -> ControlResponse {
+        let trimmed = name.trim().trim_end_matches(".conf");
+        if !is_safe_profile_name(trimmed) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid profile name '{name}'"),
+            );
+        }
+        let dest = self
+            .state
+            .current_profile_dir()
+            .join(format!("{trimmed}.conf"));
+        if dest.exists() {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("profile '{trimmed}' already exists"),
+            );
+        }
+        if let Err(err) = atomic_write_private_file(&dest, BUILTIN_DEFAULT_PROFILE.as_bytes()) {
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+        self.handle_list_profiles()
+    }
+
+    fn handle_delete_profile(&self, name: &str) -> ControlResponse {
+        let trimmed = name.trim().trim_end_matches(".conf");
+        if !is_safe_profile_name(trimmed) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid profile name '{name}'"),
+            );
+        }
+        let active_name = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .name
+            .clone();
+        if trimmed == active_name {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("cannot delete currently active profile '{trimmed}'"),
+            );
+        }
+        let dest = self
+            .state
+            .current_profile_dir()
+            .join(format!("{trimmed}.conf"));
+        if !dest.exists() {
+            return error_resp(
+                ControlErrorCode::NotFound,
+                format!("profile '{trimmed}' not found"),
+            );
+        }
+        if let Err(err) = std::fs::remove_file(&dest) {
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+        let _ = std::fs::remove_file(profile_prev_path(&dest));
+        self.handle_list_profiles()
+    }
+
+    async fn handle_install_profile_from_url(
+        &self,
+        url: &str,
+        explicit_name: Option<&str>,
+        activate: bool,
+    ) -> ControlResponse {
+        let trimmed_url = url.trim();
+        if !is_http_url(trimmed_url) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                "profile URL must use https:// (or loopback http:// in tests)".to_owned(),
+            );
+        }
+
+        let profile_name = match explicit_name
+            .map(str::trim)
+            .map(|s| s.trim_end_matches(".conf"))
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => explicit.to_owned(),
+            None => derive_profile_name_from_url(trimmed_url),
+        };
+        if !is_safe_profile_name(&profile_name) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid profile name '{profile_name}'"),
+            );
+        }
+
+        let active_profile = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .clone();
+        let dialer = self.state.make_failover_fetch_dialer(active_profile);
+        let raw_bytes = match self.state.fetcher.fetch(trimmed_url, None, &dialer).await {
+            Ok(FetchOutcome::Ok(res)) => res.body,
+            Ok(FetchOutcome::NotModified { .. }) => {
+                return error_resp(
+                    ControlErrorCode::Internal,
+                    "unexpected 304 Not Modified response".to_owned(),
+                );
+            }
+            Err(err) => {
+                return error_resp(
+                    ControlErrorCode::Internal,
+                    format!("failed to download profile: {err}"),
+                );
+            }
+        };
+        let fetched_text = match String::from_utf8(raw_bytes.to_vec()) {
+            Ok(text) => text,
+            Err(_) => {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    "downloaded profile is not valid UTF-8 text".to_owned(),
+                );
+            }
+        };
+
+        let cur_profile_dir = self.state.current_profile_dir();
+        let validated_text = if validate_profile_text_with_modules(
+            &fetched_text,
+            &cur_profile_dir,
+            &self.state.state_dir,
+        )
+        .is_ok()
+        {
+            fetched_text
+        } else {
+            match import_surge_profile_with_raw_toml(&fetched_text, &BTreeMap::new()) {
+                Ok((doc, _)) => {
+                    let converted = doc.to_string();
+                    if let Err(err) = validate_profile_text_with_modules(
+                        &converted,
+                        &cur_profile_dir,
+                        &self.state.state_dir,
+                    ) {
+                        return error_resp(
+                            ControlErrorCode::InvalidRequest,
+                            velum_control::redact_secrets(&err.to_string()),
+                        );
+                    }
+                    converted
+                }
+                Err(err) => {
+                    return error_resp(
+                        ControlErrorCode::InvalidRequest,
+                        velum_control::redact_secrets(&err.to_string()),
+                    );
+                }
+            }
+        };
+
+        let _reload_guard = self.state.reload_lock.lock().await;
+        let dest = self
+            .state
+            .current_profile_dir()
+            .join(format!("{profile_name}.conf"));
+        if let Err(err) = atomic_write_private_file(&dest, validated_text.as_bytes()) {
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+        if activate {
+            if let Err(err) = self
+                .state
+                .apply_profile_locked(profile_name.clone(), dest, validated_text)
+                .await
+            {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    velum_control::redact_secrets(&err.to_string()),
+                );
+            }
+            self.persist_active_profile_name(&profile_name);
+        }
+        self.handle_list_profiles()
     }
 }
 
@@ -2157,6 +2501,34 @@ fn f64_ms_to_u64(val: f64) -> Option<u64> {
     let rounded = val.round();
     // Safe integer formatting parse avoids `as` narrowing (`clippy::as_conversions = deny`).
     format!("{rounded:.0}").parse::<u64>().ok()
+}
+
+fn derive_profile_name_from_url(url: &str) -> String {
+    let last_segment = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".conf")
+        .trim();
+    let sanitized: String = last_segment
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = sanitized.trim_matches(|c| c == '.' || c == '-');
+    if cleaned.is_empty() || !is_safe_profile_name(cleaned) {
+        "imported".to_owned()
+    } else {
+        cleaned.chars().take(64).collect()
+    }
 }
 
 fn is_safe_profile_name(name: &str) -> bool {

@@ -4,7 +4,8 @@
 //! that has no safe `std` or `rustix` equivalent, documents its memory-safety invariant, and
 //! exposes a safe Rust interface to the rest of `velum-platform-apple`.
 
-use std::ffi::{CStr, c_void};
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_void};
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -279,7 +280,7 @@ fn parse_default_route_ifindex(buf: &[u8]) -> Option<u32> {
     None
 }
 
-fn ifindex_to_name(index: u32) -> Option<String> {
+pub(crate) fn ifindex_to_name(index: u32) -> Option<String> {
     let mut name_buf: [libc::c_char; libc::IFNAMSIZ] = [0; libc::IFNAMSIZ];
     // SAFETY: `name_buf` has `IFNAMSIZ` bytes as required by POSIX `if_indextoname`.
     let ptr = unsafe { libc::if_indextoname(index, name_buf.as_mut_ptr()) };
@@ -289,6 +290,206 @@ fn ifindex_to_name(index: u32) -> Option<String> {
     // SAFETY: Non-null return guarantees `name_buf` contains a NUL-terminated ASCII interface name.
     let cstr = unsafe { CStr::from_ptr(name_buf.as_ptr()) };
     cstr.to_str().ok().map(str::to_owned)
+}
+
+/// Resolves a BSD interface name (such as `"en0"` or `"bridge101"`) to its non-zero kernel
+/// interface index via POSIX `if_nametoindex`.
+pub(crate) fn nametoindex(name: &str) -> Option<NonZeroU32> {
+    let c_name = CString::new(name).ok()?;
+    // SAFETY: `c_name.as_ptr()` points to a valid NUL-terminated C string.
+    let raw_idx = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+    NonZeroU32::new(raw_idx)
+}
+
+/// Decodes a Darwin BSD routing `RTA_NETMASK` sockaddr slice into a contiguous CIDR prefix length,
+/// handling BSD radix-tree trailing-zero truncation (`sa_len` of `0`, `5`, `6`, `7`, `8` for IPv4
+/// and `9..=24` for IPv6, V005).
+pub(crate) fn parse_darwin_route_netmask_prefix_len(sa_slice: &[u8], is_ipv6: bool) -> Option<u8> {
+    if sa_slice.is_empty() || sa_slice[0] == 0 {
+        return Some(0);
+    }
+    let declared_len = usize::from(sa_slice[0]).min(sa_slice.len());
+    if is_ipv6 {
+        let mut octets = [0u8; 16];
+        if declared_len > 8 {
+            let copy_len = (declared_len - 8).min(16);
+            octets[..copy_len].copy_from_slice(&sa_slice[8..8 + copy_len]);
+        }
+        let mask = u128::from_be_bytes(octets);
+        if mask.leading_ones() + mask.trailing_zeros() != 128 {
+            return None;
+        }
+        u8::try_from(mask.leading_ones()).ok()
+    } else {
+        let mut octets = [0u8; 4];
+        if declared_len > 4 {
+            let copy_len = (declared_len - 4).min(4);
+            octets[..copy_len].copy_from_slice(&sa_slice[4..4 + copy_len]);
+        }
+        let mask = u32::from_be_bytes(octets);
+        if mask.leading_ones() + mask.trailing_zeros() != 32 {
+            return None;
+        }
+        u8::try_from(mask.leading_ones()).ok()
+    }
+}
+
+/// Walks a Darwin `NET_RT_DUMP` routing-table snapshot buffer with bounds-checked slicing,
+/// returning `(if_index, dst_ip, prefix_len)` tuples for active non-default IPv4/IPv6 routes
+/// (`prefix_len >= 8` for IPv4, `>= 16` for IPv6, V005).
+pub(crate) fn parse_routed_subnets_from_dump(buf: &[u8]) -> Vec<(NonZeroU32, IpAddr, u8)> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + DARWIN_RT_MSGHDR_LEN <= buf.len() {
+        let msg_len = usize::from(u16::from_ne_bytes([buf[off], buf[off + 1]]));
+        if msg_len < DARWIN_RT_MSGHDR_LEN || off + msg_len > buf.len() {
+            break;
+        }
+        let rec = &buf[off..off + msg_len];
+        let rtm_index = u16::from_ne_bytes([rec[4], rec[5]]);
+        let rtm_flags = i32::from_ne_bytes([rec[8], rec[9], rec[10], rec[11]]);
+        let rtm_addrs = i32::from_ne_bytes([rec[12], rec[13], rec[14], rec[15]]);
+
+        if let Some(index) = NonZeroU32::new(u32::from(rtm_index))
+            && (rtm_flags & libc::RTF_UP) != 0
+            && (rtm_flags & (libc::RTF_WASCLONED | libc::RTF_LLINFO)) == 0
+            && (rtm_addrs & RTA_DST) != 0
+        {
+            let mut sa_off = DARWIN_RT_MSGHDR_LEN;
+            let mut dst: Option<IpAddr> = None;
+            let mut parsed_mask: Option<u8> = None;
+            let mut parse_failed = false;
+
+            for bit in 0..8 {
+                let mask = 1i32 << bit;
+                if (rtm_addrs & mask) == 0 {
+                    continue;
+                }
+                if sa_off + 2 > rec.len() {
+                    parse_failed = true;
+                    break;
+                }
+                let sa_len = usize::from(rec[sa_off]);
+                let step = if sa_len == 0 { 4 } else { (sa_len + 3) & !3 };
+                if sa_off + step > rec.len() {
+                    parse_failed = true;
+                    break;
+                }
+                let sa_end = sa_off + sa_len.min(rec.len() - sa_off);
+                let sa_slice = &rec[sa_off..sa_end];
+                if mask == RTA_DST {
+                    let sa_family = libc::c_int::from(rec[sa_off + 1]);
+                    if sa_family == libc::AF_INET && sa_slice.len() >= 8 {
+                        dst = Some(IpAddr::V4(Ipv4Addr::new(
+                            sa_slice[4],
+                            sa_slice[5],
+                            sa_slice[6],
+                            sa_slice[7],
+                        )));
+                    } else if sa_family == libc::AF_INET6 && sa_slice.len() >= 24 {
+                        let mut octets = [0u8; 16];
+                        octets.copy_from_slice(&sa_slice[8..24]);
+                        dst = Some(IpAddr::V6(Ipv6Addr::from(octets)));
+                    }
+                } else if mask == RTA_NETMASK
+                    && let Some(dst_ip) = dst
+                {
+                    parsed_mask = parse_darwin_route_netmask_prefix_len(sa_slice, dst_ip.is_ipv6());
+                }
+                sa_off += step;
+            }
+
+            if !parse_failed && let Some(dst_ip) = dst {
+                let prefix_len = if (rtm_flags & libc::RTF_HOST) != 0 {
+                    Some(if dst_ip.is_ipv6() { 128 } else { 32 })
+                } else if (rtm_addrs & RTA_NETMASK) == 0 {
+                    // BSD omits RTA_NETMASK on host routes without an explicit mask.
+                    Some(if dst_ip.is_ipv6() { 128 } else { 32 })
+                } else {
+                    parsed_mask
+                };
+
+                if let Some(plen) = prefix_len {
+                    let min_prefix = if dst_ip.is_ipv6() { 16 } else { 8 };
+                    if plen >= min_prefix {
+                        out.push((index, dst_ip, plen));
+                    }
+                }
+            }
+        }
+
+        off += msg_len;
+    }
+    out
+}
+
+/// Enumerates active non-default IPv4/IPv6 routes from the macOS BSD routing table via
+/// `sysctl([CTL_NET, PF_ROUTE, 0, 0, NET_RT_DUMP, 0])` so routed local container/VM subnets
+/// (such as OrbStack networks behind `bridge*`) are discovered alongside `getifaddrs` (V005).
+pub(crate) fn enumerate_routed_subnets() -> Vec<(String, NonZeroU32, IpAddr, u8)> {
+    let mut mib: [libc::c_int; 6] = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_DUMP, 0];
+    let Some(mib_len) = u32::try_from(mib.len()).ok() else {
+        return Vec::new();
+    };
+
+    let mut buf = Vec::new();
+    let mut got_snapshot = false;
+    for _ in 0..2 {
+        let mut needed: libc::size_t = 0;
+        // SAFETY: Passing a null output buffer queries the required `NET_RT_DUMP` snapshot size.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib_len,
+                ptr::null_mut(),
+                &mut needed,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || needed == 0 {
+            return Vec::new();
+        }
+        let alloc = needed.saturating_add(SYSCTL_HEADROOM_BYTES);
+        buf.resize(alloc, 0);
+        let mut actual = alloc;
+        // SAFETY: `buf` provides `actual` writable bytes for the kernel routing-table snapshot.
+        let rc2 = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib_len,
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut actual,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc2 == 0 {
+            buf.truncate(actual);
+            got_snapshot = true;
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
+            return Vec::new();
+        }
+    }
+    if !got_snapshot {
+        return Vec::new();
+    }
+
+    let raw_routes = parse_routed_subnets_from_dump(&buf);
+    let mut name_cache: HashMap<u32, Option<String>> = HashMap::new();
+    let mut resolved = Vec::with_capacity(raw_routes.len());
+    for (index, dst_ip, prefix_len) in raw_routes {
+        let ifname = name_cache
+            .entry(index.get())
+            .or_insert_with(|| ifindex_to_name(index.get()))
+            .clone();
+        if let Some(name) = ifname {
+            resolved.push((name, index, dst_ip, prefix_len));
+        }
+    }
+    resolved
 }
 
 /// Fetches a raw `pcblist_n` byte snapshot via two-pass `sysctlbyname` with retry on `ENOMEM`.

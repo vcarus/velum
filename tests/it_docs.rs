@@ -34,6 +34,7 @@ const ALL_GENERAL_KEYS: &[&str] = &[
     "use-local-host-item-for-proxy",
     "block-quic",
     "udp-policy-not-supported-behaviour",
+    "loglevel",
     "geoip-maxmind-url",
     "internet-test-url",
     "proxy-test-url",
@@ -92,6 +93,9 @@ const ALL_VELUMCTL_SUBCOMMANDS: &[&str] = &[
     "test-rule",
     "probe-dns",
     "logs",
+    "log-level",
+    "profile",
+    "export-env",
     "diagnostics",
     "lockdown",
     "captive-bypass",
@@ -355,8 +359,8 @@ fn configuration_doc_covers_all_general_keys_protocols_and_ciphers() {
 
     assert_eq!(
         ALL_GENERAL_KEYS.len(),
-        27,
-        "expected exactly 27 [General] keys in test list"
+        28,
+        "expected exactly 28 [General] keys in test list"
     );
     for key in ALL_GENERAL_KEYS {
         let needle = format!("`{key}`");
@@ -411,8 +415,8 @@ fn operations_doc_covers_all_velumctl_subcommands_and_socket_paths() {
 
     assert_eq!(
         ALL_VELUMCTL_SUBCOMMANDS.len(),
-        26,
-        "expected exactly 26 velumctl subcommands in test list"
+        29,
+        "expected exactly 29 velumctl subcommands in test list"
     );
     for subcmd in ALL_VELUMCTL_SUBCOMMANDS {
         let needle = format!("`{subcmd}`");
@@ -530,7 +534,7 @@ fn kani_workflow_and_workspace_proof_counts_match_exactly() {
             "duplicate package {pkg} in kani_matrix"
         );
     }
-    assert_eq!(expected_total, 20, "expected 20 Kani proof harnesses");
+    assert_eq!(expected_total, 21, "expected 21 Kani proof harnesses");
 
     let mut actual_by_pkg = std::collections::BTreeMap::new();
     for group in ["crates", "bins"] {

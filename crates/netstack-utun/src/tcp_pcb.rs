@@ -12,20 +12,26 @@ use velum_core_types::PacketBuf;
 
 use crate::checksum::{seq_between, seq_ge, seq_gt, seq_le, seq_lt};
 use crate::wire::{
-    TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, TcpOptions, TcpSegmentSpec,
-    build_tcp_packet,
+    MAX_TCP_WINDOW_SCALE, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TcpHeader, TcpOptions,
+    TcpSegmentSpec, build_tcp_packet,
 };
 
-/// Default per-connection receive window budget in bytes (`64 KiB`).
-pub const DEFAULT_TCP_RECV_WINDOW: usize = 64 * 1024;
-/// Default per-connection outbound send buffer budget in bytes (`256 KiB`).
-pub const DEFAULT_TCP_SEND_BUFFER: usize = 256 * 1024;
+/// Unscaled RFC 793 per-connection receive window budget in bytes (`65,535 B`) used when the peer
+/// omits RFC 7323 Window Scale on `SYN`.
+pub const DEFAULT_TCP_RECV_WINDOW: usize = 65_535;
+/// Scaled per-connection receive window budget in bytes (`256 KiB`) enabled when RFC 7323 Window
+/// Scale is negotiated on `SYN` (V005).
+pub const SCALED_TCP_RECV_WINDOW: usize = 262_144;
+/// Default per-connection outbound send buffer budget in bytes (`512 KiB`, lazily queued so idle
+/// PCBs retain `0 B` of heap payload, V005).
+pub const DEFAULT_TCP_SEND_BUFFER: usize = 512 * 1024;
 /// Maximum number of buffered out-of-order TCP segments per flow.
 pub const MAX_OOO_SEGMENTS: usize = 16;
 /// Maximum total out-of-order bytes buffered per flow (`64 KiB`).
 pub const MAX_OOO_BYTES: usize = 64 * 1024;
-/// Local TCP Window Scale shift count advertised when the peer enables RFC 7323 Window Scale.
-pub const LOCAL_WINDOW_SCALE: u8 = 4;
+/// Local TCP Window Scale shift count advertised when the peer enables RFC 7323 Window Scale
+/// (`262_144 >> 3 == 32_768` fits cleanly in the 16-bit wire window field, V005).
+pub const LOCAL_WINDOW_SCALE: u8 = 3;
 /// Initial TCP retransmission timeout (`200 ms`).
 pub const INITIAL_RTO: Duration = Duration::from_millis(200);
 /// Maximum exponential-backoff TCP retransmission timeout (`10 s`).
@@ -254,10 +260,15 @@ impl TcpPcb {
             .min(local_mss)
             .max(MIN_EFFECTIVE_MSS);
 
-        // RFC 7323 Section 2.2: enable Window Scale only when the incoming SYN carries it.
-        let (snd_wscale, rcv_wscale) = match syn_hdr.options.window_scale {
-            Some(peer_shift) => (peer_shift.min(14), LOCAL_WINDOW_SCALE),
-            None => (0, 0),
+        // RFC 7323 Section 2.2: enable Window Scale and the 256 KiB receive budget only when the
+        // incoming SYN carries a Window Scale option; otherwise stay unscaled at 65,535 B.
+        let (snd_wscale, rcv_wscale, recv_buf_cap) = match syn_hdr.options.window_scale {
+            Some(peer_shift) => (
+                peer_shift.min(MAX_TCP_WINDOW_SCALE),
+                LOCAL_WINDOW_SCALE,
+                SCALED_TCP_RECV_WINDOW,
+            ),
+            None => (0, 0, DEFAULT_TCP_RECV_WINDOW),
         };
 
         let mut pcb = Self {
@@ -280,7 +291,7 @@ impl TcpPcb {
             peer_fin_seq: None,
             peer_fin_consumed: false,
             aborted_with_rst: false,
-            recv_buf_cap: DEFAULT_TCP_RECV_WINDOW,
+            recv_buf_cap,
             recv_queued_bytes: 0,
             recv_queue: VecDeque::new(),
             ooo_bytes: 0,
@@ -347,6 +358,17 @@ impl TcpPcb {
             + self.ooo_bytes
             + self.send_unsent_bytes
             + self.send_unacked_bytes
+    }
+
+    /// Returns the next armed RTO/persist or `TIME_WAIT` deadline for this PCB, or `None` when
+    /// idle (such as an `ESTABLISHED` connection with empty unacked and unsent TX queues, V005).
+    #[must_use]
+    pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
+        match self.state {
+            TcpState::Closed => None,
+            TcpState::TimeWait => self.time_wait_deadline,
+            _ => self.rto_deadline,
+        }
     }
 
     /// Releases empty buffer backing storage so idle connections hold `0 B` of heap payload.
@@ -633,6 +655,7 @@ impl TcpPcb {
             let prev_state = self.state;
             self.state = next_state(self.state, TcpEvent::RecvAck { acks_fin });
             if prev_state != TcpState::TimeWait && self.state == TcpState::TimeWait {
+                self.rto_deadline = None;
                 self.time_wait_deadline = Some(now + TIME_WAIT_DURATION);
             }
             if let Some(w) = self.write_waker.take() {
@@ -824,6 +847,7 @@ impl TcpPcb {
         let prev_state = self.state;
         self.state = next_state(self.state, TcpEvent::RecvFin { acks_fin });
         if prev_state != TcpState::TimeWait && self.state == TcpState::TimeWait {
+            self.rto_deadline = None;
             self.time_wait_deadline = Some(now + TIME_WAIT_DURATION);
         }
         if let Some(w) = self.read_waker.take() {

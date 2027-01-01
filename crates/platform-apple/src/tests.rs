@@ -967,3 +967,270 @@ fn destination_interface_resolution_prefers_longest_connected_subnet_and_skips_l
         Some(en0_idx)
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn parse_darwin_route_netmask_prefix_len_handles_truncated_v4_and_v6_masks() {
+    use crate::macos_ffi::parse_darwin_route_netmask_prefix_len;
+
+    // IPv4 variable-length BSD radix-tree netmask encoding (`sa_len = 0, 5, 6, 7, 8`).
+    assert_eq!(parse_darwin_route_netmask_prefix_len(&[], false), Some(0));
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&[0, 0, 0, 0], false),
+        Some(0)
+    );
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&[5, 0, 0, 0, 0xff], false),
+        Some(8)
+    );
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&[5, 0, 0, 0, 0xf0], false),
+        Some(4)
+    );
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&[6, 0, 0, 0, 0xff, 0xff], false),
+        Some(16)
+    );
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&[6, 0, 0, 0, 0xff, 0xf0], false),
+        Some(12)
+    );
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&[7, 0, 0, 0, 0xff, 0xff, 0xff], false),
+        Some(24)
+    );
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&[8, 0, 0, 0, 0xff, 0xff, 0xff, 0xf0], false),
+        Some(28)
+    );
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&[8, 0, 0, 0, 0xff, 0xff, 0xff, 0xff], false),
+        Some(32)
+    );
+    // Non-contiguous IPv4 mask must be rejected.
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&[8, 0, 0, 0, 0xff, 0x00, 0xff, 0x00], false),
+        None
+    );
+
+    // IPv6 truncated netmasks (`sin6_addr` starts at byte offset 8).
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&[0, 0, 0, 0], true),
+        Some(0)
+    );
+    let mut v6_16 = [0u8; 10];
+    v6_16[0] = 10;
+    v6_16[8] = 0xff;
+    v6_16[9] = 0xff;
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&v6_16, true),
+        Some(16)
+    );
+
+    let mut v6_48 = [0u8; 14];
+    v6_48[0] = 14;
+    v6_48[8..14].fill(0xff);
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&v6_48, true),
+        Some(48)
+    );
+
+    let mut v6_64 = [0u8; 16];
+    v6_64[0] = 16;
+    v6_64[8..16].fill(0xff);
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&v6_64, true),
+        Some(64)
+    );
+
+    let mut v6_128 = [0u8; 24];
+    v6_128[0] = 24;
+    v6_128[8..24].fill(0xff);
+    assert_eq!(
+        parse_darwin_route_netmask_prefix_len(&v6_128, true),
+        Some(128)
+    );
+
+    // Non-contiguous IPv6 mask must be rejected.
+    let mut v6_bad = [0u8; 12];
+    v6_bad[0] = 12;
+    v6_bad[8] = 0xff;
+    v6_bad[9] = 0x00;
+    v6_bad[10] = 0xff;
+    assert_eq!(parse_darwin_route_netmask_prefix_len(&v6_bad, true), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn parse_routed_subnets_from_dump_extracts_routed_bridge_and_skips_defaults() {
+    use std::num::NonZeroU32;
+
+    use crate::macos_ffi::parse_routed_subnets_from_dump;
+
+    fn push_rt_msg(
+        out: &mut Vec<u8>,
+        if_index: u16,
+        flags: i32,
+        addrs: i32,
+        sockaddrs: &[Vec<u8>],
+    ) {
+        let mut body = Vec::new();
+        for sa in sockaddrs {
+            body.extend_from_slice(sa);
+            let pad = if sa.is_empty() {
+                4
+            } else {
+                let aligned = (sa.len() + 3) & !3;
+                aligned - sa.len()
+            };
+            body.extend(std::iter::repeat_n(0u8, pad));
+        }
+        let total_len = u16::try_from(92 + body.len()).expect("msg len fits u16");
+        let mut hdr = [0u8; 92];
+        hdr[0..2].copy_from_slice(&total_len.to_ne_bytes());
+        hdr[2] = 5; // RTM_VERSION
+        hdr[3] = 4; // RTM_GET
+        hdr[4..6].copy_from_slice(&if_index.to_ne_bytes());
+        hdr[8..12].copy_from_slice(&flags.to_ne_bytes());
+        hdr[12..16].copy_from_slice(&addrs.to_ne_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&body);
+    }
+
+    fn v4_sa(ip: Ipv4Addr) -> Vec<u8> {
+        let mut sa = vec![0u8; 16];
+        sa[0] = 16;
+        sa[1] = u8::try_from(libc::AF_INET).expect("AF_INET fits u8");
+        sa[4..8].copy_from_slice(&ip.octets());
+        sa
+    }
+
+    fn v6_sa(ip: Ipv6Addr) -> Vec<u8> {
+        let mut sa = vec![0u8; 28];
+        sa[0] = 28;
+        sa[1] = u8::try_from(libc::AF_INET6).expect("AF_INET6 fits u8");
+        sa[8..24].copy_from_slice(&ip.octets());
+        sa
+    }
+
+    let rta_dst: i32 = 0x1;
+    let rta_gw: i32 = 0x2;
+    let rta_netmask: i32 = 0x4;
+
+    let mut dump = Vec::new();
+    // 1) Default IPv4 route 0.0.0.0/0 -> skipped (prefix_len < 8).
+    push_rt_msg(
+        &mut dump,
+        6,
+        libc::RTF_UP | libc::RTF_GATEWAY,
+        rta_dst | rta_gw | rta_netmask,
+        &[
+            v4_sa(Ipv4Addr::UNSPECIFIED),
+            v4_sa(Ipv4Addr::new(192, 168, 1, 1)),
+            vec![0, 0, 0, 0],
+        ],
+    );
+    // 2) Split-default IPv4 route 128.0.0.0/1 -> skipped (prefix_len < 8).
+    push_rt_msg(
+        &mut dump,
+        9,
+        libc::RTF_UP | libc::RTF_GATEWAY,
+        rta_dst | rta_netmask,
+        &[v4_sa(Ipv4Addr::new(128, 0, 0, 0)), vec![5, 0, 0, 0, 0x80]],
+    );
+    // 3) Routed OrbStack container subnet 192.168.216.0/24 via gateway on bridge101 (index 21)
+    //    with Darwin truncated `sa_len = 7` netmask -> kept!
+    push_rt_msg(
+        &mut dump,
+        21,
+        libc::RTF_UP | libc::RTF_GATEWAY,
+        rta_dst | rta_gw | rta_netmask,
+        &[
+            v4_sa(Ipv4Addr::new(192, 168, 216, 0)),
+            v4_sa(Ipv4Addr::new(192, 168, 215, 2)),
+            vec![7, 0, 0, 0, 0xff, 0xff, 0xff],
+        ],
+    );
+    // 4) Host route 192.168.215.2 with RTF_HOST and no RTA_NETMASK -> kept as /32!
+    push_rt_msg(
+        &mut dump,
+        21,
+        libc::RTF_UP | libc::RTF_HOST,
+        rta_dst,
+        &[v4_sa(Ipv4Addr::new(192, 168, 215, 2))],
+    );
+    // 5) Routed IPv6 ULA fd12:3456:789a::/48 with truncated `sa_len = 14` mask -> kept!
+    let mut v6_mask_48 = vec![0u8; 14];
+    v6_mask_48[0] = 14;
+    v6_mask_48[8..14].fill(0xff);
+    push_rt_msg(
+        &mut dump,
+        22,
+        libc::RTF_UP | libc::RTF_GATEWAY,
+        rta_dst | rta_netmask,
+        &[v6_sa("fd12:3456:789a::".parse().unwrap()), v6_mask_48],
+    );
+    // 6) Down route (RTF_UP == 0) -> skipped!
+    push_rt_msg(
+        &mut dump,
+        21,
+        libc::RTF_GATEWAY,
+        rta_dst | rta_netmask,
+        &[
+            v4_sa(Ipv4Addr::new(10, 99, 0, 0)),
+            vec![6, 0, 0, 0, 0xff, 0xff],
+        ],
+    );
+
+    let parsed = parse_routed_subnets_from_dump(&dump);
+    assert_eq!(
+        parsed,
+        vec![
+            (
+                NonZeroU32::new(21).unwrap(),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 216, 0)),
+                24
+            ),
+            (
+                NonZeroU32::new(21).unwrap(),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 215, 2)),
+                32
+            ),
+            (
+                NonZeroU32::new(22).unwrap(),
+                IpAddr::V6("fd12:3456:789a::".parse().unwrap()),
+                48
+            ),
+        ]
+    );
+}
+
+#[test]
+fn interface_index_and_bridge_helpers_roundtrip_and_classify() {
+    use crate::interface::is_virtual_bridge_interface_name;
+    use crate::{
+        interface_name_for_index, is_virtual_bridge_interface_index,
+        resolve_interface_index_by_name,
+    };
+
+    assert!(is_virtual_bridge_interface_name("bridge0"));
+    assert!(is_virtual_bridge_interface_name("bridge101"));
+    assert!(is_virtual_bridge_interface_name("BRIDGE102"));
+    assert!(is_virtual_bridge_interface_name("vmenet0"));
+    assert!(is_virtual_bridge_interface_name("VMENET2"));
+    assert!(!is_virtual_bridge_interface_name("en0"));
+    assert!(!is_virtual_bridge_interface_name("lo0"));
+    assert!(!is_virtual_bridge_interface_name("utun3"));
+
+    assert_eq!(
+        resolve_interface_index_by_name("nonexistent_velum_if0"),
+        None
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let lo0_idx = resolve_interface_index_by_name("lo0").expect("macOS has lo0");
+        assert_eq!(interface_name_for_index(lo0_idx).as_deref(), Some("lo0"));
+        assert!(!is_virtual_bridge_interface_index(lo0_idx));
+    }
+}

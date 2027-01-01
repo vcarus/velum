@@ -387,6 +387,9 @@ pub struct GeneralConfig {
     pub block_quic: BlockQuicMode,
     /// UDP fallback behaviour (`udp-policy-not-supported-behaviour`, defaults to `Reject`, V001).
     pub udp_policy_not_supported_behaviour: UdpUnsupportedBehaviour,
+    /// Profile log verbosity (`loglevel`, for example `info`, `warning`, `notify`, `verbose`).
+    #[serde(default)]
+    pub loglevel: Option<String>,
     /// MaxMind GeoLite2/Country MMDB download URL (`geoip-maxmind-url`).
     pub geoip_maxmind_url: Option<String>,
     /// Connectivity check URL (`internet-test-url`).
@@ -427,6 +430,7 @@ impl Default for GeneralConfig {
             use_local_host_item_for_proxy: false,
             block_quic: BlockQuicMode::Adaptive,
             udp_policy_not_supported_behaviour: UdpUnsupportedBehaviour::Reject,
+            loglevel: None,
             geoip_maxmind_url: None,
             internet_test_url: None,
             proxy_test_url: None,
@@ -596,6 +600,9 @@ pub struct BautaProxyConfig {
     /// Per-proxy QUIC blocking override (`block-quic = auto | adaptive | on | off`).
     #[serde(default)]
     pub block_quic: ProxyBlockQuic,
+    /// Optional explicit egress network interface name (`interface`, for example `en0`).
+    #[serde(default)]
+    pub interface: Option<String>,
     /// Optional chained upstream policy name (`underlying-proxy`).
     pub underlying_proxy: Option<String>,
 }
@@ -626,6 +633,7 @@ impl fmt::Debug for BautaProxyConfig {
             .field("datapath", &self.datapath)
             .field("ip_version", &self.ip_version)
             .field("block_quic", &self.block_quic)
+            .field("interface", &self.interface)
             .field("underlying_proxy", &self.underlying_proxy)
             .finish()
     }
@@ -655,11 +663,17 @@ pub struct MasqueProxyConfig {
     /// Optional Base64 ECHConfigList (`ech-config`).
     #[serde(default)]
     pub ech_config: Option<String>,
+    /// Direct OS packet datapath selection (`datapath`, default `Auto`).
+    #[serde(default)]
+    pub datapath: BautaDatapath,
     /// IP version preference (`ip-version`).
     pub ip_version: IpVersionPref,
     /// Per-proxy QUIC blocking override (`block-quic = auto | adaptive | on | off`).
     #[serde(default)]
     pub block_quic: ProxyBlockQuic,
+    /// Optional explicit egress network interface name (`interface`, for example `en0`).
+    #[serde(default)]
+    pub interface: Option<String>,
     /// Optional chained upstream policy name (`underlying-proxy`).
     pub underlying_proxy: Option<String>,
 }
@@ -682,8 +696,10 @@ impl fmt::Debug for MasqueProxyConfig {
             )
             .field("ml_dsa_algorithm", &self.ml_dsa_algorithm)
             .field("ech_config", &self.ech_config)
+            .field("datapath", &self.datapath)
             .field("ip_version", &self.ip_version)
             .field("block_quic", &self.block_quic)
+            .field("interface", &self.interface)
             .field("underlying_proxy", &self.underlying_proxy)
             .finish()
     }
@@ -712,6 +728,9 @@ pub struct ShadowsocksProxyConfig {
     /// Per-proxy QUIC blocking override (`block-quic = auto | adaptive | on | off`).
     #[serde(default)]
     pub block_quic: ProxyBlockQuic,
+    /// Optional explicit egress network interface name (`interface`, for example `en0`).
+    #[serde(default)]
+    pub interface: Option<String>,
     /// Optional chained upstream policy name (`underlying-proxy`).
     pub underlying_proxy: Option<String>,
 }
@@ -727,6 +746,7 @@ impl fmt::Debug for ShadowsocksProxyConfig {
             .field("eih", &format_args!("[REDACTED; len={}]", self.eih.len()))
             .field("ip_version", &self.ip_version)
             .field("block_quic", &self.block_quic)
+            .field("interface", &self.interface)
             .field("underlying_proxy", &self.underlying_proxy)
             .finish()
     }

@@ -74,7 +74,7 @@ Administrators can always recover networking even when `velumd` is stopped by ru
 |---|---|---|
 | `--socket <PATH>` | `/var/run/velum/daemon/velumd.sock` | Unix domain socket path for `velumd` control RPC. |
 | `--helper-admin-socket <PATH>` | `/var/run/velum/helper-admin.sock` | Unix domain socket path for emergency `velum-helper` admin verbs. |
-| `--json` | `false` | Emits structured JSON output instead of human-readable text. |
+| `--json` | `false` | Emits structured JSON output (and structured `{"error":{"message":...}}` objects on failure) instead of human-readable text. |
 
 ### Subcommands
 
@@ -94,16 +94,19 @@ Administrators can always recover networking even when `velumd` is stopped by ru
 | `drain` | `<policy>` | Terminates all active flows currently routed through the specified policy or group. |
 | `test-rule` | `<host>` `<port>` `[--udp]` `[--process <NAME>]` `[--in-port <PORT>]` | Dry-runs two-phase rule matching and outbound chain selection without sending user traffic. |
 | `probe-dns` | `<domain>` `[--qtype <TYPE>]` | Runs a side-by-side Fake-IP, Tier-1 DoQ, and Tier-2 proxied DNS diagnostic probe (default `--qtype A`). |
-| `logs` | `[--level <LEVEL>]` `[--subsystem <PREFIX>]` `[--limit <N>]` | Queries the secret-redacted daemon ring buffer (`--limit` defaults to `100`; `0` returns all entries). |
+| `logs` | `[--level <LEVEL>]` `[--subsystem <PREFIX>]` `[--since-seq <SEQ>]` `[--limit <N>]` | Queries the secret-redacted daemon ring buffer with optional incremental cursor tailing (`--since-seq` / `--after-seq`; `--limit` defaults to `100`; `0` returns all entries). |
+| `log-level` | `[error \| warn \| info \| debug \| trace \| follow-profile]` | Queries or switches the live machine-local runtime log verbosity stored in `daemon-settings.json` without modifying `.conf`. |
+| `profile` | `<list \| dir \| set-dir <PATH> \| create <NAME> \| install-url <URL> [--name <NAME>] [--activate] \| switch <NAME> \| delete <NAME>>` | Manages `.conf` profiles and custom profile storage directories (materializing `docs/Default.conf` when an empty folder is selected). |
+| `export-env` | none | Prints POSIX shell `export` lines (`https_proxy`, `http_proxy`, `all_proxy`) from the running daemon's local HTTP and SOCKS5 listeners. |
 | `diagnostics` | `[--out <PATH>]` | Exports a secret-redacted diagnostics bundle as JSON to stdout or `--out`. |
 | `lockdown` | `<status \| on \| off>` | Queries, arms, or disarms fail-closed `pf` `com.velum` `vif-lockdown` (`status` and `off` fall back directly to `velum-helper`). |
 | `captive-bypass` | `[--seconds <1..=300>]` | Suspends `pf` rule 7 for `1..=300` seconds (default `300`) so captive-portal login pages can complete before automatic rearming. |
 | `enhanced-mode` | `<status \| on \| off>` | Queries, enables, or disables Enhanced Mode (`utun` + Fake-IP + `pf` `com.velum`), persisting desired state across `launchd` restarts. |
 | `system-proxy` | `<status \| on \| off>` | Queries, enables, or disables macOS system HTTP/SOCKS5 proxy settings via `velumd`. |
 | `mode` | `[rule \| global \| direct]` `[--policy <NAME>]` | Queries or switches the global outbound routing mode (`rule`, `global`, or `direct`) and optional global target policy. |
-| `update-resources` | `[--name <NAME>]` | Refreshes external `RULE-SET`, `DOMAIN-SET`, `policy-path` subscriptions, remote `.sgmodule` files, and `Country.mmdb` in `ETag` disk cache. |
+| `update-resources` | `[--name <NAME>]` | Refreshes external `RULE-SET`, `DOMAIN-SET`, `policy-path` subscriptions, remote `.sgmodule` files, or GeoIP `Country.mmdb` (`--name mmdb`). |
 | `module` | `<list \| add <PATH\|URL> \| enable <ID> \| disable <ID> \| remove <ID>>` | Manages runtime `.sgmodule` overlays stored outside `default.conf` without modifying base CST rule slots. |
-| `rule` | `<temp {list\|add\|remove\|clear} \| explain <HOST> <PORT> \| stats [--reset]>` | Manages ephemeral in-memory override rules, explains rule evaluation with skipped near-misses, and inspects per-rule hit counters. |
+| `rule` | `<temp {list\|add\|remove\|clear} \| explain <HOST> <PORT> \| match <HOST> <PORT> \| stats [--reset]>` | Manages ephemeral in-memory override rules, dry-runs rule matching (`match`), explains rule evaluation with skipped near-misses (`explain`), and inspects per-rule hit counters (`stats`). |
 | `config` | `<show \| diff \| set-general \| unset-general \| upsert-proxy \| remove-proxy \| upsert-group \| remove-group \| add-rule \| remove-rule \| toggle-rule \| upsert-host \| remove-host \| rollback>` | Inspects redacted compiled configuration and runtime overlays, applies surgical CST mutations with `.conf.prev` backup, or rolls back the previous generation. |
 | `dns` | `<fake-ip [QUERY] [--limit <N>] \| flush>` | Searches live Fake-IP LRU pool mappings or flushes ephemeral DNS state. |
 | `http-probe` | `<URL> [--policy <POLICY>] [--method HEAD\|GET]` | Runs a phase-timed TCP, TLS/ALPN, and HTTP/1.1 `HEAD` or `GET` probe through an explicit or rule-matched policy. |

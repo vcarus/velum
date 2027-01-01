@@ -279,11 +279,7 @@ pub fn parse_rule_line(
                 index: 0,
                 source_line,
                 summary: Arc::from(line),
-                kind: CompiledRuleKind::RuleSet {
-                    name: Arc::from(operand),
-                    rules,
-                    force_no_resolve: no_resolve,
-                },
+                kind: CompiledRuleKind::rule_set(operand, rules, no_resolve),
                 action,
                 pre_matching,
             },

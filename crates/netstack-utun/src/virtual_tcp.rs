@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tracing::trace;
 use velum_core_types::{PacketBuf, TargetAddr};
 
@@ -28,21 +28,48 @@ struct TcpTable {
 pub(crate) struct VirtualTcpStack {
     config: NetstackConfig,
     outbound_tx: mpsc::Sender<PacketBuf>,
+    timer_notify: Arc<Notify>,
     table: Mutex<TcpTable>,
     next_gen: AtomicU64,
     isn_counter: AtomicU64,
 }
 
 impl VirtualTcpStack {
-    pub(crate) fn new(config: NetstackConfig, outbound_tx: mpsc::Sender<PacketBuf>) -> Self {
+    pub(crate) fn new(
+        config: NetstackConfig,
+        outbound_tx: mpsc::Sender<PacketBuf>,
+        timer_notify: Arc<Notify>,
+    ) -> Self {
         Self {
             config,
             outbound_tx,
+            timer_notify,
             table: Mutex::new(TcpTable {
                 flows: HashMap::new(),
             }),
             next_gen: AtomicU64::new(1),
             isn_counter: AtomicU64::new(0x1234_5678),
+        }
+    }
+
+    /// Returns the earliest armed RTO/persist or `TIME_WAIT` deadline across all PCBs, or `None`
+    /// when every tracked connection has no active timer (V005).
+    pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
+        let guard = self.table.lock().ok()?;
+        guard
+            .flows
+            .values()
+            .filter_map(TcpPcb::next_timer_deadline)
+            .min()
+    }
+
+    /// Returns `true` when `after` arms a new timer or shortens an existing timer compared to
+    /// `before`, requiring the demand-driven timer loop to wake and reschedule.
+    fn should_notify_timer(before: Option<Instant>, after: Option<Instant>) -> bool {
+        match (before, after) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(old), Some(new)) => new < old,
         }
     }
 
@@ -160,12 +187,21 @@ impl VirtualTcpStack {
                     }
                     Some(pcb) => {
                         // Existing active PCB: delegate retransmitted SYN or unexpected SYN.
+                        let before_dl = pcb.next_timer_deadline();
                         let outcome = pcb.on_segment(hdr, payload, now, &mut out);
+                        let after_dl = if outcome.remove_pcb {
+                            None
+                        } else {
+                            pcb.next_timer_deadline()
+                        };
                         wakers = outcome.wakers;
                         if outcome.remove_pcb {
                             guard.flows.remove(&key);
                         }
                         drop(guard);
+                        if Self::should_notify_timer(before_dl, after_dl) {
+                            self.timer_notify.notify_one();
+                        }
                         self.send_packets(out);
                         for w in wakers {
                             w.wake();
@@ -268,15 +304,24 @@ impl VirtualTcpStack {
                 );
                 guard.flows.insert(key, pcb);
                 drop(guard);
+                self.timer_notify.notify_one();
                 self.send_packets(out);
                 return;
             }
         }
 
+        let mut notify_timer = false;
         {
             let mut guard = self.table.lock().expect("tcp table lock poisoned");
             if let Some(pcb) = guard.flows.get_mut(&key) {
+                let before_dl = pcb.next_timer_deadline();
                 let outcome = pcb.on_segment(hdr, payload, now, &mut out);
+                let after_dl = if outcome.remove_pcb {
+                    None
+                } else {
+                    pcb.next_timer_deadline()
+                };
+                notify_timer = Self::should_notify_timer(before_dl, after_dl);
                 wakers = outcome.wakers;
                 if outcome.just_established {
                     let stream = VirtualTcpStream {
@@ -292,6 +337,10 @@ impl VirtualTcpStack {
             } else {
                 Self::emit_unknown_flow_rst(key, hdr, payload.len(), &mut out);
             }
+        }
+
+        if notify_timer {
+            self.timer_notify.notify_one();
         }
 
         self.send_packets(out);
@@ -459,7 +508,7 @@ impl AsyncWrite for VirtualTcpStream {
         }
         let mut out = Vec::new();
         let now = Instant::now();
-        let result = {
+        let (result, notify_timer) = {
             let mut guard = self.stack.table.lock().expect("tcp table lock poisoned");
             let Some(pcb) = guard.flows.get_mut(&self.key) else {
                 return Poll::Ready(Err(io::Error::new(
@@ -494,13 +543,18 @@ impl AsyncWrite for VirtualTcpStream {
                 pcb.write_waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
+            let before_dl = pcb.next_timer_deadline();
             let take = (DEFAULT_TCP_SEND_BUFFER - used).min(buf.len());
             pcb.send_unsent
                 .push_back(Bytes::copy_from_slice(&buf[..take]));
             pcb.send_unsent_bytes += take;
             pcb.flush_send_queue(now, &mut out);
-            Poll::Ready(Ok(take))
+            let notify = VirtualTcpStack::should_notify_timer(before_dl, pcb.next_timer_deadline());
+            (Poll::Ready(Ok(take)), notify)
         };
+        if notify_timer {
+            self.stack.timer_notify.notify_one();
+        }
         if !out.is_empty() {
             self.stack.send_packets(out);
         }
@@ -509,13 +563,20 @@ impl AsyncWrite for VirtualTcpStream {
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut out = Vec::new();
+        let mut notify_timer = false;
         {
             let mut guard = self.stack.table.lock().expect("tcp table lock poisoned");
             if let Some(pcb) = guard.flows.get_mut(&self.key)
                 && pcb.generation == self.generation
             {
+                let before_dl = pcb.next_timer_deadline();
                 pcb.flush_send_queue(Instant::now(), &mut out);
+                notify_timer =
+                    VirtualTcpStack::should_notify_timer(before_dl, pcb.next_timer_deadline());
             }
+        }
+        if notify_timer {
+            self.stack.timer_notify.notify_one();
         }
         if !out.is_empty() {
             self.stack.send_packets(out);
@@ -525,13 +586,20 @@ impl AsyncWrite for VirtualTcpStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut out = Vec::new();
+        let mut notify_timer = false;
         {
             let mut guard = self.stack.table.lock().expect("tcp table lock poisoned");
             if let Some(pcb) = guard.flows.get_mut(&self.key)
                 && pcb.generation == self.generation
             {
+                let before_dl = pcb.next_timer_deadline();
                 pcb.initiate_local_close(Instant::now(), &mut out);
+                notify_timer =
+                    VirtualTcpStack::should_notify_timer(before_dl, pcb.next_timer_deadline());
             }
+        }
+        if notify_timer {
+            self.stack.timer_notify.notify_one();
         }
         if !out.is_empty() {
             self.stack.send_packets(out);
@@ -544,6 +612,7 @@ impl Drop for VirtualTcpStream {
     fn drop(&mut self) {
         let mut out = Vec::new();
         let mut wakers = Vec::new();
+        let mut notify_timer = false;
         {
             let Ok(mut guard) = self.stack.table.lock() else {
                 return;
@@ -559,9 +628,15 @@ impl Drop for VirtualTcpStream {
                     pcb.state,
                     TcpState::SynReceived | TcpState::Established | TcpState::CloseWait
                 ) {
+                    let before_dl = pcb.next_timer_deadline();
                     pcb.initiate_local_close(Instant::now(), &mut out);
+                    notify_timer =
+                        VirtualTcpStack::should_notify_timer(before_dl, pcb.next_timer_deadline());
                 }
             }
+        }
+        if notify_timer {
+            self.stack.timer_notify.notify_one();
         }
         self.stack.send_packets(out);
         for w in wakers {

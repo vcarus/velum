@@ -6,13 +6,19 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use velum_config_surge::{
-    BlockQuicMode, BuiltInPolicy, ConfigError, HostEntry, ImportReport, IpVersionPref,
-    MlDsaAlgorithm, MtProtoSecretMode, ParsedRuleLine, ProfileDocument, ProfileWarning,
-    ProxyConfig, ProxyGroupKind, ShadowsocksCipher, UdpUnsupportedBehaviour, VelumProfile,
+    BautaDatapath, BlockQuicMode, BuiltInPolicy, ConfigError, HostEntry, ImportReport,
+    IpVersionPref, MlDsaAlgorithm, MtProtoSecretMode, ParsedRuleLine, ProfileDocument,
+    ProfileWarning, ProxyConfig, ProxyGroupKind, ShadowsocksCipher, UdpUnsupportedBehaviour,
+    VelumProfile,
 };
 use velum_core_types::{DomainSource, InboundSource, OutboundMode, TransportProtocol};
 
-use crate::logs::{LogEntry, redact_url_token};
+use crate::logs::{LogEntry, LogLevel, redact_url_token};
+
+/// Default built-in MaxMind GeoIP Country MMDB download URL used when neither machine-local
+/// `daemon-settings.json` nor `[General] geoip-maxmind-url` specifies an override.
+pub const DEFAULT_GEOIP_MMDB_URL: &str =
+    "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/Country.mmdb";
 
 /// Fail-closed `vif-lockdown` and `pf` `com.velum` state reported in [`OverviewSnapshot`] (V001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -470,6 +476,15 @@ pub struct GeneralView {
     pub block_quic: BlockQuicMode,
     /// UDP fallback behaviour (`udp-policy-not-supported-behaviour`).
     pub udp_policy_not_supported_behaviour: UdpUnsupportedBehaviour,
+    /// Optional MaxMind GeoIP MMDB URL (`geoip-maxmind-url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip_maxmind_url: Option<String>,
+    /// Optional connectivity check URL (`internet-test-url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet_test_url: Option<String>,
+    /// Optional proxy HTTP latency probe URL (`proxy-test-url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_test_url: Option<String>,
     /// Latency test timeout in seconds.
     pub test_timeout_secs: u64,
 }
@@ -513,6 +528,12 @@ pub struct ProxyView {
     pub udp_relay: Option<bool>,
     /// Optional IP version preference.
     pub ip_version: Option<IpVersionPref>,
+    /// Optional direct OS datapath preference (`bauta` / `masque`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datapath: Option<BautaDatapath>,
+    /// Optional explicit egress network interface name (`interface`, for example `en0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     /// Optional `underlying-proxy` chain hop name.
     pub underlying_proxy: Option<String>,
 }
@@ -613,6 +634,9 @@ impl ProfileView {
             use_local_host_item_for_proxy: g.use_local_host_item_for_proxy,
             block_quic: g.block_quic,
             udp_policy_not_supported_behaviour: g.udp_policy_not_supported_behaviour,
+            geoip_maxmind_url: g.geoip_maxmind_url.clone(),
+            internet_test_url: g.internet_test_url.clone(),
+            proxy_test_url: g.proxy_test_url.clone(),
             test_timeout_secs: g.test_timeout_secs,
         };
 
@@ -644,6 +668,8 @@ impl ProfileView {
                     cipher: None,
                     udp_relay: None,
                     ip_version: None,
+                    datapath: None,
+                    interface: None,
                     underlying_proxy: None,
                 },
                 ProxyConfig::Bauta(cfg) => ProxyView {
@@ -666,6 +692,8 @@ impl ProfileView {
                     cipher: None,
                     udp_relay: Some(true),
                     ip_version: Some(cfg.ip_version),
+                    datapath: Some(cfg.datapath),
+                    interface: cfg.interface.clone(),
                     underlying_proxy: cfg.underlying_proxy.clone(),
                 },
                 ProxyConfig::Masque(cfg) => ProxyView {
@@ -688,6 +716,8 @@ impl ProfileView {
                     cipher: None,
                     udp_relay: Some(true),
                     ip_version: Some(cfg.ip_version),
+                    datapath: Some(cfg.datapath),
+                    interface: cfg.interface.clone(),
                     underlying_proxy: cfg.underlying_proxy.clone(),
                 },
                 ProxyConfig::Shadowsocks(cfg) => ProxyView {
@@ -709,6 +739,8 @@ impl ProfileView {
                     cipher: Some(cfg.cipher),
                     udp_relay: Some(cfg.udp_relay),
                     ip_version: Some(cfg.ip_version),
+                    datapath: None,
+                    interface: cfg.interface.clone(),
                     underlying_proxy: cfg.underlying_proxy.clone(),
                 },
             })
@@ -1018,6 +1050,62 @@ pub struct DnsProbeResult {
     pub tier2_error: Option<String>,
 }
 
+/// Machine-local daemon settings stored in `<state_dir>/daemon-settings.json` outside synced
+/// `.conf` profiles (V001).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonSettingsView {
+    /// Active profile directory path.
+    pub profile_dir: String,
+    /// Active profile display name.
+    pub active_profile: String,
+    /// Whether external on-disk profile modifications trigger debounced auto-reload.
+    pub auto_reload_profile: bool,
+    /// Effective runtime log verbosity currently applied to [`crate::RedactedLogBuffer`].
+    pub effective_log_level: LogLevel,
+    /// Optional machine-local log verbosity override (`None` follows `[General] loglevel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_level_override: Option<LogLevel>,
+    /// Daemon state directory path holding `daemon-settings.json`, `cache/`, and `Country.mmdb`.
+    pub state_dir: String,
+    /// Built-in default GeoIP MMDB URL preset.
+    pub geoip_default_url: String,
+    /// Optional machine-local custom GeoIP MMDB URL override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip_custom_url: Option<String>,
+    /// Effective GeoIP MMDB URL resolved from custom override -> profile -> built-in default.
+    pub effective_geoip_url: String,
+    /// Whether GeoIP `Country.mmdb` refreshes automatically every 7 days.
+    pub auto_update_geoip_weekly: bool,
+    /// Last successful GeoIP database refresh timestamp in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip_last_updated_unix_ms: Option<u64>,
+    /// `true` when a readable `Country.mmdb` is installed on disk or loaded from profile.
+    pub geoip_installed: bool,
+}
+
+/// Partial machine-local settings patch sent to [`ControlRequest::UpdateDaemonSettings`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonSettingsPatch {
+    /// Optional new profile directory path (must exist on disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_dir: Option<String>,
+    /// Optional toggle gating external file-watcher auto-reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reload_profile: Option<bool>,
+    /// Optional explicit runtime log level override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_level_override: Option<LogLevel>,
+    /// When `true`, clears `log_level_override` so runtime logging follows `[General] loglevel`.
+    #[serde(default)]
+    pub clear_log_level_override: bool,
+    /// Optional custom GeoIP MMDB URL (`Some("")` clears the override back to profile/default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geoip_custom_url: Option<String>,
+    /// Optional weekly automatic GeoIP refresh toggle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_geoip_weekly: Option<bool>,
+}
+
 /// Redacted diagnostics bundle returned by [`ControlRequest::ExportDiagnosticsBundle`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsBundle {
@@ -1290,6 +1378,32 @@ pub enum ControlRequest {
     },
     /// Export a secret-redacted diagnostics bundle for troubleshooting.
     ExportDiagnosticsBundle,
+    /// Retrieve machine-local daemon settings (profile folder, auto-reload, runtime log level,
+    /// and GeoIP database status).
+    GetDaemonSettings,
+    /// Update machine-local daemon settings without mutating `.conf` profile files.
+    UpdateDaemonSettings(DaemonSettingsPatch),
+    /// Create a new minimal `.conf` profile from the built-in default template.
+    CreateProfile {
+        /// New profile display name (filename stem without `.conf`).
+        name: String,
+    },
+    /// Delete a non-active `.conf` profile from the active profile directory.
+    DeleteProfile {
+        /// Profile display name to remove.
+        name: String,
+    },
+    /// Download, validate/import, and save a remote `.conf` profile over HTTP(S).
+    InstallProfileFromUrl {
+        /// Remote profile URL.
+        url: String,
+        /// Optional explicit profile name (derived from URL filename when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Switch to the newly installed profile immediately when `true`.
+        #[serde(default)]
+        activate: bool,
+    },
 }
 
 /// Tagged RPC response enum paired with [`ControlRequest`] (V001).
@@ -1396,6 +1510,9 @@ pub enum ControlResponse {
     Logs(Vec<LogEntry>),
     /// Response to [`ControlRequest::ExportDiagnosticsBundle`].
     DiagnosticsBundle(DiagnosticsBundle),
+    /// Response to [`ControlRequest::GetDaemonSettings`] or
+    /// [`ControlRequest::UpdateDaemonSettings`].
+    DaemonSettings(DaemonSettingsView),
     /// Structured error response.
     Error {
         /// Machine-readable error category.

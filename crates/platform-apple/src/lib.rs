@@ -31,7 +31,8 @@ pub use helper_ipc::{
 pub use interface::{
     ConnectedSubnet, PhysicalInterfaceMonitor, PrimaryInterface, SocketBinder,
     bind_socket_to_interface, bind_std_udp_socket, bind_tokio_tcp_socket, detect_connected_subnets,
-    detect_primary_physical_interface, is_virtual_or_tunnel_interface, udp_socket_binder,
+    detect_primary_physical_interface, interface_name_for_index, is_virtual_bridge_interface_index,
+    is_virtual_or_tunnel_interface, resolve_interface_index_by_name, udp_socket_binder,
 };
 pub use peer_auth::{
     CS_DEBUGGED, CS_HARD, CS_KILL, CS_RUNTIME, CS_VALID, PeerAuthError, PeerAuthPolicy,

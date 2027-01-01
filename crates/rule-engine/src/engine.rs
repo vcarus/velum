@@ -11,6 +11,7 @@ use velum_core_types::{
 };
 
 use crate::rule::{CondEval, EvalCtx};
+use crate::ruleset_accel::RuleSetEval;
 use crate::{
     CompileWarning, CompiledRule, CompiledRuleKind, Condition, DomainTrie, GeoAsnLookup,
     RuleAction, RuleAttribution, RuleDecision, RuleParseError, RuleResources, parse_rules_text,
@@ -304,28 +305,31 @@ impl RouterSnapshot {
                         }
                     }
                 }
-                CompiledRuleKind::RuleSet { name, rules, .. } => {
-                    for entry in rules {
-                        if entry.condition.eval_domain_only(domain) == Some(true) {
-                            if rule.pre_matching && rule.action == RuleAction::Reject {
-                                self.record_hit(rule.index);
-                                return Some(RuleDecision {
-                                    action: rule.action.clone(),
-                                    attribution: RuleAttribution {
-                                        rule_index: rule.index,
-                                        source_line: rule.source_line,
-                                        rule_summary: Arc::clone(&entry.summary),
-                                        rule_set_name: Some(Arc::clone(name)),
-                                        rule_set_line: Some(entry.source_line),
-                                        eval_micros: elapsed_micros(started),
-                                    },
-                                    resolved_ip: None,
-                                });
-                            }
-                            if rule.action != RuleAction::Reject {
-                                return None;
-                            }
-                            break;
+                CompiledRuleKind::RuleSet {
+                    name,
+                    rules,
+                    accelerator,
+                    ..
+                } => {
+                    if let Some(entry_idx) = accelerator.eval_domain_only(rules, domain) {
+                        let entry = &rules[entry_idx];
+                        if rule.pre_matching && rule.action == RuleAction::Reject {
+                            self.record_hit(rule.index);
+                            return Some(RuleDecision {
+                                action: rule.action.clone(),
+                                attribution: RuleAttribution {
+                                    rule_index: rule.index,
+                                    source_line: rule.source_line,
+                                    rule_summary: Arc::clone(&entry.summary),
+                                    rule_set_name: Some(Arc::clone(name)),
+                                    rule_set_line: Some(entry.source_line),
+                                    eval_micros: elapsed_micros(started),
+                                },
+                                resolved_ip: None,
+                            });
+                        }
+                        if rule.action != RuleAction::Reject {
+                            return None;
                         }
                     }
                 }
@@ -723,6 +727,7 @@ impl RouterSnapshot {
                 name,
                 rules,
                 force_no_resolve,
+                accelerator,
             } => {
                 let set_ctx = EvalCtx {
                     meta: ctx.meta,
@@ -731,27 +736,28 @@ impl RouterSnapshot {
                     geo_asn: ctx.geo_asn,
                     force_no_resolve: ctx.force_no_resolve || *force_no_resolve,
                 };
-                for entry in rules {
-                    match entry.condition.eval(&set_ctx) {
-                        CondEval::Matched(ip) => {
-                            return SingleRuleOutcome::Matched(RuleDecision {
-                                action: rule.action.clone(),
-                                attribution: RuleAttribution {
-                                    rule_index: rule.index,
-                                    source_line: rule.source_line,
-                                    rule_summary: Arc::clone(&entry.summary),
-                                    rule_set_name: Some(Arc::clone(name)),
-                                    rule_set_line: Some(entry.source_line),
-                                    eval_micros: elapsed_micros(started),
-                                },
-                                resolved_ip: ip.or_else(|| ctx.meta.target.host.as_ip()),
-                            });
-                        }
-                        CondEval::NeedsDns => return SingleRuleOutcome::NeedsDns,
-                        CondEval::NotMatched => {}
+                match accelerator.eval(rules, &set_ctx) {
+                    RuleSetEval::Matched {
+                        entry_idx,
+                        matched_ip,
+                    } => {
+                        let entry = &rules[entry_idx];
+                        SingleRuleOutcome::Matched(RuleDecision {
+                            action: rule.action.clone(),
+                            attribution: RuleAttribution {
+                                rule_index: rule.index,
+                                source_line: rule.source_line,
+                                rule_summary: Arc::clone(&entry.summary),
+                                rule_set_name: Some(Arc::clone(name)),
+                                rule_set_line: Some(entry.source_line),
+                                eval_micros: elapsed_micros(started),
+                            },
+                            resolved_ip: matched_ip.or_else(|| ctx.meta.target.host.as_ip()),
+                        })
                     }
+                    RuleSetEval::NeedsDns => SingleRuleOutcome::NeedsDns,
+                    RuleSetEval::NotMatched => SingleRuleOutcome::NotMatched,
                 }
-                SingleRuleOutcome::NotMatched
             }
             CompiledRuleKind::Final { .. } => SingleRuleOutcome::Matched(RuleDecision {
                 action: rule.action.clone(),
@@ -797,21 +803,14 @@ fn explain_notable_skip_reason(rule: &CompiledRule, ctx: &EvalCtx<'_>) -> Option
         CompiledRuleKind::Match(cond) => explain_condition_skip(cond, ctx, unresolved_domain),
         CompiledRuleKind::RuleSet {
             force_no_resolve,
-            rules,
+            accelerator,
             ..
         } => {
-            if unresolved_domain && (*force_no_resolve || ctx.force_no_resolve) {
-                let has_ip_entry = rules.iter().any(|e| {
-                    matches!(
-                        e.condition,
-                        Condition::IpCidr { .. }
-                            | Condition::GeoIp { .. }
-                            | Condition::IpAsn { .. }
-                    )
-                });
-                if has_ip_entry {
-                    return Some("skipped: RULE-SET IP/GeoIP entries skipped by no-resolve".into());
-                }
+            if unresolved_domain
+                && (*force_no_resolve || ctx.force_no_resolve)
+                && accelerator.has_ip_or_geo_entry()
+            {
+                return Some("skipped: RULE-SET IP/GeoIP entries skipped by no-resolve".into());
             }
             None
         }

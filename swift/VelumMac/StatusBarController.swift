@@ -10,10 +10,10 @@ import SwiftUI
 /// (V001).
 @MainActor
 public final class StatusBarController: NSObject, NSMenuDelegate {
-    private static let showSpeedDefaultsKey = "velum.menubar.showSpeed"
     private static let rightTabLocation: CGFloat = 268
 
     public let store: VelumStore
+    public let preferences: VelumPreferences
     private let statusItem: NSStatusItem
     private let menu: NSMenu
     private let onShowMainWindow: () -> Void
@@ -22,26 +22,23 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let onOpenModules: () -> Void
 
     public var showSpeedInMenuBar: Bool {
-        get {
-            if UserDefaults.standard.object(forKey: Self.showSpeedDefaultsKey) == nil {
-                return true
-            }
-            return UserDefaults.standard.bool(forKey: Self.showSpeedDefaultsKey)
-        }
+        get { preferences.showSpeedInMenuBar }
         set {
-            UserDefaults.standard.set(newValue, forKey: Self.showSpeedDefaultsKey)
+            preferences.showSpeedInMenuBar = newValue
             refreshStatusBarButton()
         }
     }
 
     public init(
         store: VelumStore,
+        preferences: VelumPreferences = .shared,
         onShowMainWindow: @escaping () -> Void,
         onOpenRequests: @escaping () -> Void = {},
         onOpenProcess: @escaping (String) -> Void = { _ in },
         onOpenModules: @escaping () -> Void = {}
     ) {
         self.store = store
+        self.preferences = preferences
         self.onShowMainWindow = onShowMainWindow
         self.onOpenRequests = onOpenRequests
         self.onOpenProcess = onOpenProcess
@@ -58,8 +55,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         startObservingStatusBar()
     }
 
-    /// Re-registers Observation tracking so live lockdown transitions and throughput rates update
-    /// the menu bar button immediately without user interaction (V001).
+    /// Re-registers Observation tracking so live lockdown transitions, throughput rates, outbound
+    /// mode, and Appearance settings update the menu bar button immediately (V001).
     private func startObservingStatusBar() {
         withObservationTracking {
             _ = store.effectiveLockdownState
@@ -67,6 +64,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             _ = store.overview?.downloadBps
             _ = store.overview?.systemProxyEnabled
             _ = store.overview?.enhancedModeEnabled
+            _ = store.activeOutboundMode
+            _ = preferences.showSpeedInMenuBar
+            _ = preferences.showOutboundModeInMenuBar
+            _ = preferences.grayOutWhenInactive
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.refreshStatusBarButton()
@@ -75,7 +76,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Updates the menu bar shield symbol and optional compact stacked live throughput readout.
+    /// Updates the menu bar shield symbol, disabled appearance, optional compact mode badge
+    /// (`R`/`G`/`D`), and optional stacked live throughput readout.
     public func refreshStatusBarButton() {
         guard let button = statusItem.button else { return }
 
@@ -88,6 +90,11 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         let activeTraffic =
             (store.overview?.systemProxyEnabled ?? false)
             || (store.overview?.enhancedModeEnabled ?? false)
+        button.appearsDisabled = preferences.grayOutWhenInactive && !activeTraffic
+
+        let modeTag: String? = preferences.showOutboundModeInMenuBar
+            ? compactOutboundModeTag(store.activeOutboundMode)
+            : nil
 
         if showSpeedInMenuBar && activeTraffic {
             let up = VelumFormatters.compactRate(store.overview?.uploadBps ?? 0)
@@ -104,13 +111,28 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                 .paragraphStyle: style,
                 .baselineOffset: -1.5,
             ]
+            let prefix = modeTag.map { " \($0)" } ?? ""
             button.attributedTitle = NSAttributedString(
-                string: " \u{2191} \(up)\n \u{2193} \(down)",
+                string: "\(prefix) \u{2191} \(up)\n \u{2193} \(down)",
                 attributes: attrs
+            )
+        } else if let modeTag {
+            let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+            button.attributedTitle = NSAttributedString(
+                string: " \(modeTag)",
+                attributes: [.font: font]
             )
         } else {
             button.attributedTitle = NSAttributedString(string: "")
             button.title = ""
+        }
+    }
+
+    private func compactOutboundModeTag(_ mode: OutboundMode) -> String {
+        switch mode {
+        case .rule: return "R"
+        case .global: return "G"
+        case .direct: return "D"
         }
     }
 
@@ -182,6 +204,27 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         showMain.keyEquivalentModifierMask = .command
         showMain.target = self
         menu.addItem(showMain)
+
+        if preferences.showConnectivityQualityInMenu, let ov = store.overview {
+            let dnsQuality: String? = {
+                switch (ov.tier1DnsRttMs, ov.tier2DnsRttMs) {
+                case let (t1?, t2?): return "DNS \(t1)/\(t2) ms"
+                case let (t1?, nil): return "DNS \(t1) ms"
+                case let (nil, t2?): return "DNS \(t2) ms"
+                case (nil, nil): return nil
+                }
+            }()
+            if let dnsQuality {
+                let qualityItem = makeDualColumnItem(
+                    left: "Connectivity",
+                    right: dnsQuality,
+                    rightColor: .secondaryLabelColor,
+                    action: nil
+                )
+                qualityItem.isEnabled = false
+                menu.addItem(qualityItem)
+            }
+        }
 
         // 3. Separator.
         menu.addItem(.separator())
@@ -287,12 +330,14 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         copyShellItem.target = self
         menu.addItem(copyShellItem)
 
-        // 15-18. Modules, Profile, Show Speed in Menu Bar.
+        // 15-18. Modules (optional), Profile, Show Speed in Menu Bar.
         menu.addItem(.separator())
 
-        let modulesItem = NSMenuItem(title: "Modules", action: nil, keyEquivalent: "")
-        modulesItem.submenu = buildModulesSubmenu()
-        menu.addItem(modulesItem)
+        if preferences.showModulesMenuInMenuBar {
+            let modulesItem = NSMenuItem(title: "Modules", action: nil, keyEquivalent: "")
+            modulesItem.submenu = buildModulesSubmenu()
+            menu.addItem(modulesItem)
+        }
 
         let profileItem = makeDualColumnItem(
             left: "Profile",

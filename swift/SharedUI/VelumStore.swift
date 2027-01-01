@@ -17,6 +17,7 @@ public final class VelumStore {
     public var selectedFlowId: UInt64?
     public var profiles: [ProfileInfo] = []
     public var compiledProfile: ProfileView?
+    public var daemonSettings: DaemonSettingsView?
     public var rawProfileName: String = ""
     public var rawProfileText: String = ""
     public var rawProfileDirty: Bool = false
@@ -609,12 +610,171 @@ public final class VelumStore {
     }
 
     public func loadConfiguration() async {
+        await refreshDaemonSettings()
         await refreshProfiles()
         await refreshCompiledProfile()
         await refreshRawProfile(force: !rawProfileDirty)
         await refreshExternalResources(fetchRemote: false)
         await refreshModules()
         await refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
+    }
+
+    public func refreshDaemonSettings() async {
+        do {
+            let response = try await controlTransport.send(.getDaemonSettings)
+            switch response {
+            case let .daemonSettings(settings):
+                daemonSettings = settings
+            case let .error(code, message):
+                lastError = "Failed to load daemon settings (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+            connectionError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func updateDaemonSettings(_ patch: DaemonSettingsPatch) async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(.updateDaemonSettings(patch))
+            switch response {
+            case let .daemonSettings(settings):
+                daemonSettings = settings
+                lastError = nil
+                if patch.profileDir != nil {
+                    rawProfileDirty = false
+                    await refreshProfiles()
+                    await refreshCompiledProfile()
+                    await refreshRawProfile(force: true)
+                    await refreshOverview()
+                    await refreshPolicies()
+                }
+                return true
+            case let .error(code, message):
+                lastError = "Failed to update settings (\(code.rawValue)): \(message)"
+                return false
+            default:
+                lastError = "Unexpected response to update_daemon_settings"
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func createProfile(name: String) async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(.createProfile(name: name))
+            switch response {
+            case let .profiles(list):
+                profiles = list
+                lastError = nil
+                return true
+            case let .error(code, message):
+                lastError = "Failed to create profile (\(code.rawValue)): \(message)"
+                return false
+            default:
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func deleteProfile(name: String) async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(.deleteProfile(name: name))
+            switch response {
+            case let .profiles(list):
+                profiles = list
+                lastError = nil
+                return true
+            case let .error(code, message):
+                lastError = "Failed to delete profile (\(code.rawValue)): \(message)"
+                return false
+            default:
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func installProfileFromUrl(
+        url: String,
+        name: String?,
+        activate: Bool
+    ) async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(
+                .installProfileFromUrl(url: url, name: name, activate: activate)
+            )
+            switch response {
+            case let .profiles(list):
+                profiles = list
+                lastError = nil
+                if activate {
+                    rawProfileDirty = false
+                    await refreshCompiledProfile()
+                    await refreshRawProfile(force: true)
+                    await refreshOverview()
+                    await refreshPolicies()
+                    await refreshDaemonSettings()
+                }
+                return true
+            case let .error(code, message):
+                lastError = "Install profile failed (\(code.rawValue)): \(message)"
+                return false
+            default:
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func updateGeoIpDatabase() async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(.refreshExternalResources(name: "mmdb"))
+            switch response {
+            case let .externalResources(items):
+                externalResources = items
+                lastError = nil
+                await refreshDaemonSettings()
+                return true
+            case let .error(code, message):
+                lastError = "GeoIP update failed (\(code.rawValue)): \(message)"
+                return false
+            default:
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
     }
 
     public func refreshModules() async {

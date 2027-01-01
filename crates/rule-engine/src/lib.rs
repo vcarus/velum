@@ -9,6 +9,7 @@ mod engine;
 mod mmdb;
 mod parser;
 mod rule;
+mod ruleset_accel;
 mod trie;
 mod types;
 
@@ -26,6 +27,7 @@ pub use parser::{
     parse_domain_set_matcher, parse_rule_line, parse_rule_set, parse_rules_text,
 };
 pub use rule::{CompiledRule, CompiledRuleKind, Condition, RuleSetEntry};
+pub use ruleset_accel::RuleSetAccelerator;
 pub use trie::DomainTrie;
 pub use types::{
     CompileWarning, IpCidrNet, PortRange, PortSpec, ProtocolPredicate, RuleAction, RuleAttribution,

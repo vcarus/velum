@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use socket2::SockRef;
 use tokio::io::{AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpSocket, UdpSocket};
@@ -30,6 +31,10 @@ const DIRECT_UDP_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// Maximum UDP payload accepted on a direct OS socket (`65,535 - 20 IP - 8 UDP`).
 const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
+
+/// Target OS socket receive and send buffer size (`2 MiB`, best-effort) for direct UDP sockets so
+/// bursty QUIC and media streams avoid silent kernel drops (V005).
+const DIRECT_UDP_SOCKET_BUF_BYTES: usize = 2 * 1024 * 1024;
 
 /// Hook returning the kernel interface index of the current primary physical network interface so
 /// direct sockets bind `IP_BOUND_IF` / `IPV6_BOUND_IF` on Apple platforms and never loop into
@@ -160,7 +165,10 @@ fn bind_direct_udp_socket(
     };
     let std_sock = std::net::UdpSocket::bind(bind_addr)?;
     std_sock.set_nonblocking(true)?;
-    bind_sock_ref_interface(SockRef::from(&std_sock), is_ipv6, interface)?;
+    let sock_ref = SockRef::from(&std_sock);
+    let _ = sock_ref.set_recv_buffer_size(DIRECT_UDP_SOCKET_BUF_BYTES);
+    let _ = sock_ref.set_send_buffer_size(DIRECT_UDP_SOCKET_BUF_BYTES);
+    bind_sock_ref_interface(sock_ref, is_ipv6, interface)?;
     Ok(Arc::new(UdpSocket::from_std(std_sock)?))
 }
 
@@ -238,15 +246,12 @@ impl DirectOutbound {
 
     #[cfg(test)]
     pub(crate) fn create_udp_datagram_for_test(&self) -> DirectUdpDatagram {
-        DirectUdpDatagram {
-            sockets: Mutex::new(DirectUdpSockets::default()),
-            socket_added: Notify::new(),
-            dns: self.dns.clone(),
-            ip_version: self.ip_version,
-            interface_provider: self.interface_provider.clone(),
-            destination_interface_resolver: self.destination_interface_resolver.clone(),
-            dns_cache: Mutex::new(HashMap::new()),
-        }
+        DirectUdpDatagram::new(
+            self.dns.clone(),
+            self.ip_version,
+            self.interface_provider.clone(),
+            self.destination_interface_resolver.clone(),
+        )
     }
 }
 
@@ -324,24 +329,62 @@ impl OutboundDialer for DirectOutbound {
         // Defer socket creation until the destination IP is known in `send()` so loopback targets
         // (including `"localhost"` resolved via Tier-1 DNS) bind an unbound loopback slot rather
         // than inheriting a physical `IP_BOUND_IF` socket that fails with `EHOSTUNREACH` (V001).
-        let boxed: Box<dyn ProxyDatagram> = Box::new(DirectUdpDatagram {
-            sockets: Mutex::new(DirectUdpSockets::default()),
-            socket_added: Notify::new(),
-            dns: self.dns.clone(),
-            ip_version: self.ip_version,
-            interface_provider: self.interface_provider.clone(),
-            destination_interface_resolver: self.destination_interface_resolver.clone(),
-            dns_cache: Mutex::new(HashMap::new()),
-        });
+        let boxed: Box<dyn ProxyDatagram> = Box::new(DirectUdpDatagram::new(
+            self.dns.clone(),
+            self.ip_version,
+            self.interface_provider.clone(),
+            self.destination_interface_resolver.clone(),
+        ));
         Box::pin(std::future::ready(Ok(boxed)))
     }
 }
+
+type PhysSocketKey = (bool, Option<NonZeroU32>);
 
 #[derive(Default)]
 struct DirectUdpSockets {
     /// Non-loopback sockets keyed by `(is_ipv6, bound_interface_index)` so one association can
     /// reach both the primary NIC (`en0`) and local host bridges (`bridge102`) cleanly (V001).
-    phys: HashMap<(bool, Option<NonZeroU32>), Arc<UdpSocket>>,
+    phys: HashMap<PhysSocketKey, Arc<UdpSocket>>,
+    v4_loop: Option<Arc<UdpSocket>>,
+    v6_loop: Option<Arc<UdpSocket>>,
+}
+
+impl DirectUdpSockets {
+    /// Rebuilds the immutable lock-free read snapshot whenever a new socket slot is inserted (at
+    /// most 1 to 4 times per UDP association, V005).
+    fn to_snapshot(&self) -> Arc<DirectUdpSnapshot> {
+        let mut all = Vec::with_capacity(self.phys.len() + 2);
+        if let Some(sock) = &self.v4_loop {
+            all.push(Arc::clone(sock));
+        }
+        if let Some(sock) = &self.v6_loop {
+            all.push(Arc::clone(sock));
+        }
+        let mut first_phys = None;
+        for (&key, sock) in &self.phys {
+            if first_phys.is_none() {
+                first_phys = Some((key, Arc::clone(sock)));
+            }
+            all.push(Arc::clone(sock));
+        }
+        Arc::new(DirectUdpSnapshot {
+            all,
+            first_phys,
+            phys: self.phys.clone(),
+            v4_loop: self.v4_loop.clone(),
+            v6_loop: self.v6_loop.clone(),
+        })
+    }
+}
+
+/// Lock-free read snapshot for steady-state [`DirectUdpDatagram`] `send()` and `recv()` calls so
+/// neither datapath takes an async mutex or allocates a socket `Vec` per packet (V005).
+#[derive(Default)]
+struct DirectUdpSnapshot {
+    all: Vec<Arc<UdpSocket>>,
+    first_phys: Option<(PhysSocketKey, Arc<UdpSocket>)>,
+    phys: HashMap<PhysSocketKey, Arc<UdpSocket>>,
     v4_loop: Option<Arc<UdpSocket>>,
     v6_loop: Option<Arc<UdpSocket>>,
 }
@@ -356,6 +399,10 @@ struct CachedDnsEntry {
 /// bounded per-association cache (V001).
 pub(crate) struct DirectUdpDatagram {
     sockets: Mutex<DirectUdpSockets>,
+    snapshot: ArcSwap<DirectUdpSnapshot>,
+    /// Reusable receive buffer lazily allocated once to `MAX_UDP_DATAGRAM_BYTES` on first `recv`,
+    /// avoiding 65 KiB zero-fill allocations per UDP packet (V005).
+    recv_buf: Mutex<Vec<u8>>,
     socket_added: Notify,
     dns: Option<Arc<dyn DnsResolver>>,
     ip_version: IpVersionPref,
@@ -365,6 +412,24 @@ pub(crate) struct DirectUdpDatagram {
 }
 
 impl DirectUdpDatagram {
+    fn new(
+        dns: Option<Arc<dyn DnsResolver>>,
+        ip_version: IpVersionPref,
+        interface_provider: Option<InterfaceIndexProvider>,
+        destination_interface_resolver: Option<DestinationInterfaceResolver>,
+    ) -> Self {
+        Self {
+            sockets: Mutex::new(DirectUdpSockets::default()),
+            snapshot: ArcSwap::from_pointee(DirectUdpSnapshot::default()),
+            recv_buf: Mutex::new(Vec::new()),
+            socket_added: Notify::new(),
+            dns,
+            ip_version,
+            interface_provider,
+            destination_interface_resolver,
+            dns_cache: Mutex::new(HashMap::new()),
+        }
+    }
     async fn resolve_send_addr(&self, target: &TargetAddr) -> Result<SocketAddr, DialError> {
         if target.port == 0 {
             return Err(DialError::PreConnect(
@@ -425,6 +490,17 @@ impl DirectUdpDatagram {
         let is_ipv6 = ip.is_ipv6();
         let is_loopback = ip.is_loopback();
         if is_loopback {
+            {
+                let snap = self.snapshot.load();
+                let cached = if is_ipv6 {
+                    &snap.v6_loop
+                } else {
+                    &snap.v4_loop
+                };
+                if let Some(sock) = cached {
+                    return Ok(Arc::clone(sock));
+                }
+            }
             let mut guard = self.sockets.lock().await;
             let slot = if is_ipv6 {
                 &mut guard.v6_loop
@@ -439,6 +515,7 @@ impl DirectUdpDatagram {
             // (V001).
             let sock = bind_direct_udp_socket(is_ipv6, None).map_err(DialError::PostConnect)?;
             *slot = Some(Arc::clone(&sock));
+            self.snapshot.store(guard.to_snapshot());
             drop(guard);
             self.socket_added.notify_waiters();
             return Ok(sock);
@@ -450,12 +527,24 @@ impl DirectUdpDatagram {
             self.interface_provider.as_ref().and_then(|hook| hook())
         };
         let key = (is_ipv6, interface);
+        {
+            let snap = self.snapshot.load();
+            if let Some((first_key, sock)) = &snap.first_phys
+                && *first_key == key
+            {
+                return Ok(Arc::clone(sock));
+            }
+            if let Some(sock) = snap.phys.get(&key) {
+                return Ok(Arc::clone(sock));
+            }
+        }
         let mut guard = self.sockets.lock().await;
         if let Some(sock) = guard.phys.get(&key) {
             return Ok(Arc::clone(sock));
         }
         let sock = bind_direct_udp_socket(is_ipv6, interface).map_err(DialError::PostConnect)?;
         guard.phys.insert(key, Arc::clone(&sock));
+        self.snapshot.store(guard.to_snapshot());
         drop(guard);
         self.socket_added.notify_waiters();
         Ok(sock)
@@ -490,11 +579,27 @@ impl DirectUdpDatagram {
     }
 }
 
-async fn recv_any_udp(socks: &[Arc<UdpSocket>]) -> Result<(TargetAddr, PacketBuf), DialError> {
-    let mut buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
+async fn recv_any_udp(
+    socks: &[Arc<UdpSocket>],
+    buf: &mut [u8],
+) -> Result<(TargetAddr, PacketBuf), DialError> {
+    if let [only] = socks {
+        return std::future::poll_fn(|cx| {
+            let mut read_buf = ReadBuf::new(buf);
+            match only.poll_recv_from(cx, &mut read_buf) {
+                Poll::Ready(Ok(src)) => Poll::Ready(Ok((
+                    TargetAddr::from_socket_addr(src),
+                    PacketBuf::from_payload(read_buf.filled()),
+                ))),
+                Poll::Ready(Err(err)) => Poll::Ready(Err(DialError::PostConnect(err))),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await;
+    }
     std::future::poll_fn(|cx| {
         for sock in socks {
-            let mut read_buf = ReadBuf::new(&mut buf);
+            let mut read_buf = ReadBuf::new(buf);
             match sock.poll_recv_from(cx, &mut read_buf) {
                 Poll::Ready(Ok(src)) => {
                     return Poll::Ready(Ok((
@@ -533,35 +638,25 @@ impl ProxyDatagram for DirectUdpDatagram {
 
     fn recv(&self) -> BoxFuture<'_, Result<(TargetAddr, PacketBuf), DialError>> {
         Box::pin(async move {
+            let mut recv_buf = self.recv_buf.lock().await;
+            if recv_buf.is_empty() {
+                recv_buf.resize(MAX_UDP_DATAGRAM_BYTES, 0);
+            }
             loop {
-                // Register and enable the waiter before locking `self.sockets` so a concurrent
+                // Register and enable the waiter before reading `self.snapshot` so a concurrent
                 // `send()` opening a new slot cannot miss waking this receiver.
                 let notified = self.socket_added.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
 
-                let active_socks: Vec<Arc<UdpSocket>> = {
-                    let guard = self.sockets.lock().await;
-                    let mut list = Vec::with_capacity(guard.phys.len() + 2);
-                    if let Some(sock) = &guard.v4_loop {
-                        list.push(Arc::clone(sock));
-                    }
-                    if let Some(sock) = &guard.v6_loop {
-                        list.push(Arc::clone(sock));
-                    }
-                    for sock in guard.phys.values() {
-                        list.push(Arc::clone(sock));
-                    }
-                    list
-                };
-
-                if active_socks.is_empty() {
+                let snap = self.snapshot.load_full();
+                if snap.all.is_empty() {
                     notified.await;
                     continue;
                 }
 
                 tokio::select! {
-                    res = recv_any_udp(&active_socks) => return res,
+                    res = recv_any_udp(&snap.all, &mut recv_buf) => return res,
                     () = notified => {
                         // A new socket slot became active while awaiting; re-poll including it.
                         continue;

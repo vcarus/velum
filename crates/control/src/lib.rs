@@ -21,12 +21,13 @@ pub use logs::{
 pub use rpc::{ControlHandler, MAX_CONTROL_FRAME_BYTES, RpcError, read_frame, write_frame};
 pub use schema::{
     ConfigDiffOverlayItem, ConfigDiffReport, ConfigMutation, ConnectionFilter, ConnectionSnapshot,
-    ControlErrorCode, ControlRequest, ControlResponse, DiagnosticsBundle, DnsProbeResult,
-    DryRunRuleResult, ExternalResourceKind, ExternalResourceStatus, FakeIpEntry, GeneralView,
-    GroupMemberStatus, HttpProbeReport, LatencyProbeResult, LockdownState, ModuleView,
-    OverviewSnapshot, PoliciesSnapshot, PolicyCard, ProfileInfo, ProfileView, ProxyGroupCard,
-    ProxyGroupView, ProxyView, RuleExplainReport, RuleExplainStepView, RuleHitStatView,
-    SurgeImportPreview, TelegramLinksResponse, TrafficTotals, apply_config_mutations,
+    ControlErrorCode, ControlRequest, ControlResponse, DEFAULT_GEOIP_MMDB_URL, DaemonSettingsPatch,
+    DaemonSettingsView, DiagnosticsBundle, DnsProbeResult, DryRunRuleResult, ExternalResourceKind,
+    ExternalResourceStatus, FakeIpEntry, GeneralView, GroupMemberStatus, HttpProbeReport,
+    LatencyProbeResult, LockdownState, ModuleView, OverviewSnapshot, PoliciesSnapshot, PolicyCard,
+    ProfileInfo, ProfileView, ProxyGroupCard, ProxyGroupView, ProxyView, RuleExplainReport,
+    RuleExplainStepView, RuleHitStatView, SurgeImportPreview, TelegramLinksResponse, TrafficTotals,
+    apply_config_mutations,
 };
 pub use server::serve_control_stream;
 #[cfg(unix)]

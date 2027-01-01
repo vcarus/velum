@@ -23,7 +23,8 @@ use velum_config_surge::{
     WarningCode, compute_policy_priority_multiplier, expand_inline_group_members,
 };
 use velum_control::{
-    ExternalResourceKind, ExternalResourceStatus, LockdownState, RedactedLogBuffer, redact_secrets,
+    DEFAULT_GEOIP_MMDB_URL, DaemonSettingsView, ExternalResourceKind, ExternalResourceStatus,
+    LockdownState, RedactedLogBuffer, redact_secrets,
 };
 use velum_core_types::{
     BoxFuture, DialError, DomainSource, InboundSource, OutboundDialer, ProxyDatagram, ProxyStream,
@@ -69,8 +70,13 @@ use crate::modules::{
     load_enabled_modules, load_module_registry, now_unix_secs, refresh_remote_modules,
 };
 use crate::resources::{
-    DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS, LoadedExternalResources, collect_resource_descriptors,
+    DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS, LoadedExternalResources, MAX_GEOIP_MMDB_BYTES,
+    collect_resource_descriptors, download_and_install_geoip_mmdb, is_geoip_resource_name,
     is_http_url, load_external_resources_cache_first, refresh_remote_resources_matching,
+};
+use crate::settings::{
+    GEOIP_WEEKLY_REFRESH_MS, PersistedDaemonSettings, effective_geoip_url, effective_log_level,
+    geoip_mmdb_path, load_daemon_settings, now_unix_ms, save_daemon_settings,
 };
 use crate::tun_bridge::{
     EnhancedGeneralSnapshot, EnhancedModeError, RunningEnhancedSession, map_helper_lockdown_state,
@@ -87,6 +93,10 @@ pub(crate) enum CaptiveBypassError {
     /// Transport or internal helper failure.
     Internal(String),
 }
+
+/// Built-in minimal Surge-compatible default profile materialized on cold start when the profile
+/// directory contains no `.conf` files (never injects any default `rule-dns-server`, V001).
+pub const BUILTIN_DEFAULT_PROFILE: &str = include_str!("../../../docs/Default.conf");
 
 /// Default HTTP latency probe URL when `proxy-test-url` is not specified in `[General]`.
 pub const DEFAULT_PROBE_HTTP_URL: &str = "http://cp.cloudflare.com/generate_204";
@@ -603,8 +613,9 @@ impl ListenerSupervisor {
 /// Shared daemon state owned by [`VelumRuntime`] and accessed by [`DaemonControlHandler`].
 pub(crate) struct DaemonState {
     pub started_at: Instant,
-    pub profile_dir: PathBuf,
+    pub profile_dir: RwLock<PathBuf>,
     pub state_dir: PathBuf,
+    pub daemon_settings: RwLock<PersistedDaemonSettings>,
     pub control_socket: PathBuf,
     pub helper_engine_socket: PathBuf,
     pub dns_listen_arg: Option<SocketAddr>,
@@ -640,6 +651,143 @@ pub(crate) struct DaemonState {
 }
 
 impl DaemonState {
+    /// Returns the currently active profile directory path.
+    pub(crate) fn current_profile_dir(&self) -> PathBuf {
+        self.profile_dir
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Returns whether external file-watcher auto-reload is currently enabled.
+    pub(crate) fn auto_reload_enabled(&self) -> bool {
+        self.daemon_settings
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .auto_reload_profile
+    }
+
+    /// Synchronizes [`RedactedLogBuffer`]'s dynamic capture threshold from machine-local override
+    /// or `[General] loglevel` without modifying `.conf` files.
+    pub(crate) fn sync_log_level(&self, profile: &VelumProfile) {
+        let settings = self
+            .daemon_settings
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        self.log_buffer
+            .set_max_level(effective_log_level(&settings, profile));
+    }
+
+    /// Builds a [`DaemonSettingsView`] snapshot for `GetDaemonSettings` and `UpdateDaemonSettings`.
+    pub(crate) fn daemon_settings_view(&self) -> DaemonSettingsView {
+        let settings = self
+            .daemon_settings
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let profile_dir = self.current_profile_dir();
+        let (active_profile, profile) = {
+            let guard = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (guard.name.clone(), guard.profile.clone())
+        };
+        let eff_geoip = effective_geoip_url(&settings, &profile);
+        let eff_log = effective_log_level(&settings, &profile);
+        let mmdb_on_disk = geoip_mmdb_path(&self.state_dir).is_file()
+            || (!is_http_url(&eff_geoip) && Path::new(&eff_geoip).is_file());
+        DaemonSettingsView {
+            profile_dir: profile_dir.display().to_string(),
+            active_profile,
+            auto_reload_profile: settings.auto_reload_profile,
+            effective_log_level: eff_log,
+            log_level_override: settings.log_level_override,
+            state_dir: self.state_dir.display().to_string(),
+            geoip_default_url: DEFAULT_GEOIP_MMDB_URL.to_owned(),
+            geoip_custom_url: settings.geoip_custom_url,
+            effective_geoip_url: eff_geoip,
+            auto_update_geoip_weekly: settings.auto_update_geoip_weekly,
+            geoip_last_updated_unix_ms: settings.geoip_last_updated_unix_ms,
+            geoip_installed: mmdb_on_disk,
+        }
+    }
+
+    /// Downloads, validates, and atomically installs the effective GeoIP `Country.mmdb` into
+    /// `<state_dir>/Country.mmdb`, persists `geoip_last_updated_unix_ms`, and reloads the active
+    /// profile's `GeoAsnLookup` snapshot.
+    pub(crate) async fn refresh_geoip_database(self: &Arc<Self>) -> Result<()> {
+        let (settings, profile) = {
+            let s = self
+                .daemon_settings
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let p = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .profile
+                .clone();
+            (s, p)
+        };
+        let url = effective_geoip_url(&settings, &profile);
+        let dialer = self.make_failover_fetch_dialer(profile);
+        let updated_ms =
+            download_and_install_geoip_mmdb(&url, &self.state_dir, &self.fetcher, &dialer).await?;
+        {
+            let mut guard = self
+                .daemon_settings
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.geoip_last_updated_unix_ms = Some(updated_ms);
+            let snapshot = guard.clone();
+            drop(guard);
+            let _ = save_daemon_settings(&self.state_dir, &snapshot);
+        }
+        let (cur_name, cur_path, cur_raw) = {
+            let guard = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                guard.name.clone(),
+                guard.path.clone(),
+                guard.raw_text.clone(),
+            )
+        };
+        let _ = self.apply_profile(cur_name, cur_path, cur_raw).await?;
+        Ok(())
+    }
+
+    /// Returns `true` when automatic weekly GeoIP refresh is enabled and due.
+    pub(crate) fn is_weekly_geoip_due(&self) -> bool {
+        let settings = self
+            .daemon_settings
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if !settings.auto_update_geoip_weekly {
+            return false;
+        }
+        let profile = self
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .clone();
+        let url = effective_geoip_url(&settings, &profile);
+        if !is_http_url(&url) {
+            return false;
+        }
+        let now = now_unix_ms();
+        match settings.geoip_last_updated_unix_ms {
+            None => !geoip_mmdb_path(&self.state_dir).is_file(),
+            Some(last) => now.saturating_sub(last) >= GEOIP_WEEKLY_REFRESH_MS,
+        }
+    }
+
     /// Applies a validated profile document from disk or RPC, hot-reloading `bauta` in place,
     /// swapping `RouterEngine` and `PolicyRegistry` atomically, and rebinding only listeners whose
     /// configuration changed (V001).
@@ -662,9 +810,10 @@ impl DaemonState {
         profile_path: PathBuf,
         raw_text: String,
     ) -> Result<VelumProfile> {
+        let profile_dir = self.current_profile_dir();
         let doc = ProfileDocument::parse(&raw_text)
             .map_err(|err| anyhow!("profile CST parse failed: {err}"))?;
-        let loaded_modules = load_enabled_modules(&self.profile_dir, &self.state_dir);
+        let loaded_modules = load_enabled_modules(&profile_dir, &self.state_dir);
         let module_inputs: Vec<SgModuleInput<'_>> = loaded_modules
             .iter()
             .map(|m| SgModuleInput {
@@ -677,8 +826,21 @@ impl DaemonState {
             .compile_with_modules(&module_inputs)
             .map_err(|err| anyhow!("profile compile failed: {err}"))?;
 
-        let loaded_ext =
-            load_external_resources_cache_first(&profile, &self.cache, &self.profile_dir).await;
+        let eff_geoip_url = {
+            let settings = self
+                .daemon_settings
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            effective_geoip_url(&settings, &profile)
+        };
+        let loaded_ext = load_external_resources_cache_first(
+            &profile,
+            &self.cache,
+            &profile_dir,
+            &self.state_dir,
+            &eff_geoip_url,
+        )
+        .await;
         let geo_asn = self
             .options
             .geo_asn_override
@@ -745,6 +907,7 @@ impl DaemonState {
             Arc::clone(&self.policy_lookup),
             &plan,
             dns_trait,
+            Arc::clone(&self.iface_monitor),
             Arc::clone(&iface_provider),
             Arc::clone(&dest_iface_resolver),
             &existing_bautas,
@@ -864,7 +1027,7 @@ impl DaemonState {
 
         // Persist updated active profile metadata before reconciling Enhanced Mode and system proxy
         // so `set_system_proxy` observes the updated `skip-proxy` list.
-        let disk_fp = compute_disk_fingerprint(&profile_path, &self.profile_dir, &self.state_dir);
+        let disk_fp = compute_disk_fingerprint(&profile_path, &profile_dir, &self.state_dir);
         {
             let mut active = self
                 .active_profile
@@ -881,6 +1044,7 @@ impl DaemonState {
             active.geo_asn = geo_asn;
         }
         *self.disk_fingerprint.lock().await = Some(disk_fp);
+        self.sync_log_level(&profile);
         {
             let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
             tel.last_reload_error = None;
@@ -1320,6 +1484,18 @@ impl DaemonState {
         self: &Arc<Self>,
         name: Option<&str>,
     ) -> Result<Vec<ExternalResourceStatus>> {
+        if let Some(target) = name
+            && is_geoip_resource_name(target)
+        {
+            self.refresh_geoip_database().await?;
+            let statuses = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .external_resources
+                .clone();
+            return Ok(statuses);
+        }
         let _ = self.refresh_external_resources_staged(name, false).await?;
         let statuses = self
             .active_profile
@@ -1453,9 +1629,10 @@ impl DaemonState {
 
         let should_refresh_modules = !only_due
             || has_due_remote_module(&self.state_dir, now, DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS);
+        let cur_profile_dir = self.current_profile_dir();
         let mod_updated = if should_refresh_modules {
             let (m_upd, m_errs) = refresh_remote_modules(
-                &self.profile_dir,
+                &cur_profile_dir,
                 &self.state_dir,
                 name,
                 &self.module_lock,
@@ -1928,12 +2105,49 @@ impl VelumRuntime {
         options: EngineOptions,
         log_buffer: Arc<RedactedLogBuffer>,
     ) -> Result<Self> {
-        let paths = cli.resolve_paths()?;
+        let mut paths = cli.resolve_paths()?;
+        ensure_private_dir(&paths.state_dir, true).with_context(|| {
+            format!(
+                "failed to create state directory '{}'",
+                paths.state_dir.display()
+            )
+        })?;
+        let daemon_settings = load_daemon_settings(&paths.state_dir);
+        let explicit_config = cli.config.is_some();
+
+        if !explicit_config {
+            if let Some(ref custom_dir) = daemon_settings.custom_profile_dir
+                && custom_dir.is_dir()
+            {
+                paths.profile_dir = custom_dir.clone();
+                paths.config_path = paths.profile_dir.join("Default.conf");
+            }
+            if let Some(ref saved_active) = daemon_settings.active_profile_name {
+                let candidate = paths.profile_dir.join(format!("{saved_active}.conf"));
+                if candidate.is_file() {
+                    paths.config_path = candidate;
+                    paths.profile_name = saved_active.clone();
+                }
+            }
+        }
+
+        let (resolved_config_path, resolved_profile_name) = materialize_default_profile_if_needed(
+            &paths.config_path,
+            &paths.profile_dir,
+            explicit_config,
+        )?;
+        paths.config_path = resolved_config_path;
+        paths.profile_name = resolved_profile_name;
+
         let raw_text = tokio::fs::read_to_string(&paths.config_path)
             .await
             .with_context(|| format!("failed to read profile '{}'", paths.config_path.display()))?;
 
-        let state = Self::init_state(&cli, &paths, options, log_buffer).await?;
+        if let Some(override_level) = daemon_settings.log_level_override {
+            log_buffer.set_max_level(override_level);
+        }
+
+        let state = Self::init_state(&cli, &paths, daemon_settings, options, log_buffer).await?;
         state.sync_initial_helper_status().await;
         let profile = state
             .apply_profile(
@@ -2056,8 +2270,9 @@ impl VelumRuntime {
             }
         });
 
-        // Periodic 60-second background check conditionally refreshing due external resources
-        // and remote `.sgmodule` files (hot-reloading only when a payload actually changed).
+        // Periodic 60-second background check conditionally refreshing due external resources,
+        // remote `.sgmodule` files, and weekly GeoIP `Country.mmdb` (hot-reloading only when a
+        // payload actually changed).
         let refresh_state = Arc::clone(&state);
         let mut refresh_shutdown = state.shutdown_tx.subscribe();
         let refresh_task = tokio::spawn(async move {
@@ -2074,6 +2289,11 @@ impl VelumRuntime {
                         {
                             warn!(error = %err, "periodic external resource refresh failed");
                         }
+                        if refresh_state.is_weekly_geoip_due()
+                            && let Err(err) = refresh_state.refresh_geoip_database().await
+                        {
+                            warn!(error = %err, "periodic weekly GeoIP refresh failed");
+                        }
                     }
                     _ = wait_shutdown_flag(&mut refresh_shutdown) => break,
                 }
@@ -2082,8 +2302,8 @@ impl VelumRuntime {
 
         // Zero-dependency debounced file watcher polling active `.conf`, `modules.json`, and
         // `modules/*.sgmodule` every 750 ms (250 ms stability debounce before calling
-        // `reload_from_disk`, preserving the running profile and recording `last_reload_error` on
-        // invalid edits, V001).
+        // `reload_from_disk`, gated by `daemon_settings.auto_reload_profile`, preserving the
+        // running profile and recording `last_reload_error` on invalid edits, V001).
         let watch_state = Arc::clone(&state);
         let mut watch_shutdown = state.shutdown_tx.subscribe();
         let watcher_task = tokio::spawn(async move {
@@ -2093,15 +2313,19 @@ impl VelumRuntime {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        if !watch_state.auto_reload_enabled() {
+                            continue;
+                        }
                         let active_path = watch_state
                             .active_profile
                             .read()
                             .unwrap_or_else(|p| p.into_inner())
                             .path
                             .clone();
+                        let watch_profile_dir = watch_state.current_profile_dir();
                         let observed = compute_disk_fingerprint(
                             &active_path,
-                            &watch_state.profile_dir,
+                            &watch_profile_dir,
                             &watch_state.state_dir,
                         );
                         let baseline = watch_state.disk_fingerprint.lock().await.clone();
@@ -2122,15 +2346,19 @@ impl VelumRuntime {
                                 .unwrap_or_else(|p| p.into_inner())
                                 .path
                                 .clone();
+                            let cur_dir = watch_state.current_profile_dir();
                             let next = compute_disk_fingerprint(
                                 &cur_path,
-                                &watch_state.profile_dir,
+                                &cur_dir,
                                 &watch_state.state_dir,
                             );
                             if next == stable {
                                 break;
                             }
                             stable = next;
+                        }
+                        if !watch_state.auto_reload_enabled() {
+                            continue;
                         }
                         // Re-check against baseline in case an RPC save already applied this exact
                         // disk state during the debounce window.
@@ -2174,6 +2402,7 @@ impl VelumRuntime {
     async fn init_state(
         cli: &Cli,
         paths: &ResolvedPaths,
+        daemon_settings: PersistedDaemonSettings,
         options: EngineOptions,
         log_buffer: Arc<RedactedLogBuffer>,
     ) -> Result<Arc<DaemonState>> {
@@ -2192,7 +2421,8 @@ impl VelumRuntime {
 
         let cache = ResourceCache::new(paths.state_dir.join("cache"));
         let mut fetcher = ResourceFetcher::new()
-            .map_err(|err| anyhow!("failed to initialize HTTPS resource fetcher: {err}"))?;
+            .map_err(|err| anyhow!("failed to initialize HTTPS resource fetcher: {err}"))?
+            .with_max_body_bytes(MAX_GEOIP_MMDB_BYTES);
         if options.allow_loopback_http_fetch {
             fetcher = fetcher.with_allow_loopback_http(true);
         }
@@ -2250,8 +2480,9 @@ impl VelumRuntime {
 
         Ok(Arc::new(DaemonState {
             started_at: Instant::now(),
-            profile_dir: paths.profile_dir.clone(),
+            profile_dir: RwLock::new(paths.profile_dir.clone()),
             state_dir: paths.state_dir.clone(),
+            daemon_settings: RwLock::new(daemon_settings),
             control_socket: cli.control_socket.clone(),
             helper_engine_socket: cli.helper_engine_socket.clone(),
             dns_listen_arg: cli.dns_listen,
@@ -2361,6 +2592,84 @@ impl VelumRuntime {
         self.state.shutdown().await;
         let _ = std::fs::remove_file(&self.state.control_socket);
     }
+}
+
+/// Cold-start helper: when `config_path` does not exist and `profile_dir` contains zero `*.conf`
+/// files, creates `profile_dir` (`0700`) and atomically writes [`BUILTIN_DEFAULT_PROFILE`]
+/// (`0600`) without injecting any default `rule-dns-server` (V001).
+pub(crate) fn materialize_default_profile_if_needed(
+    config_path: &Path,
+    profile_dir: &Path,
+    explicit_config: bool,
+) -> Result<(PathBuf, String)> {
+    if config_path.exists() {
+        let name = config_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Default")
+            .to_owned();
+        return Ok((config_path.to_path_buf(), name));
+    }
+
+    let mut existing_confs: Vec<PathBuf> = std::fs::read_dir(profile_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("conf"))
+        .collect();
+    existing_confs.sort();
+
+    if existing_confs.is_empty() {
+        ensure_private_dir(profile_dir, false).with_context(|| {
+            format!(
+                "failed to create profile directory '{}'",
+                profile_dir.display()
+            )
+        })?;
+        let target = if explicit_config {
+            config_path.to_path_buf()
+        } else {
+            profile_dir.join("Default.conf")
+        };
+        atomic_write_private_file(&target, BUILTIN_DEFAULT_PROFILE.as_bytes())?;
+        let name = target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Default")
+            .to_owned();
+        return Ok((target, name));
+    }
+
+    if !explicit_config {
+        let preferred = existing_confs
+            .iter()
+            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("Default.conf"))
+            .or_else(|| {
+                existing_confs
+                    .iter()
+                    .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("default.conf"))
+            })
+            .unwrap_or(&existing_confs[0]);
+        let name = preferred
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Default")
+            .to_owned();
+        return Ok((preferred.clone(), name));
+    }
+
+    let name = config_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_owned();
+    Ok((config_path.to_path_buf(), name))
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path, enforce_existing: bool) -> Result<()> {
@@ -3688,6 +3997,7 @@ async fn build_outbounds(
     policy_lookup: Arc<SwappablePolicyLookup>,
     plan: &velum_outbound::ChainPlan,
     dns: Arc<dyn velum_core_types::DnsResolver>,
+    iface_monitor: Arc<PhysicalInterfaceMonitor>,
     iface_provider: InterfaceIndexProvider,
     dest_iface_resolver: DestinationInterfaceResolver,
     existing_bautas: &HashMap<String, Arc<BautaOutbound>>,
@@ -3746,15 +4056,25 @@ async fn build_outbounds(
             ) => Arc::new(RejectOutbound::new(name.clone())),
             ProxyConfig::Bauta(cfg) => {
                 let effective_ip_pref = effective_underlay_ip_pref(cfg.ip_version, general.ipv6);
+                let (proxy_iface_provider, proxy_dest_resolver) = make_proxy_interface_hooks(
+                    cfg.interface.as_deref(),
+                    &iface_provider,
+                    &dest_iface_resolver,
+                );
                 let carrier = build_masque_carrier(
                     cfg.underlying_proxy.as_deref(),
                     planned.outer_mtu_overhead,
-                    map_bauta_datapath(cfg.datapath),
+                    resolve_in_process_datapath(
+                        cfg.datapath,
+                        &cfg.host,
+                        cfg.interface.as_deref(),
+                        &iface_monitor,
+                    ),
                     &registry,
                     Arc::clone(&dns),
                     effective_ip_pref,
-                    Arc::clone(&iface_provider),
-                    Arc::clone(&dest_iface_resolver),
+                    proxy_iface_provider,
+                    proxy_dest_resolver,
                 )?;
                 let obfs_key = cfg
                     .obfuscation_key
@@ -3809,15 +4129,25 @@ async fn build_outbounds(
             }
             ProxyConfig::Masque(cfg) => {
                 let effective_ip_pref = effective_underlay_ip_pref(cfg.ip_version, general.ipv6);
+                let (proxy_iface_provider, proxy_dest_resolver) = make_proxy_interface_hooks(
+                    cfg.interface.as_deref(),
+                    &iface_provider,
+                    &dest_iface_resolver,
+                );
                 let carrier = build_masque_carrier(
                     cfg.underlying_proxy.as_deref(),
                     planned.outer_mtu_overhead,
-                    InProcessDatapath::default(),
+                    resolve_in_process_datapath(
+                        cfg.datapath,
+                        &cfg.host,
+                        cfg.interface.as_deref(),
+                        &iface_monitor,
+                    ),
                     &registry,
                     Arc::clone(&dns),
                     effective_ip_pref,
-                    Arc::clone(&iface_provider),
-                    Arc::clone(&dest_iface_resolver),
+                    proxy_iface_provider,
+                    proxy_dest_resolver,
                 )?;
                 let masque_cfg = MasqueConfig {
                     name: name.clone(),
@@ -3847,6 +4177,11 @@ async fn build_outbounds(
             }
             ProxyConfig::Shadowsocks(cfg) => {
                 let effective_ip_pref = effective_underlay_ip_pref(cfg.ip_version, general.ipv6);
+                let (proxy_iface_provider, proxy_dest_resolver) = make_proxy_interface_hooks(
+                    cfg.interface.as_deref(),
+                    &iface_provider,
+                    &dest_iface_resolver,
+                );
                 let carrier: Arc<dyn OutboundDialer> = match cfg.underlying_proxy.as_deref() {
                     Some(up) if !up.eq_ignore_ascii_case("DIRECT") => registry
                         .get(up)
@@ -3856,11 +4191,9 @@ async fn build_outbounds(
                             format!("{name}-underlay"),
                             Some(Arc::clone(&dns)),
                             effective_ip_pref,
-                            Some(Arc::clone(&iface_provider)),
+                            Some(proxy_iface_provider),
                         )
-                        .with_destination_interface_resolver(Some(
-                            Arc::clone(&dest_iface_resolver),
-                        )),
+                        .with_destination_interface_resolver(Some(proxy_dest_resolver)),
                     ),
                 };
                 let ss_cfg = ShadowsocksConfig {
@@ -3885,11 +4218,75 @@ async fn build_outbounds(
     Ok((registry, next_bautas, next_masques))
 }
 
-fn map_bauta_datapath(datapath: BautaDatapath) -> InProcessDatapath {
+fn make_proxy_interface_hooks(
+    explicit_interface: Option<&str>,
+    base_provider: &InterfaceIndexProvider,
+    base_dest_resolver: &DestinationInterfaceResolver,
+) -> (InterfaceIndexProvider, DestinationInterfaceResolver) {
+    let Some(trimmed) = explicit_interface.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (Arc::clone(base_provider), Arc::clone(base_dest_resolver));
+    };
+    let name_for_provider = trimmed.to_owned();
+    let name_for_dest = trimmed.to_owned();
+    let provider: InterfaceIndexProvider =
+        Arc::new(move || velum_platform_apple::resolve_interface_index_by_name(&name_for_provider));
+    let dest_resolver: DestinationInterfaceResolver = Arc::new(move |dst: IpAddr| {
+        if dst.is_loopback() {
+            None
+        } else {
+            velum_platform_apple::resolve_interface_index_by_name(&name_for_dest)
+        }
+    });
+    (provider, dest_resolver)
+}
+
+/// Resolves the direct OS UDP datapath for `bauta` and `masque` outbounds. Under
+/// [`BautaDatapath::Auto`], selects [`InProcessDatapath::Socket`] when `host` is a loopback IP,
+/// an explicit virtual `bridge*` / `vmenet*` interface is requested, or the destination routes out
+/// a secondary/virtual bridge interface where Apple `Network.framework` channels are unavailable
+/// (V005).
+fn resolve_in_process_datapath(
+    datapath: BautaDatapath,
+    host: &TargetHost,
+    explicit_interface: Option<&str>,
+    iface_monitor: &PhysicalInterfaceMonitor,
+) -> InProcessDatapath {
     match datapath {
-        BautaDatapath::Auto => InProcessDatapath::default(),
         BautaDatapath::NetworkFramework => InProcessDatapath::NetworkFramework,
         BautaDatapath::Socket => InProcessDatapath::Socket,
+        BautaDatapath::Auto => {
+            if let Some(ifname) = explicit_interface.map(str::trim).filter(|s| !s.is_empty()) {
+                let lower = ifname.to_ascii_lowercase();
+                if lower.starts_with("bridge")
+                    || lower.starts_with("vmenet")
+                    || lower.starts_with("lo")
+                {
+                    return InProcessDatapath::Socket;
+                }
+            }
+            if let TargetHost::Ip(ip) = host {
+                if ip.is_loopback() {
+                    return InProcessDatapath::Socket;
+                }
+                if let IpAddr::V4(v4) = ip {
+                    let [a, b, c, _] = v4.octets();
+                    if a == 192 && b == 168 && (c & 0x80) != 0 {
+                        return InProcessDatapath::Socket;
+                    }
+                }
+                if let Some(dst_idx) = iface_monitor.interface_for_destination(*ip) {
+                    if velum_platform_apple::is_virtual_bridge_interface_index(dst_idx) {
+                        return InProcessDatapath::Socket;
+                    }
+                    if let Some(primary) = iface_monitor.current()
+                        && dst_idx != primary.index
+                    {
+                        return InProcessDatapath::Socket;
+                    }
+                }
+            }
+            InProcessDatapath::default()
+        }
     }
 }
 
@@ -4394,5 +4791,131 @@ mod tests {
             .compile()
             .expect("compile");
         assert_eq!(pick_default_global_policy(&p4), "DIRECT");
+    }
+
+    #[test]
+    fn cold_start_materializes_default_conf_without_rule_dns_server() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("velumd-cold-start-{}-{unique}", std::process::id()));
+        let profile_dir = root.join("profiles");
+        let missing = profile_dir.join("default.conf");
+
+        let (created_path, name) =
+            materialize_default_profile_if_needed(&missing, &profile_dir, false)
+                .expect("cold-start materialization succeeds");
+        assert_eq!(name, "Default");
+        assert!(created_path.is_file());
+
+        let raw = std::fs::read_to_string(&created_path).expect("read created Default.conf");
+        assert!(!raw.contains("rule-dns-server"));
+        let compiled = ProfileDocument::parse(&raw)
+            .expect("parse materialized Default.conf")
+            .compile()
+            .expect("compile materialized Default.conf");
+        assert!(compiled.general.rule_dns_server.is_empty());
+        assert_eq!(compiled.general.dns_server, vec!["system"]);
+        assert_eq!(compiled.general.loglevel.as_deref(), Some("info"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_in_process_datapath_selects_socket_for_loopback_and_bridge_subnets() {
+        use std::net::Ipv4Addr;
+        use std::num::NonZeroU32;
+        use velum_platform_apple::{ConnectedSubnet, PrimaryInterface};
+
+        let monitor = PhysicalInterfaceMonitor::with_subnets_for_test(
+            Some(PrimaryInterface {
+                name: "en0".to_owned(),
+                index: NonZeroU32::new(4).expect("non-zero"),
+                ipv4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+                ipv6: None,
+            }),
+            vec![
+                ConnectedSubnet::new(
+                    "en0",
+                    NonZeroU32::new(4).expect("non-zero"),
+                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+                    24,
+                )
+                .expect("en0 subnet"),
+                ConnectedSubnet::new(
+                    "bridge102",
+                    NonZeroU32::new(19).expect("non-zero"),
+                    IpAddr::V4(Ipv4Addr::new(10, 211, 55, 2)),
+                    24,
+                )
+                .expect("bridge102 subnet"),
+            ],
+        );
+
+        assert_eq!(
+            resolve_in_process_datapath(
+                BautaDatapath::Auto,
+                &TargetHost::from_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                None,
+                &monitor
+            ),
+            InProcessDatapath::Socket
+        );
+        assert_eq!(
+            resolve_in_process_datapath(
+                BautaDatapath::Auto,
+                &TargetHost::from_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 215, 2))),
+                None,
+                &monitor
+            ),
+            InProcessDatapath::Socket
+        );
+        assert_eq!(
+            resolve_in_process_datapath(
+                BautaDatapath::Auto,
+                &TargetHost::from_ip(IpAddr::V4(Ipv4Addr::new(10, 211, 55, 9))),
+                None,
+                &monitor
+            ),
+            InProcessDatapath::Socket
+        );
+        assert_eq!(
+            resolve_in_process_datapath(
+                BautaDatapath::Auto,
+                &TargetHost::from_domain("edge.example.com"),
+                Some("bridge101"),
+                &monitor
+            ),
+            InProcessDatapath::Socket
+        );
+        assert_eq!(
+            resolve_in_process_datapath(
+                BautaDatapath::Auto,
+                &TargetHost::from_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20))),
+                None,
+                &monitor
+            ),
+            InProcessDatapath::default()
+        );
+        assert_eq!(
+            resolve_in_process_datapath(
+                BautaDatapath::Socket,
+                &TargetHost::from_domain("edge.example.com"),
+                None,
+                &monitor
+            ),
+            InProcessDatapath::Socket
+        );
+        assert_eq!(
+            resolve_in_process_datapath(
+                BautaDatapath::NetworkFramework,
+                &TargetHost::from_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                None,
+                &monitor
+            ),
+            InProcessDatapath::NetworkFramework
+        );
     }
 }

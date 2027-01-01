@@ -27,12 +27,13 @@ public enum DashboardSection: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Six focused subpages hosted inside the `More` hub (V001).
+/// Seven focused subpages hosted inside the `More` hub (V001).
 public enum MoreDestination: String, CaseIterable, Identifiable, Sendable {
     case profile = "Profile"
     case module = "Module"
-    case dnsFakeIp = "DNS & Fake-IP"
-    case engineSettings = "Engine Settings"
+    case dnsFakeIp = "DNS"
+    case engineSettings = "Settings"
+    case appearance = "Appearance"
     case telegramCli = "Telegram & CLI"
     case logbook = "Logbook"
 
@@ -44,6 +45,7 @@ public enum MoreDestination: String, CaseIterable, Identifiable, Sendable {
         case .module: return "puzzlepiece.extension"
         case .dnsFakeIp: return "network"
         case .engineSettings: return "gearshape"
+        case .appearance: return "paintbrush"
         case .telegramCli: return "paperplane"
         case .logbook: return "text.alignleft"
         }
@@ -51,10 +53,11 @@ public enum MoreDestination: String, CaseIterable, Identifiable, Sendable {
 
     public var subtitle: String {
         switch self {
-        case .profile: return "Switch profiles, import Surge.conf, edit raw text"
-        case .module: return "Toggle and manage runtime .sgmodule overlays"
-        case .dnsFakeIp: return "Upstream DoQ settings, 3-way probe, Fake-IP pool"
-        case .engineSettings: return "IPv6, utun MTU, VIF lockdown, QUIC, and listen ports"
+        case .profile: return "Profile storage, switching, URL install, and raw editor"
+        case .module: return "Installed .sgmodule overlays and menu bar shortcut"
+        case .dnsFakeIp: return "Upstream DNS, local [Host] mappings, and Fake-IP tools"
+        case .engineSettings: return "Network, GeoIP, ports, log level, and advanced options"
+        case .appearance: return "Color theme, menu bar icon, window, and Dock behavior"
         case .telegramCli: return "Local MTProto deep links, QR code, shell export"
         case .logbook: return "Redacted daemon logs and diagnostics export"
         }

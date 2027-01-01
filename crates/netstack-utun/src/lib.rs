@@ -41,8 +41,8 @@ pub use stack::{
 };
 pub use tcp_pcb::{
     DEFAULT_TCP_RECV_WINDOW, DEFAULT_TCP_SEND_BUFFER, INITIAL_RTO, LOCAL_WINDOW_SCALE,
-    MAX_OOO_BYTES, MAX_OOO_SEGMENTS, MAX_PERSIST_RTO, MAX_RETRANSMITS, MAX_RTO, TIME_WAIT_DURATION,
-    TcpEvent, TcpFlowKey, TcpPcb, TcpState, next_state,
+    MAX_OOO_BYTES, MAX_OOO_SEGMENTS, MAX_PERSIST_RTO, MAX_RETRANSMITS, MAX_RTO,
+    SCALED_TCP_RECV_WINDOW, TIME_WAIT_DURATION, TcpEvent, TcpFlowKey, TcpPcb, TcpState, next_state,
 };
 pub use udp_nat::UdpFlowKey;
 pub use virtual_tcp::VirtualTcpStream;
