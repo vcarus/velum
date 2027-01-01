@@ -771,11 +771,20 @@ fn carrier_underlying_name(carrier: &MasqueCarrierConfig) -> Option<String> {
     }
 }
 
+/// Saved parameters needed to rebuild a [`ChainDatagramTransport`] after a host network path
+/// change so the inner QUIC connection migrates onto a freshly dialed outer UDP relay (V005).
+#[derive(Clone)]
+struct ChainedCarrierSpec {
+    outer: Arc<dyn OutboundDialer>,
+    server_target: TargetAddr,
+    outer_mtu_overhead: u16,
+}
+
 async fn build_inprocess_carrier(
     host: &TargetHost,
     port: u16,
     carrier: MasqueCarrierConfig,
-) -> Result<(InProcessCarrier, u16), OutboundError> {
+) -> Result<(InProcessCarrier, u16, Option<ChainedCarrierSpec>), OutboundError> {
     match carrier {
         MasqueCarrierConfig::Direct {
             datapath,
@@ -812,6 +821,7 @@ async fn build_inprocess_carrier(
                     initial_ipv6,
                 },
                 0,
+                None,
             ))
         }
         MasqueCarrierConfig::Chained {
@@ -819,16 +829,22 @@ async fn build_inprocess_carrier(
             outer_mtu_overhead,
             ..
         } => {
-            let transport = ChainDatagramTransport::new(
-                outer,
-                TargetAddr::new(host.clone(), port),
+            let server_target = TargetAddr::new(host.clone(), port);
+            let spec = ChainedCarrierSpec {
+                outer: Arc::clone(&outer),
+                server_target: server_target.clone(),
                 outer_mtu_overhead,
-            );
-            Ok((InProcessCarrier::Transport(transport), outer_mtu_overhead))
+            };
+            let transport = ChainDatagramTransport::new(outer, server_target, outer_mtu_overhead);
+            Ok((
+                InProcessCarrier::Transport(transport),
+                outer_mtu_overhead,
+                Some(spec),
+            ))
         }
         MasqueCarrierConfig::CustomTransport { transport, .. } => {
             let overhead = transport.mtu_overhead();
-            Ok((InProcessCarrier::Transport(transport), overhead))
+            Ok((InProcessCarrier::Transport(transport), overhead, None))
         }
     }
 }
@@ -841,6 +857,7 @@ pub struct BautaOutbound {
     client: InProcessClient,
     mtu_overhead: u16,
     signature: Option<StartupSignature>,
+    chained_carrier_spec: Option<ChainedCarrierSpec>,
 }
 
 impl BautaOutbound {
@@ -852,6 +869,7 @@ impl BautaOutbound {
             client,
             mtu_overhead: QUIC_H3_UDP_OVERHEAD,
             signature: None,
+            chained_carrier_spec: None,
         }
     }
 
@@ -874,7 +892,7 @@ impl BautaOutbound {
             datapath: carrier_datapath(&config.carrier),
         };
         let server_label = TargetAddr::new(config.host.clone(), config.port).authority();
-        let (carrier, outer_overhead) =
+        let (carrier, outer_overhead, chained_carrier_spec) =
             build_inprocess_carrier(&config.host, config.port, config.carrier).await?;
 
         let fec_overhead = if config.fec.is_some() {
@@ -905,6 +923,7 @@ impl BautaOutbound {
             client,
             mtu_overhead,
             signature: Some(signature),
+            chained_carrier_spec,
         })
     }
 
@@ -990,6 +1009,36 @@ impl BautaOutbound {
         self.client
             .rebind_transport(transport, notify)
             .map_err(|err| OutboundError::Masque(err.to_string()))
+    }
+
+    /// Migrates a chained QUIC carrier onto a fresh [`ChainDatagramTransport`] after a host
+    /// network path change so the outer UDP relay re-dials on the new physical interface without
+    /// dropping open HTTP/3 tunnels (V005).
+    ///
+    /// Returns `true` when a chained carrier was rebound and `false` when no manual transport
+    /// rebind is required (direct carriers rely on `Network.framework` path monitoring or
+    /// per-attempt [`VelumRouteResolver`]) or if the endpoint rejected rebinding.
+    pub fn notify_network_changed(&self) -> bool {
+        let Some(spec) = &self.chained_carrier_spec else {
+            return false;
+        };
+        let fresh = ChainDatagramTransport::new(
+            Arc::clone(&spec.outer),
+            spec.server_target.clone(),
+            spec.outer_mtu_overhead,
+        );
+        match self.rebind_transport(fresh, true) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::debug!(
+                    proxy = %self.name,
+                    outer = spec.outer.name(),
+                    %err,
+                    "failed to rebind chained QUIC carrier after network change"
+                );
+                false
+            }
+        }
     }
 
     /// Completes once a fatal receive error or socket failure permanently stops the underlying
@@ -1087,7 +1136,7 @@ impl MasqueOutbound {
             datapath: carrier_datapath(&config.carrier),
         };
         let server_label = TargetAddr::new(config.host.clone(), config.port).authority();
-        let (carrier, outer_overhead) =
+        let (carrier, outer_overhead, chained_carrier_spec) =
             build_inprocess_carrier(&config.host, config.port, config.carrier).await?;
 
         let mtu_overhead = QUIC_H3_UDP_OVERHEAD.saturating_add(outer_overhead);
@@ -1111,6 +1160,7 @@ impl MasqueOutbound {
                 client,
                 mtu_overhead,
                 signature: Some(signature),
+                chained_carrier_spec,
             },
         })
     }
@@ -1140,6 +1190,12 @@ impl MasqueOutbound {
         notify: bool,
     ) -> Result<(), OutboundError> {
         self.inner.rebind_transport(transport, notify)
+    }
+
+    /// Migrates a chained QUIC carrier onto a fresh [`ChainDatagramTransport`] after a host
+    /// network path change, returning `true` when rebound (V005).
+    pub fn notify_network_changed(&self) -> bool {
+        self.inner.notify_network_changed()
     }
 
     /// Completes once the underlying QUIC endpoint stops permanently.

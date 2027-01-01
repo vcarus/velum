@@ -1,6 +1,25 @@
 # Velum Operations
 
-This guide covers privilege-separated macOS deployment, Enhanced Mode networking, the 7-rule `pf` `com.velum` anchor, fail-closed `vif-lockdown` recovery, the `velumctl` CLI, `Velum.app`, and known platform boundaries.
+This guide covers Release DMG installation and verification, privilege-separated macOS deployment, Enhanced Mode networking, the 7-rule `pf` `com.velum` anchor, fail-closed `vif-lockdown` recovery, the `velumctl` CLI, `Velum.app`, and known platform boundaries.
+
+## Release DMG installation and verification
+
+Each macOS release publishes two separate single-architecture disk images on [GitHub Releases](https://github.com/vcarus/velum/releases): `Velum-<version>-macos-arm64.dmg` for Apple Silicon Macs and `Velum-<version>-macos-x86_64.dmg` for Intel Macs, alongside `SHA256SUMS` and GitHub build provenance attestations. Verify both the SHA-256 digest and the provenance attestation before mounting:
+
+```sh
+shasum -a 256 -c SHA256SUMS --ignore-missing
+gh attestation verify Velum-0.1.0-macos-arm64.dmg --repo vcarus/velum
+```
+
+Open the verified DMG and drag `Velum.app` into `/Applications`. The app bundle ships `Contents/Resources/bin/{velumd,velum-helper,velumctl}`, `Contents/Resources/Default.conf`, and `Contents/Resources/install-macos.sh`. Run the bundled installer with `sudo` to provision `_velum:_velum`, perform atomic `.new`/`.prev` hardened `codesign` installation, pin `velumd`'s 40-hex `CDHash` in `/Library/LaunchDaemons/com.velum.helper.plist`, and bootstrap both LaunchDaemons:
+
+```sh
+sudo /Applications/Velum.app/Contents/Resources/install-macos.sh install
+sudo /Applications/Velum.app/Contents/Resources/install-macos.sh status
+velumctl doctor
+```
+
+Existing profiles in `/Library/Application Support/Velum/` are preserved across upgrades; `Default.conf` is materialized only when the directory has no `.conf` files. To remove the LaunchDaemons and binaries cleanly without deleting profiles, run `sudo /Applications/Velum.app/Contents/Resources/install-macos.sh uninstall` (pass `--purge-data` to also remove `/Library/Application Support/Velum` and `/var/db/velum`).
 
 ## Privilege-separated macOS deployment
 
@@ -20,6 +39,8 @@ Velum splits runtime privileges across two macOS LaunchDaemons so packet parsing
 ## Enhanced Mode and pf com.velum anchor
 
 When Enhanced Mode starts, `velum-helper` allocates a kernel `utun` interface (`1280..=16384` MTU, default baseline `4064`), assigns `198.18.0.1/15` (and `fd00:198:18::1/64` when `ipv6-vif = true`), and transfers the file descriptor to `velumd` over `SCM_RIGHTS`. `velum-helper` installs split-default routes (`0.0.0.0/1` and `128.0.0.0/1` onto `utun`, plus `::/1` and `8000::/1` onto `utun` when `ipv6-vif = true` or onto `lo0` with BSD `RTF_REJECT` when `ipv6-vif = false`) while preserving pre-existing host routes.
+
+Network transitions and macOS sleep/wake cycles recover without polling loops. `velumd` listens on a kernel `PF_ROUTE` socket (`crates/platform-apple`) so Wi-Fi/Ethernet switches or default-gateway changes immediately trigger Tier-1 and Tier-2 DoQ upstream resets, live `ChainDatagramTransport` QUIC carrier rebinding, system proxy re-application on the new network service, and coalesced `smart` group reprobing. Inside `crates/dns-fakeip`, dual-clock (`Instant` versus `SystemTime`) drift detection catches system sleep jumps and resets stale DoQ sessions on the first post-wake query.
 
 For DNS takeover, `velum-helper` writes temporary `SCDynamicStore` keys under `State:/Network/Service/com.velum.dns/{IPv4,IPv6,DNS}` publishing `198.18.0.2` with `SearchOrder = 1` and `OverridePrimary = 1` on both `IPv4` and `IPv6`. Publishing `OverridePrimary = 1` on `IPv6` even when `ipv6-vif = false` prevents `configd` from keeping a physical interface RA RDNSS server as the primary IPv6 resolver.
 
@@ -81,6 +102,7 @@ Administrators can always recover networking even when `velumd` is stopped by ru
 | Subcommand | Arguments and flags | Description |
 |---|---|---|
 | `status` | none | Displays daemon version, uptime, active profile, throughput, active flows, DNS RTT, and lockdown status. |
+| `doctor` | none | Runs a one-command health check across daemon connectivity, `velum-helper` lockdown state, two-tier DNS, policy groups, and cached resources (with offline `velum-helper` fallback). |
 | `check` | `<profile>` | Parses, compiles, and validates a `.conf` profile offline (including `underlying-proxy` and group DAG checks) without connecting to `velumd`. |
 | `import-surge` | `<surge-conf>` `[--bauta-toml <CONFIG_PATH=FILE>]...` `[--out <PATH>]` `[--via-daemon <PROFILE_NAME>]` | Converts a Surge `.conf` and companion `bauta.toml` files into a native Velum profile. |
 | `reload` | none | Hot-reloads the active profile from disk via `ArcSwap` snapshots without dropping established connections. |
@@ -114,6 +136,9 @@ Administrators can always recover networking even when `velumd` is stopped by ru
 ### Common CLI workflows
 
 ```sh
+# Run the one-command health check across daemon, helper, DNS, policies, and resources
+velumctl doctor
+
 # Validate a profile offline before reloading
 velumctl check /path/to/velum.conf
 
@@ -129,10 +154,10 @@ velumctl lockdown off
 
 ## Velum.app macOS interface
 
-`Velum.app` connects to `velumd` over `/var/run/velum/daemon/velumd.sock` (and `/var/run/velum/helper-admin.sock` for emergency lockdown controls) and presents two surfaces built on `swift/SharedUI` and `swift/VelumMac`:
+`Velum.app` connects to `velumd` over `/var/run/velum/daemon/velumd.sock` (and `/var/run/velum/helper-admin.sock` for emergency lockdown controls) and presents two native macOS surfaces built on `swift/SharedUI` and `swift/VelumMac`:
 
-- **Menu Bar Popover**: displays live upload and download sparklines, System Proxy and Enhanced Mode toggles, the current `vif-lockdown` status badge, a temporary captive-portal bypass trigger, and quick switching for non-hidden `select` proxy groups.
-- **Six-Page Dashboard (`NavigationSplitView`)**: organizes operations into Overview (throughput, active flow counters, DNS RTT, and clock-skew warnings), Policies & Groups (cards, protocol chips, latency probes, and selection controls), Activity (live and recent flow table with Decision Inspector rule and process attribution), Two-Way CST Configuration (structured editor and raw CST editor with Surge import), Diagnostics Bench (interactive rule dry-run and two-tier DNS probe), and Redacted Logs (live level/subsystem filtering and diagnostics bundle export).
+- **Custom Archway Status Bar (`NSStatusItem` + `NSMenu`)**: renders theme-aware light and dark archway retina icons (`TrayIconLight` / `TrayIconDark`) with configurable live throughput speed or icon-only display, provides a `Rule` / `Global` / `Direct` outbound mode switcher, hover proxy-group submenus with live latency and selection indicators, a Top Clients summary, System Proxy and Enhanced Mode toggles, `vif-lockdown` and captive-portal bypass controls, and one-click Shell Export (`export https_proxy=...`) copy.
+- **Seven-Panel Dashboard (`NavigationSplitView`)**: organizes desktop management into `Activity` (real-time throughput sparklines, active/recent connections, and Decision Inspector), `Overview` (daemon health, DNS RTT, network status, and lockdown state), `Requests` (searchable request log with rule and client filters), `Process` (per-process traffic breakdown backed by `pcblist_n`), `Policy` (proxy group and node cards, share-link import, and inline TCP/UDP latency testing), `Rule` (compiled rules, hit counters, ephemeral overrides, and dry-run explanation), and `More` (hosting `Profile`, `Module`, `DNS`, `Settings`, `Appearance`, `Telegram & CLI`, and `Logbook` subpages).
 
 ## Known limitations
 

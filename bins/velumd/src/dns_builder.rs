@@ -108,6 +108,14 @@ impl DnsUpstream for FallbackDnsUpstream {
             Err(last_err)
         })
     }
+
+    fn notify_network_changed<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for upstream in &self.upstreams {
+                upstream.notify_network_changed().await;
+            }
+        })
+    }
 }
 
 /// Lazy-bootstrapped direct DoQ upstream resolving a hostname DoQ server via plain bootstrap
@@ -216,6 +224,23 @@ impl DnsUpstream for BootstrappedDoqUpstream {
         Box::pin(async move {
             let client = self.get_or_init().await?;
             client.exchange(wire_query).await
+        })
+    }
+
+    fn notify_network_changed<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // Reset the lazily bootstrapped DoQ client so the next query re-resolves and re-binds
+            // via `IP_BOUND_IF` onto the newly active physical interface (V006).
+            let existing = {
+                let mut guard = self.client.lock().await;
+                guard.take()
+            };
+            if let Some(client) = existing {
+                client.notify_network_changed().await;
+            }
+            if let Some(bootstrap) = &self.bootstrap {
+                bootstrap.notify_network_changed().await;
+            }
         })
     }
 }
@@ -388,6 +413,14 @@ impl DnsUpstream for SystemDnsUpstream {
                         .into(),
                 )
             }))
+        })
+    }
+
+    fn notify_network_changed<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(bootstrap) = &self.plain_bootstrap {
+                bootstrap.notify_network_changed().await;
+            }
         })
     }
 }

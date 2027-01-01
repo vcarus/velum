@@ -1121,6 +1121,132 @@ pub struct DiagnosticsBundle {
     pub recent_logs: Vec<LogEntry>,
 }
 
+/// Aggregate health classification reported by [`ControlRequest::Doctor`] (V006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorOverallStatus {
+    /// Daemon is online and all health checks passed.
+    Healthy,
+    /// Daemon is online but one or more checks reported warnings or degraded subsystems.
+    Degraded,
+    /// Daemon is offline or a critical health check failed.
+    Unhealthy,
+}
+
+/// Outcome of a single diagnostic check in [`DoctorReport`] (V006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorCheckStatus {
+    /// Check passed with no operator action required.
+    Pass,
+    /// Check detected a non-fatal degradation or configuration gap.
+    Warn,
+    /// Check detected a critical failure requiring operator action.
+    Fail,
+}
+
+/// One deterministic health check entry in [`DoctorReport`] (V006).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    /// Stable check identifier (for example `"daemon"`, `"lockdown"`, or `"dns"`).
+    pub id: String,
+    /// Outcome severity (`pass`, `warn`, or `fail`).
+    pub status: DoctorCheckStatus,
+    /// Concise human-readable diagnostic summary or recovery instruction.
+    pub summary: String,
+}
+
+/// Compact health summary of one `[Proxy Group]` inside [`DoctorReport`] (V006).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorGroupSummary {
+    /// Proxy group name.
+    pub name: String,
+    /// Group strategy (`"select"` or `"smart"`).
+    pub kind: String,
+    /// Currently selected or top-ranked active member, if any.
+    pub selected: Option<String>,
+    /// Total member count in this group.
+    pub member_count: usize,
+    /// Count of members currently considered alive.
+    pub alive_count: usize,
+    /// Latest measured latency in milliseconds for the selected member, if available.
+    pub latency_ms: Option<u64>,
+}
+
+/// Structured one-command health report returned by [`ControlRequest::Doctor`] and constructed
+/// offline by `velumctl doctor` when `velumd` is unreachable (V006).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    /// Aggregate health classification (`healthy`, `degraded`, or `unhealthy`).
+    pub overall_status: DoctorOverallStatus,
+    /// `true` when `velumd` answered the control RPC request.
+    pub daemon_online: bool,
+    /// Running `velumd` semantic version string when online.
+    pub version: Option<String>,
+    /// Daemon uptime in seconds when online.
+    pub uptime_secs: Option<u64>,
+    /// Active profile name when online.
+    pub active_profile: Option<String>,
+    /// Active profile directory path when online.
+    pub profile_dir: Option<String>,
+    /// Active global outbound routing mode (`"rule"`, `"direct"`, or `"global"`).
+    pub outbound_mode: Option<String>,
+    /// Effective runtime log verbosity currently applied to the redacted log buffer.
+    pub effective_log_level: Option<String>,
+    /// Most recent failed profile reload error while running the previous valid profile.
+    pub last_reload_error: Option<String>,
+    /// Active physical egress interface name (for example `"en0"`).
+    pub primary_interface: Option<String>,
+    /// Monotonic host network transition counter from the physical interface monitor.
+    pub network_generation: Option<u64>,
+    /// Whether Enhanced Mode (`utun` + Fake-IP + DNS takeover) is currently enabled.
+    pub enhanced_mode: Option<bool>,
+    /// Active virtual `utun` interface name when Enhanced Mode is active.
+    pub utun_name: Option<String>,
+    /// Configured `utun` MTU in bytes when Enhanced Mode is active.
+    pub utun_mtu: Option<u16>,
+    /// Whether macOS system HTTP/SOCKS5 proxy settings are currently enabled.
+    pub system_proxy: Option<bool>,
+    /// Human-readable `pf` `com.velum` lockdown state reported by `velumd` or `velum-helper`.
+    pub lockdown_state: Option<String>,
+    /// Whether physical underlay IPv6 egress is enabled (`[General] ipv6`).
+    pub ipv6_underlay: Option<bool>,
+    /// Whether virtual `utun` IPv6 overlay is enabled (`[General] ipv6-vif`).
+    pub ipv6_vif: Option<bool>,
+    /// Count of currently allocated domains in the Fake-IP LRU pool.
+    pub fake_ip_allocated: Option<usize>,
+    /// Maximum capacity of the Fake-IP LRU pool.
+    pub fake_ip_capacity: Option<usize>,
+    /// Configured redacted Tier-1 DNS upstream server entries.
+    pub tier1_dns_servers: Vec<String>,
+    /// Whether Tier-2 proxied `rule-dns-server` upstreams are configured.
+    pub tier2_dns_configured: Option<bool>,
+    /// Policy or group name used for Tier-2 proxied DNS queries, if any.
+    pub tier2_dns_policy: Option<String>,
+    /// Latest observed Tier-1 or Tier-2 DNS probe latency in milliseconds.
+    pub last_dns_rtt_ms: Option<u64>,
+    /// Compact health summaries for all configured `[Proxy Group]` entries.
+    pub policy_groups: Vec<DoctorGroupSummary>,
+    /// Total number of external resources referenced by the active profile.
+    pub resources_total: usize,
+    /// Number of external resources currently cached or loaded.
+    pub resources_cached: usize,
+    /// Number of external resources missing from cache.
+    pub resources_missing: usize,
+    /// `true` when a readable GeoIP/ASN database or test override is loaded.
+    pub geoip_loaded: bool,
+    /// Number of enabled runtime `.sgmodule` overlays loaded into the active profile.
+    pub enabled_modules: usize,
+    /// Number of warning log entries currently retained in the redacted log buffer.
+    pub recent_warn_count: usize,
+    /// Number of error log entries currently retained in the redacted log buffer.
+    pub recent_error_count: usize,
+    /// Recent secret-redacted warning and error log summaries.
+    pub recent_alerts: Vec<String>,
+    /// Ordered deterministic health check outcomes.
+    pub checks: Vec<DoctorCheck>,
+}
+
 /// Structured machine-readable RPC error category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1143,6 +1269,8 @@ pub enum ControlErrorCode {
 pub enum ControlRequest {
     /// Health check verifying daemon liveness.
     Ping,
+    /// Run a one-command health check across daemon, lockdown, DNS, policy groups, and resources.
+    Doctor,
     /// Fetch real-time overview telemetry, mode flags, and lockdown state.
     GetOverview,
     /// Enable or disable macOS system HTTP/SOCKS5 proxy settings.
@@ -1510,6 +1638,8 @@ pub enum ControlResponse {
     Logs(Vec<LogEntry>),
     /// Response to [`ControlRequest::ExportDiagnosticsBundle`].
     DiagnosticsBundle(DiagnosticsBundle),
+    /// Response to [`ControlRequest::Doctor`].
+    Doctor(Box<DoctorReport>),
     /// Response to [`ControlRequest::GetDaemonSettings`] or
     /// [`ControlRequest::UpdateDaemonSettings`].
     DaemonSettings(DaemonSettingsView),

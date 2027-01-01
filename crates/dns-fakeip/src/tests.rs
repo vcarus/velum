@@ -2084,3 +2084,307 @@ async fn upstream_dns_cache_hits_partitions_tiers_flushes_and_never_caches_error
     assert_eq!(recovered, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))]);
     assert_eq!(t1_calls.load(Ordering::SeqCst), 5);
 }
+
+#[test]
+fn doq_sleep_clock_detection_thresholds() {
+    use std::time::Instant;
+
+    use crate::doq::{SleepClockReading, session_slept_through};
+
+    let origin = Instant::now();
+    let reading = |awake_secs: u64, slept_secs: u64| {
+        let awake = Duration::from_secs(awake_secs);
+        SleepClockReading::new(
+            origin + awake,
+            Some(awake + Duration::from_secs(slept_secs)),
+        )
+    };
+
+    let start = reading(0, 0);
+    // Pure awake silence never triggers the sleep rule (quinn's own idle timer handles it).
+    assert!(!session_slept_through(start, reading(45, 0)));
+    // Sleep below the 10 s keep-alive interval does not trigger even when total elapsed >= 30 s.
+    assert!(!session_slept_through(start, reading(25, 9)));
+    // Sleep >= 10 s does not trigger before total elapsed reaches the 30 s idle timeout.
+    assert!(!session_slept_through(start, reading(19, 10)));
+    // Exact boundary: 30 s total elapsed with 10 s slept closes the slept-through session.
+    assert!(session_slept_through(start, reading(20, 10)));
+    // Pure lid-closed sleep for 30 s (0 s awake) closes immediately on wake.
+    assert!(session_slept_through(start, reading(0, 30)));
+
+    // Missing second clock on either reading falls back to awake-only time (slept == 0).
+    let no_sleep_clock = SleepClockReading::new(origin + Duration::from_secs(60), None);
+    assert!(!session_slept_through(start, no_sleep_clock));
+    assert!(!session_slept_through(no_sleep_clock, reading(60, 60)));
+
+    // Monotonic clamp when the second clock lags behind awake delta.
+    let lagging = SleepClockReading::new(origin + Duration::from_secs(40), Some(Duration::ZERO));
+    assert_eq!(start.passed_until(lagging), Duration::from_secs(40));
+    assert_eq!(start.slept_until(lagging), Duration::ZERO);
+    assert!(!session_slept_through(start, lagging));
+}
+
+#[tokio::test]
+async fn doq_reset_session_and_same_network_sleep_wake_rebind_sockets() {
+    use std::sync::Mutex as StdMutex;
+    use std::time::Instant;
+
+    use crate::doq::SleepClockReading;
+
+    let (server_cfg, client_tls) = generate_doq_tls("dns.example.com");
+    let expected_ip = Ipv4Addr::new(198, 51, 100, 88);
+    let (server_addr, _queries_seen, shutdown) =
+        spawn_in_process_doq_server(server_cfg, expected_ip).await;
+
+    let origin = Instant::now();
+    let clock_state = Arc::new(StdMutex::new((Duration::ZERO, Duration::ZERO)));
+    let clock_ref = Arc::clone(&clock_state);
+    let mock_clock = Arc::new(move || {
+        let (awake, slept) = *clock_ref.lock().expect("clock lock");
+        SleepClockReading::new(origin + awake, Some(awake + slept))
+    });
+
+    let bind_calls = Arc::new(AtomicUsize::new(0));
+    let bind_calls_ref = Arc::clone(&bind_calls);
+    let binder: crate::UdpSocketBinder = Arc::new(move |addr| {
+        bind_calls_ref.fetch_add(1, Ordering::SeqCst);
+        std::net::UdpSocket::bind(addr)
+    });
+
+    let direct_doq =
+        DoqClient::with_tls_config_direct(server_addr, "dns.example.com", client_tls.clone())
+            .expect("build direct DoQ client")
+            .with_timeout(Duration::from_secs(5))
+            .with_udp_binder(binder)
+            .with_clock(mock_clock);
+
+    let make_query = |id: u16, name: &str| {
+        DnsMessage::build_query(id, name, RecordType::A)
+            .expect("build query")
+            .encode()
+            .expect("encode query")
+    };
+
+    // 1. First query opens a UDP socket; second query reuses the cached QUIC session.
+    let r1 = DnsMessage::parse(
+        &direct_doq
+            .query(&make_query(0x1001, "one.example.com"))
+            .await
+            .expect("query 1"),
+    )
+    .expect("parse r1");
+    assert_eq!(r1.extract_ips(), vec![IpAddr::V4(expected_ip)]);
+    assert_eq!(bind_calls.load(Ordering::SeqCst), 1);
+
+    let r2 = DnsMessage::parse(
+        &direct_doq
+            .query(&make_query(0x1002, "two.example.com"))
+            .await
+            .expect("query 2"),
+    )
+    .expect("parse r2");
+    assert_eq!(r2.extract_ips(), vec![IpAddr::V4(expected_ip)]);
+    assert_eq!(bind_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Explicit reset_session drops the cached session so the next query binds a fresh socket.
+    direct_doq.reset_session().await;
+    let r3 = DnsMessage::parse(
+        &direct_doq
+            .query(&make_query(0x1003, "three.example.com"))
+            .await
+            .expect("query 3"),
+    )
+    .expect("parse r3");
+    assert_eq!(r3.extract_ips(), vec![IpAddr::V4(expected_ip)]);
+    assert_eq!(bind_calls.load(Ordering::SeqCst), 2);
+
+    // 3. Sub-threshold sleep (9 s sleep + 20 s awake = 29 s) reuses the live session and updates
+    //    its last-activity timestamp.
+    {
+        let mut st = clock_state.lock().expect("clock lock");
+        st.0 += Duration::from_secs(20);
+        st.1 += Duration::from_secs(9);
+    }
+    let _ = direct_doq
+        .query(&make_query(0x1004, "four.example.com"))
+        .await
+        .expect("query 4");
+    assert_eq!(bind_calls.load(Ordering::SeqCst), 2);
+
+    // 4. Same-network lid-closed sleep >= 30 s (with >= 10 s slept) closes and replaces the
+    //    slept-through session before transmitting the next query.
+    {
+        let mut st = clock_state.lock().expect("clock lock");
+        st.1 += Duration::from_secs(31);
+    }
+    let r5 = DnsMessage::parse(
+        &direct_doq
+            .query(&make_query(0x1005, "five.example.com"))
+            .await
+            .expect("query 5"),
+    )
+    .expect("parse r5");
+    assert_eq!(r5.extract_ips(), vec![IpAddr::V4(expected_ip)]);
+    assert_eq!(bind_calls.load(Ordering::SeqCst), 3);
+
+    // 5. Proxied DoQ also re-dials its outer ProxyDatagram after DnsUpstream::notify_network_changed.
+    let relay = Arc::new(MockUdpRelayDialer::new(server_addr));
+    let proxied_doq = DoqClient::with_tls_config_proxied(
+        relay.clone(),
+        TargetAddr::from_domain("dns.example.com", server_addr.port()),
+        "dns.example.com",
+        client_tls,
+    )
+    .expect("build proxied DoQ client")
+    .with_timeout(Duration::from_secs(5));
+
+    let _ = proxied_doq
+        .query(&make_query(0x2001, "proxied-1.example.com"))
+        .await
+        .expect("proxied query 1");
+    let _ = proxied_doq
+        .query(&make_query(0x2002, "proxied-2.example.com"))
+        .await
+        .expect("proxied query 2");
+    assert_eq!(relay.dial_udp_calls.load(Ordering::SeqCst), 1);
+
+    let upstream: &dyn DnsUpstream = &proxied_doq;
+    upstream.notify_network_changed().await;
+
+    let rp3 = DnsMessage::parse(
+        &proxied_doq
+            .query(&make_query(0x2003, "proxied-3.example.com"))
+            .await
+            .expect("proxied query 3"),
+    )
+    .expect("parse rp3");
+    assert_eq!(rp3.extract_ips(), vec![IpAddr::V4(expected_ip)]);
+    assert_eq!(relay.dial_udp_calls.load(Ordering::SeqCst), 2);
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn engine_notify_network_changed_resets_all_upstreams_and_preserves_fake_ip_and_valid_cache()
+{
+    struct RoamingMockUpstream {
+        exchanges: AtomicUsize,
+        network_changes: AtomicUsize,
+        answer_v4: Ipv4Addr,
+    }
+
+    impl RoamingMockUpstream {
+        fn new(answer_v4: Ipv4Addr) -> Arc<Self> {
+            Arc::new(Self {
+                exchanges: AtomicUsize::new(0),
+                network_changes: AtomicUsize::new(0),
+                answer_v4,
+            })
+        }
+    }
+
+    impl DnsUpstream for RoamingMockUpstream {
+        fn exchange<'a>(
+            &'a self,
+            wire_query: &'a [u8],
+        ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
+            self.exchanges.fetch_add(1, Ordering::SeqCst);
+            let raw = wire_query.to_vec();
+            Box::pin(async move {
+                let query = DnsMessage::parse(&raw)
+                    .map_err(|err| DnsUpstreamError::Protocol(err.to_string()))?;
+                let answer = DnsRecord {
+                    name: query.questions[0].name.clone(),
+                    rtype: RecordType::A,
+                    rclass: CLASS_IN,
+                    ttl: 300,
+                    rdata: DnsRdata::A(self.answer_v4),
+                };
+                DnsMessage::build_response_for(&query, ResponseCode::NoError, vec![answer])
+                    .encode()
+                    .map_err(|err| DnsUpstreamError::Protocol(err.to_string()))
+            })
+        }
+
+        fn notify_network_changed<'a>(&'a self) -> BoxFuture<'a, ()> {
+            self.network_changes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+
+    let tier1 = RoamingMockUpstream::new(Ipv4Addr::new(192, 0, 2, 11));
+    let tier2 = RoamingMockUpstream::new(Ipv4Addr::new(198, 51, 100, 22));
+    let host_custom = RoamingMockUpstream::new(Ipv4Addr::new(203, 0, 113, 33));
+
+    let engine = DnsEngine::new(DnsEngineConfig {
+        ipv6: false,
+        ipv6_vif: true,
+        host_rules: vec![
+            (
+                "*.corp.example".into(),
+                crate::HostRuleTarget::Upstream(host_custom.clone()),
+            ),
+            // Duplicate pointer to tier1 verifies deduplication during network-change fan-out.
+            (
+                "dup.example".into(),
+                crate::HostRuleTarget::Upstream(tier1.clone()),
+            ),
+        ],
+        tier1_upstream: Some(tier1.clone()),
+        tier2_upstream: Some(tier2.clone()),
+        ..DnsEngineConfig::default()
+    });
+
+    // Populate Fake-IP dual-stack mappings and positive Tier-1 / Tier-2 TTL cache entries.
+    let fake_a = run_query(&engine, 501, "roaming.example.com", RecordType::A).await;
+    let fake_aaaa = run_query(&engine, 502, "roaming.example.com", RecordType::Aaaa).await;
+    let fake_v4 = fake_a.extract_ips()[0];
+    let fake_v6 = fake_aaaa.extract_ips()[0];
+    assert!(is_fake_ip(fake_v4));
+    assert!(is_fake_ip(fake_v6));
+
+    let t1_ips = engine
+        .resolve_ips("cached-t1.example.com", DnsTier::DirectTier1)
+        .await
+        .expect("tier1 resolve");
+    let t2_ips = engine
+        .resolve_ips("cached-t2.example.com", DnsTier::RuleTier2)
+        .await
+        .expect("tier2 resolve");
+    assert_eq!(tier1.exchanges.load(Ordering::SeqCst), 1);
+    assert_eq!(tier2.exchanges.load(Ordering::SeqCst), 1);
+
+    // Roam network: every distinct upstream receives exactly one notification.
+    engine.notify_network_changed().await;
+    assert_eq!(tier1.network_changes.load(Ordering::SeqCst), 1);
+    assert_eq!(tier2.network_changes.load(Ordering::SeqCst), 1);
+    assert_eq!(host_custom.network_changes.load(Ordering::SeqCst), 1);
+
+    // Fake-IP reverse mappings survive roaming untouched.
+    assert_eq!(
+        engine.lookup_fake_ip(fake_v4).as_deref(),
+        Some("roaming.example.com")
+    );
+    assert_eq!(
+        engine.lookup_fake_ip(fake_v6).as_deref(),
+        Some("roaming.example.com")
+    );
+
+    // Still-valid positive upstream TTL cache entries survive roaming without redundant queries.
+    assert_eq!(
+        engine
+            .resolve_ips("cached-t1.example.com", DnsTier::DirectTier1)
+            .await
+            .expect("cached tier1"),
+        t1_ips
+    );
+    assert_eq!(
+        engine
+            .resolve_ips("cached-t2.example.com", DnsTier::RuleTier2)
+            .await
+            .expect("cached tier2"),
+        t2_ips
+    );
+    assert_eq!(tier1.exchanges.load(Ordering::SeqCst), 1);
+    assert_eq!(tier2.exchanges.load(Ordering::SeqCst), 1);
+}

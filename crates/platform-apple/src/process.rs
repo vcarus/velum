@@ -1,9 +1,34 @@
 //! Cross-UID local socket process attribution via Darwin `pcblist_n` + `proc_pidpath` (V001).
 
+#[cfg(any(target_os = "macos", test))]
+use std::collections::HashMap;
+#[cfg(any(target_os = "macos", test))]
+use std::io;
 use std::net::SocketAddr;
+#[cfg(any(target_os = "macos", test))]
+use std::path::Path;
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
+#[cfg(any(target_os = "macos", test))]
+use std::sync::{Mutex, RwLock};
+#[cfg(any(target_os = "macos", test))]
+use std::time::{Duration, Instant};
 
 use velum_core_types::TransportProtocol;
+
+/// Maximum age of a cached per-protocol `pcblist_n` snapshot before a fresh `sysctl` is fetched
+/// on the fast path (V006).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const PCB_SNAPSHOT_TTL: Duration = Duration::from_millis(20);
+
+/// Maximum age of a cached `pid -> (name, exe_path)` entry resolved from `proc_pidpath` (V006).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const PID_PATH_TTL: Duration = Duration::from_secs(5);
+
+/// Hard upper bound on entries retained in the PID metadata cache so memory stays `O(1)` (V006).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const PID_CACHE_MAX_ENTRIES: usize = 512;
 
 /// Resolved owning process metadata for a local TCP or UDP socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,12 +42,14 @@ pub struct ProcessInfo {
 }
 
 /// Resolves the local process owning the client socket identified by `(protocol, client_addr,
-/// listener_addr)` (V001).
+/// listener_addr)` (V001, V006).
 ///
-/// On macOS this queries `net.inet.tcp.pcblist_n` or `net.inet.udp.pcblist_n` via `sysctlbyname`,
-/// parses `xinpgen` / `xinpcb_n` / `xsocket_n` records using bounds-checked byte slicing, reads
-/// `so_last_pid`, and resolves the executable path via `proc_pidpath`. Returns `None` on non-macOS
-/// targets.
+/// On macOS this queries `net.inet.tcp.pcblist_n` or `net.inet.udp.pcblist_n` via `sysctlbyname`
+/// behind a micro-burst snapshot coalescer (`PCB_SNAPSHOT_TTL = 20 ms`) with zero-false-negative
+/// fallback refresh for brand-new sockets, parses `xinpgen` / `xinpcb_n` / `xsocket_n` records
+/// using bounds-checked byte slicing, reads `so_last_pid`, and resolves the executable path via a
+/// bounded `proc_pidpath` cache (`PID_PATH_TTL = 5 s`, max `512` entries). Returns `None` on
+/// non-macOS targets.
 #[must_use]
 pub fn lookup_local_socket_process(
     protocol: TransportProtocol,
@@ -40,6 +67,271 @@ pub fn lookup_local_socket_process(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone)]
+struct CachedPcbSnapshot {
+    captured_at: Instant,
+    bytes: Arc<[u8]>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct ProtocolSnapshotSlot {
+    cached: RwLock<Option<CachedPcbSnapshot>>,
+    refresh_lock: Mutex<()>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl ProtocolSnapshotSlot {
+    fn new() -> Self {
+        Self {
+            cached: RwLock::new(None),
+            refresh_lock: Mutex::new(()),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone)]
+struct CachedPidEntry {
+    captured_at: Instant,
+    name: Arc<str>,
+    exe_path: Arc<str>,
+}
+
+/// Micro-burst `pcblist_n` snapshot coalescer and bounded `proc_pidpath` cache (V006).
+///
+/// Lookup preserves zero false-negatives for newly opened sockets: a fresh snapshot hit avoids
+/// `sysctl`, whereas a miss against an older cached snapshot acquires the per-protocol refresh
+/// mutex, re-tests any newer snapshot published by a concurrent worker, and otherwise performs one
+/// fallback `sysctl` refresh.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct PcbProcessCache {
+    tcp: ProtocolSnapshotSlot,
+    udp: ProtocolSnapshotSlot,
+    pid_cache: RwLock<HashMap<u32, CachedPidEntry>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PcbProcessCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            tcp: ProtocolSnapshotSlot::new(),
+            udp: ProtocolSnapshotSlot::new(),
+            pid_cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn slot(&self, protocol: TransportProtocol) -> &ProtocolSnapshotSlot {
+        match protocol {
+            TransportProtocol::Tcp => &self.tcp,
+            TransportProtocol::Udp => &self.udp,
+        }
+    }
+
+    pub(crate) fn lookup_with<C, F, P>(
+        &self,
+        protocol: TransportProtocol,
+        client_addr: SocketAddr,
+        listener_addr: SocketAddr,
+        mut clock: C,
+        mut fetch_snapshot: F,
+        fetch_pidpath: P,
+    ) -> Option<ProcessInfo>
+    where
+        C: FnMut() -> Instant,
+        F: FnMut(TransportProtocol) -> io::Result<Vec<u8>>,
+        P: FnMut(u32) -> Option<String>,
+    {
+        let lookup_started = clock();
+        let pid = self.lookup_pid_with(
+            protocol,
+            client_addr,
+            listener_addr,
+            lookup_started,
+            &mut clock,
+            &mut fetch_snapshot,
+        )?;
+        let pid_now = clock();
+        self.resolve_pid_with(pid, pid_now, fetch_pidpath)
+    }
+
+    fn lookup_pid_with<C, F>(
+        &self,
+        protocol: TransportProtocol,
+        client_addr: SocketAddr,
+        listener_addr: SocketAddr,
+        lookup_started: Instant,
+        clock: &mut C,
+        fetch_snapshot: &mut F,
+    ) -> Option<u32>
+    where
+        C: FnMut() -> Instant,
+        F: FnMut(TransportProtocol) -> io::Result<Vec<u8>>,
+    {
+        let slot = self.slot(protocol);
+
+        // Fast path: reuse an in-TTL snapshot without holding the read lock while scanning bytes.
+        let fast_snapshot: Option<CachedPcbSnapshot> = {
+            let guard = slot
+                .cached
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .as_ref()
+                .filter(|snap| {
+                    lookup_started.saturating_duration_since(snap.captured_at) <= PCB_SNAPSHOT_TTL
+                })
+                .cloned()
+        };
+
+        let mut seen_bytes: Option<Arc<[u8]>> = None;
+        if let Some(snap) = fast_snapshot {
+            if let Some(pid) = pcblist::parse_pcblist_n_for_socket(
+                &snap.bytes,
+                protocol,
+                client_addr,
+                listener_addr,
+            ) {
+                return Some(pid);
+            }
+            seen_bytes = Some(snap.bytes);
+        }
+
+        // Slow path: serialize refreshes per protocol so concurrent worker bursts share one fetch.
+        let _refresh_guard = slot
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let rechecked = slot
+            .cached
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+
+        if let Some(latest) = rechecked {
+            let is_newer_than_seen = match &seen_bytes {
+                Some(prev) => !Arc::ptr_eq(&latest.bytes, prev),
+                None => true,
+            };
+            if is_newer_than_seen
+                && lookup_started.saturating_duration_since(latest.captured_at) <= PCB_SNAPSHOT_TTL
+            {
+                if let Some(pid) = pcblist::parse_pcblist_n_for_socket(
+                    &latest.bytes,
+                    protocol,
+                    client_addr,
+                    listener_addr,
+                ) {
+                    return Some(pid);
+                }
+                // A concurrent worker started this snapshot at or after our lookup began, so our
+                // socket would already be present if it belonged to a live local PCB.
+                if latest.captured_at >= lookup_started {
+                    return None;
+                }
+            }
+        }
+
+        let fetch_started = clock();
+        let raw = fetch_snapshot(protocol).ok()?;
+        let fresh: Arc<[u8]> = Arc::from(raw);
+        {
+            let mut write_guard = slot
+                .cached
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *write_guard = Some(CachedPcbSnapshot {
+                captured_at: fetch_started,
+                bytes: Arc::clone(&fresh),
+            });
+        }
+
+        pcblist::parse_pcblist_n_for_socket(&fresh, protocol, client_addr, listener_addr)
+    }
+
+    fn resolve_pid_with<P>(
+        &self,
+        pid: u32,
+        now: Instant,
+        mut fetch_pidpath: P,
+    ) -> Option<ProcessInfo>
+    where
+        P: FnMut(u32) -> Option<String>,
+    {
+        if pid == 0 {
+            return None;
+        }
+
+        {
+            let guard = self
+                .pid_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = guard.get(&pid)
+                && now.saturating_duration_since(entry.captured_at) < PID_PATH_TTL
+            {
+                return Some(ProcessInfo {
+                    pid,
+                    name: Arc::clone(&entry.name),
+                    exe_path: Arc::clone(&entry.exe_path),
+                });
+            }
+        }
+
+        let exe_path_str = fetch_pidpath(pid)?;
+        let name_str = Path::new(&exe_path_str)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&exe_path_str);
+        let name: Arc<str> = Arc::from(name_str);
+        let exe_path: Arc<str> = Arc::from(exe_path_str);
+
+        {
+            let mut guard = self
+                .pid_cache
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !guard.contains_key(&pid) && guard.len() >= PID_CACHE_MAX_ENTRIES {
+                guard.retain(|_, entry| {
+                    now.saturating_duration_since(entry.captured_at) < PID_PATH_TTL
+                });
+                if guard.len() >= PID_CACHE_MAX_ENTRIES {
+                    guard.clear();
+                }
+            }
+            guard.insert(
+                pid,
+                CachedPidEntry {
+                    captured_at: now,
+                    name: Arc::clone(&name),
+                    exe_path: Arc::clone(&exe_path),
+                },
+            );
+        }
+
+        Some(ProcessInfo {
+            pid,
+            name,
+            exe_path,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pid_cache_len(&self) -> usize {
+        self.pid_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn global_pcb_process_cache() -> &'static PcbProcessCache {
+    static CACHE: OnceLock<PcbProcessCache> = OnceLock::new();
+    CACHE.get_or_init(PcbProcessCache::new)
+}
+
 #[cfg(target_os = "macos")]
 fn lookup_macos_socket_process(
     protocol: TransportProtocol,
@@ -47,24 +339,21 @@ fn lookup_macos_socket_process(
     listener_addr: SocketAddr,
 ) -> Option<ProcessInfo> {
     use std::ffi::CStr;
-    use std::path::Path;
 
-    let mib: &CStr = match protocol {
-        TransportProtocol::Tcp => c"net.inet.tcp.pcblist_n",
-        TransportProtocol::Udp => c"net.inet.udp.pcblist_n",
-    };
-    let raw = crate::macos_ffi::sysctl_pcblist_n(mib).ok()?;
-    let pid = pcblist::parse_pcblist_n_for_socket(&raw, protocol, client_addr, listener_addr)?;
-    let exe_path = crate::macos_ffi::proc_pidpath_string(pid)?;
-    let name = Path::new(&exe_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&exe_path);
-    Some(ProcessInfo {
-        pid,
-        name: Arc::from(name),
-        exe_path: Arc::from(exe_path),
-    })
+    global_pcb_process_cache().lookup_with(
+        protocol,
+        client_addr,
+        listener_addr,
+        Instant::now,
+        |proto| {
+            let mib: &CStr = match proto {
+                TransportProtocol::Tcp => c"net.inet.tcp.pcblist_n",
+                TransportProtocol::Udp => c"net.inet.udp.pcblist_n",
+            };
+            crate::macos_ffi::sysctl_pcblist_n(mib)
+        },
+        crate::macos_ffi::proc_pidpath_string,
+    )
 }
 
 #[cfg(test)]

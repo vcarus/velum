@@ -2480,6 +2480,7 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rcgen",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",

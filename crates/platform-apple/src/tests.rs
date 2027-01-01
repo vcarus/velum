@@ -1241,3 +1241,423 @@ fn interface_index_and_bridge_helpers_roundtrip_and_classify() {
         assert!(!is_virtual_bridge_interface_index(idx));
     }
 }
+
+#[test]
+fn pf_route_message_filter_validates_version_length_and_transition_types() {
+    use crate::interface::is_relevant_pf_route_message;
+
+    fn make_rt_header(declared_len: u16, actual_len: usize, version: u8, msg_type: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; actual_len];
+        if actual_len >= 2 {
+            buf[0..2].copy_from_slice(&declared_len.to_ne_bytes());
+        }
+        if actual_len >= 3 {
+            buf[2] = version;
+        }
+        if actual_len >= 4 {
+            buf[3] = msg_type;
+        }
+        buf
+    }
+
+    // All six relevant interface/address/route transition types pass with both minimal 4-byte
+    // and full 92-byte Darwin headers.
+    for msg_type in [0x01u8, 0x02, 0x03, 0x0c, 0x0d, 0x0e] {
+        assert!(
+            is_relevant_pf_route_message(&make_rt_header(4, 4, 5, msg_type)),
+            "minimal header for msg_type=0x{msg_type:x} must match"
+        );
+        assert!(
+            is_relevant_pf_route_message(&make_rt_header(92, 92, 5, msg_type)),
+            "full header for msg_type=0x{msg_type:x} must match"
+        );
+    }
+
+    // Irrelevant message types (such as RTM_GET = 0x4, RTM_LOSING = 0x5, RTM_MISS = 0x7) are
+    // ignored.
+    for ignored_type in [0x00u8, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0b, 0x0f, 0xff] {
+        assert!(
+            !is_relevant_pf_route_message(&make_rt_header(92, 92, 5, ignored_type)),
+            "msg_type=0x{ignored_type:x} must be ignored"
+        );
+    }
+
+    // Wrong RTM_VERSION is rejected.
+    for bad_version in [0u8, 4, 6, 255] {
+        assert!(!is_relevant_pf_route_message(&make_rt_header(
+            92,
+            92,
+            bad_version,
+            0x01
+        )));
+    }
+
+    // Truncated buffers and inconsistent rtm_msglen values are rejected without panicking.
+    assert!(!is_relevant_pf_route_message(&[]));
+    assert!(!is_relevant_pf_route_message(&[4]));
+    assert!(!is_relevant_pf_route_message(&[4, 0, 5]));
+    assert!(!is_relevant_pf_route_message(&make_rt_header(
+        0, 92, 5, 0x01
+    )));
+    assert!(!is_relevant_pf_route_message(&make_rt_header(
+        3, 92, 5, 0x01
+    )));
+    assert!(!is_relevant_pf_route_message(&make_rt_header(
+        92, 16, 5, 0x01
+    )));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_pf_route_socket_opens_nonblocking_cloexec_and_watcher_aborts_cleanly() {
+    use std::os::fd::AsFd as _;
+    use std::time::Duration;
+
+    use crate::macos_ffi::{drain_pf_route_socket, open_pf_route_socket};
+
+    let fd = open_pf_route_socket().expect("open PF_ROUTE socket on macOS");
+    let fd_flags = rustix::io::fcntl_getfd(&fd).expect("fcntl_getfd");
+    assert!(
+        fd_flags.contains(rustix::io::FdFlags::CLOEXEC),
+        "PF_ROUTE socket must have FD_CLOEXEC set"
+    );
+    let fl_flags = rustix::fs::fcntl_getfl(&fd).expect("fcntl_getfl");
+    assert!(
+        fl_flags.contains(rustix::fs::OFlags::NONBLOCK),
+        "PF_ROUTE socket must have O_NONBLOCK set"
+    );
+
+    // Non-blocking drain on an idle PF_ROUTE socket must return promptly without blocking.
+    let _ = drain_pf_route_socket(fd.as_fd()).expect("drain idle PF_ROUTE socket");
+
+    let monitor = Arc::new(PhysicalInterfaceMonitor::with_initial(None));
+    let handle = monitor.spawn_event_watcher(Duration::from_secs(60));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    handle.abort();
+    let _ = handle.await;
+}
+
+#[test]
+fn interface_monitor_generation_and_change_events_track_primary_and_subnet_transitions() {
+    use std::num::NonZeroU32;
+
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    use crate::{ConnectedSubnet, NetworkChangeEvent};
+
+    let en0 = PrimaryInterface {
+        name: "en0".to_owned(),
+        index: NonZeroU32::new(6).expect("non-zero"),
+        ipv4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+        ipv6: None,
+    };
+    let en1 = PrimaryInterface {
+        name: "en1".to_owned(),
+        index: NonZeroU32::new(7).expect("non-zero"),
+        ipv4: Some(Ipv4Addr::new(10, 0, 0, 20)),
+        ipv6: None,
+    };
+    let subnet_a = ConnectedSubnet::new(
+        "en0",
+        NonZeroU32::new(6).expect("non-zero"),
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)),
+        24,
+    )
+    .expect("subnet_a");
+    let subnet_b = ConnectedSubnet::new(
+        "bridge101",
+        NonZeroU32::new(21).expect("non-zero"),
+        IpAddr::V4(Ipv4Addr::new(192, 168, 215, 0)),
+        24,
+    )
+    .expect("subnet_b");
+
+    let monitor = PhysicalInterfaceMonitor::with_subnets_for_test(
+        Some(en0.clone()),
+        vec![subnet_a.clone(), subnet_b.clone()],
+    );
+    let mut rx = monitor.subscribe_changes();
+    assert_eq!(monitor.generation(), 0);
+
+    // Re-applying the same primary and same subnets in reversed order must NOT emit an event.
+    let (cur, ev) =
+        monitor.apply_snapshot(Some(en0.clone()), vec![subnet_b.clone(), subnet_a.clone()]);
+    assert_eq!(cur, Some(en0.clone()));
+    assert_eq!(ev, None);
+    assert_eq!(monitor.generation(), 0);
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    // Primary interface transition increments generation and broadcasts with subnets_changed=false.
+    let (cur, ev) =
+        monitor.apply_snapshot(Some(en1.clone()), vec![subnet_a.clone(), subnet_b.clone()]);
+    let expected_1 = NetworkChangeEvent {
+        generation: 1,
+        previous: Some(en0),
+        current: Some(en1.clone()),
+        subnets_changed: false,
+    };
+    assert_eq!(cur, Some(en1.clone()));
+    assert_eq!(ev.as_ref(), Some(&expected_1));
+    assert_eq!(monitor.generation(), 1);
+    assert_eq!(rx.try_recv().expect("event 1"), expected_1);
+
+    // Subnet-only transition increments generation and sets subnets_changed=true.
+    let (cur, ev) = monitor.apply_snapshot(Some(en1.clone()), vec![subnet_a]);
+    let expected_2 = NetworkChangeEvent {
+        generation: 2,
+        previous: Some(en1.clone()),
+        current: Some(en1.clone()),
+        subnets_changed: true,
+    };
+    assert_eq!(cur, Some(en1.clone()));
+    assert_eq!(ev.as_ref(), Some(&expected_2));
+    assert_eq!(monitor.generation(), 2);
+    assert_eq!(rx.try_recv().expect("event 2"), expected_2);
+
+    // Simultaneous primary drop and subnet clear increments generation once.
+    let (cur, ev) = monitor.apply_snapshot(None, Vec::new());
+    let expected_3 = NetworkChangeEvent {
+        generation: 3,
+        previous: Some(en1),
+        current: None,
+        subnets_changed: true,
+    };
+    assert_eq!(cur, None);
+    assert_eq!(ev.as_ref(), Some(&expected_3));
+    assert_eq!(monitor.generation(), 3);
+    assert_eq!(rx.try_recv().expect("event 3"), expected_3);
+
+    // Calling refresh_with_event() from a bogus synthetic interface detects the mismatch against
+    // host state and emits an event.
+    let synthetic = PrimaryInterface {
+        name: "en99999".to_owned(),
+        index: NonZeroU32::new(99_999).expect("non-zero"),
+        ipv4: Some(Ipv4Addr::new(198, 51, 100, 99)),
+        ipv6: None,
+    };
+    let host_monitor = PhysicalInterfaceMonitor::with_initial(Some(synthetic));
+    let (_after, host_ev) = host_monitor.refresh_with_event();
+    assert!(host_ev.is_some());
+    assert_eq!(host_monitor.generation(), 1);
+}
+
+#[test]
+fn pcb_process_cache_coalesces_bursts_refreshes_on_miss_and_bounds_pid_cache() {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::process::{PCB_SNAPSHOT_TTL, PID_CACHE_MAX_ENTRIES, PID_PATH_TTL, PcbProcessCache};
+
+    fn build_tcp_pcblist_n(entries: &[(u16, u16, i32)]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(48 + entries.len() * 208);
+        // Leading xinpgen (24 bytes).
+        buf.extend_from_slice(&24u32.to_ne_bytes());
+        buf.extend_from_slice(&[0u8; 20]);
+
+        for &(client_port, listener_port, pid) in entries {
+            let mut inpcb = [0u8; 104];
+            inpcb[0..4].copy_from_slice(&104u32.to_ne_bytes());
+            inpcb[4..8].copy_from_slice(&0x10u32.to_ne_bytes());
+            inpcb[16..18].copy_from_slice(&listener_port.to_be_bytes());
+            inpcb[18..20].copy_from_slice(&client_port.to_be_bytes());
+            inpcb[44] = 0x01; // INP_IPV4
+            inpcb[60..64].copy_from_slice(&[127, 0, 0, 1]);
+            inpcb[76..80].copy_from_slice(&[127, 0, 0, 1]);
+            buf.extend_from_slice(&inpcb);
+
+            let mut xso = [0u8; 104];
+            xso[0..4].copy_from_slice(&104u32.to_ne_bytes());
+            xso[4..8].copy_from_slice(&0x01u32.to_ne_bytes());
+            xso[68..72].copy_from_slice(&pid.to_ne_bytes());
+            buf.extend_from_slice(&xso);
+        }
+
+        // Trailing xinpgen (24 bytes).
+        buf.extend_from_slice(&24u32.to_ne_bytes());
+        buf.extend_from_slice(&[0u8; 20]);
+        buf
+    }
+
+    let listener = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+    let client = |port: u16| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let cache = PcbProcessCache::new();
+    let t0 = Instant::now();
+    let now = Cell::new(t0);
+
+    let snap_v1 = build_tcp_pcblist_n(&[
+        (41001, 8080, 1001),
+        (41002, 8080, 1001),
+        (41003, 8080, 1002),
+    ]);
+    let snap_v2 = build_tcp_pcblist_n(&[
+        (41001, 8080, 1001),
+        (41002, 8080, 1001),
+        (41003, 8080, 1002),
+        (41004, 8080, 1003),
+    ]);
+
+    let snap_calls = AtomicUsize::new(0);
+    let pidpath_calls = AtomicUsize::new(0);
+    let use_v2 = Cell::new(false);
+    let renamed_pid_1001 = Cell::new(false);
+
+    let do_lookup = |port: u16| {
+        cache.lookup_with(
+            TransportProtocol::Tcp,
+            client(port),
+            listener,
+            || now.get(),
+            |_| {
+                snap_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(if use_v2.get() {
+                    snap_v2.clone()
+                } else {
+                    snap_v1.clone()
+                })
+            },
+            |pid| {
+                pidpath_calls.fetch_add(1, Ordering::SeqCst);
+                if pid == 1001 && renamed_pid_1001.get() {
+                    Some("/usr/local/bin/reused-app".to_owned())
+                } else {
+                    Some(format!("/usr/bin/app-{pid}"))
+                }
+            },
+        )
+    };
+
+    // 1. Burst of 3 sockets in one snapshot invokes snapshot fetcher once and pidpath once per PID.
+    let p1 = do_lookup(41001).expect("socket 41001");
+    assert_eq!(p1.pid, 1001);
+    assert_eq!(p1.name.as_ref(), "app-1001");
+    assert_eq!(p1.exe_path.as_ref(), "/usr/bin/app-1001");
+
+    now.set(t0 + Duration::from_millis(5));
+    let p2 = do_lookup(41002).expect("socket 41002");
+    assert_eq!(p2.pid, 1001);
+    assert_eq!(p2.name.as_ref(), "app-1001");
+
+    now.set(t0 + Duration::from_millis(10));
+    let p3 = do_lookup(41003).expect("socket 41003");
+    assert_eq!(p3.pid, 1002);
+    assert_eq!(p3.name.as_ref(), "app-1002");
+
+    assert_eq!(snap_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(pidpath_calls.load(Ordering::SeqCst), 2);
+
+    // 2. Brand-new socket missing from the < 20 ms cached snapshot triggers one fallback refresh
+    //    and succeeds with zero false-negatives.
+    assert!(Duration::from_millis(12) < PCB_SNAPSHOT_TTL);
+    now.set(t0 + Duration::from_millis(12));
+    use_v2.set(true);
+    let p4 = do_lookup(41004).expect("brand-new socket 41004 must not false-negative");
+    assert_eq!(p4.pid, 1003);
+    assert_eq!(p4.name.as_ref(), "app-1003");
+    assert_eq!(snap_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(pidpath_calls.load(Ordering::SeqCst), 3);
+
+    // 3. PID cache stays warm before PID_PATH_TTL and expires cleanly once PID_PATH_TTL elapses.
+    now.set(t0 + PID_PATH_TTL - Duration::from_millis(100));
+    renamed_pid_1001.set(true);
+    let cached_1001 = do_lookup(41001).expect("cached pid 1001 before TTL");
+    assert_eq!(cached_1001.name.as_ref(), "app-1001");
+    assert_eq!(pidpath_calls.load(Ordering::SeqCst), 3);
+
+    now.set(t0 + PID_PATH_TTL + Duration::from_millis(1));
+    let refreshed_1001 = do_lookup(41001).expect("refreshed pid 1001 after TTL");
+    assert_eq!(refreshed_1001.name.as_ref(), "reused-app");
+    assert_eq!(
+        refreshed_1001.exe_path.as_ref(),
+        "/usr/local/bin/reused-app"
+    );
+    assert_eq!(pidpath_calls.load(Ordering::SeqCst), 4);
+
+    // 4. Missing pidpath (`None`) is never cached.
+    let none_cache = PcbProcessCache::new();
+    let none_pidpath_calls = AtomicUsize::new(0);
+    for _ in 0..2 {
+        let res = none_cache.lookup_with(
+            TransportProtocol::Tcp,
+            client(41001),
+            listener,
+            || t0,
+            |_| Ok(snap_v1.clone()),
+            |_| {
+                none_pidpath_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        );
+        assert!(res.is_none());
+    }
+    assert_eq!(none_pidpath_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(none_cache.pid_cache_len(), 0);
+
+    // 5. PID cache strictly enforces PID_CACHE_MAX_ENTRIES under high PID churn.
+    let total_entries = PID_CACHE_MAX_ENTRIES + 20;
+    let bulk_entries: Vec<(u16, u16, i32)> = (0..total_entries)
+        .map(|i| {
+            let port = u16::try_from(20_000 + i).expect("port fits u16");
+            let pid = i32::try_from(10_000 + i).expect("pid fits i32");
+            (port, 8080, pid)
+        })
+        .collect();
+    let bulk_snap = build_tcp_pcblist_n(&bulk_entries);
+    let bulk_cache = PcbProcessCache::new();
+    let bulk_snap_calls = AtomicUsize::new(0);
+    for &(port, _, expected_pid) in &bulk_entries {
+        let info = bulk_cache
+            .lookup_with(
+                TransportProtocol::Tcp,
+                client(port),
+                listener,
+                || t0,
+                |_| {
+                    bulk_snap_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(bulk_snap.clone())
+                },
+                |pid| Some(format!("/opt/bin/proc-{pid}")),
+            )
+            .expect("bulk socket lookup");
+        assert_eq!(info.pid, u32::try_from(expected_pid).expect("positive pid"));
+        assert!(
+            bulk_cache.pid_cache_len() <= PID_CACHE_MAX_ENTRIES,
+            "PID cache exceeded max bound: {}",
+            bulk_cache.pid_cache_len()
+        );
+    }
+    assert_eq!(bulk_snap_calls.load(Ordering::SeqCst), 1);
+
+    // 6. Concurrent threads missing on a cold cache coalesce onto a single snapshot fetch.
+    let shared_cache = std::sync::Arc::new(PcbProcessCache::new());
+    let shared_snap = std::sync::Arc::new(snap_v1);
+    let concurrent_fetches = std::sync::Arc::new(AtomicUsize::new(0));
+    let start_barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut threads = Vec::new();
+    for port in [41001u16, 41002, 41003, 41001] {
+        let c = std::sync::Arc::clone(&shared_cache);
+        let s = std::sync::Arc::clone(&shared_snap);
+        let f = std::sync::Arc::clone(&concurrent_fetches);
+        let b = std::sync::Arc::clone(&start_barrier);
+        threads.push(std::thread::spawn(move || {
+            b.wait();
+            c.lookup_with(
+                TransportProtocol::Tcp,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                listener,
+                Instant::now,
+                |_| {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    Ok((*s).clone())
+                },
+                |pid| Some(format!("/usr/bin/app-{pid}")),
+            )
+        }));
+    }
+    for handle in threads {
+        assert!(handle.join().expect("thread join").is_some());
+    }
+    assert_eq!(concurrent_fetches.load(Ordering::SeqCst), 1);
+}

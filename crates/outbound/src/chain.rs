@@ -8,7 +8,9 @@ use std::sync::Arc;
 use velum_core_types::OutboundDialer;
 
 use crate::ShadowsocksCipher;
-use crate::masque::{BAUTA_FEC_TRAILER_OVERHEAD, QUIC_H3_UDP_OVERHEAD};
+use crate::masque::{
+    BAUTA_FEC_TRAILER_OVERHEAD, BautaOutbound, MasqueOutbound, QUIC_H3_UDP_OVERHEAD,
+};
 use crate::shadowsocks::udp_mtu_overhead;
 
 /// RFC 9000 minimum QUIC Initial UDP payload size in bytes.
@@ -397,10 +399,33 @@ fn dfs_visit<'a>(
     Ok(())
 }
 
+#[derive(Clone)]
+enum NetworkChangeTarget {
+    Bauta(Arc<BautaOutbound>),
+    Masque(Arc<MasqueOutbound>),
+}
+
+impl NetworkChangeTarget {
+    fn identity_ptr(&self) -> *const () {
+        match self {
+            Self::Bauta(bauta) => Arc::as_ptr(bauta).cast::<()>(),
+            Self::Masque(masque) => Arc::as_ptr(masque).cast::<()>(),
+        }
+    }
+
+    fn notify_network_changed(&self) -> bool {
+        match self {
+            Self::Bauta(bauta) => bauta.notify_network_changed(),
+            Self::Masque(masque) => masque.notify_network_changed(),
+        }
+    }
+}
+
 /// Immutable or incrementally populated registry of named [`OutboundDialer`] instances.
 #[derive(Default, Clone)]
 pub struct OutboundRegistry {
     outbounds: HashMap<String, Arc<dyn OutboundDialer>>,
+    network_change_targets: HashMap<String, NetworkChangeTarget>,
 }
 
 impl OutboundRegistry {
@@ -413,7 +438,8 @@ impl OutboundRegistry {
     /// Registers `dialer` under its `dialer.name()`, returning any previously registered dialer
     /// with the same name.
     pub fn register(&mut self, dialer: Arc<dyn OutboundDialer>) -> Option<Arc<dyn OutboundDialer>> {
-        self.outbounds.insert(dialer.name().to_owned(), dialer)
+        let name = dialer.name().to_owned();
+        self.register_as(name, dialer)
     }
 
     /// Registers `dialer` under an explicit alias name.
@@ -422,7 +448,79 @@ impl OutboundRegistry {
         name: impl Into<String>,
         dialer: Arc<dyn OutboundDialer>,
     ) -> Option<Arc<dyn OutboundDialer>> {
-        self.outbounds.insert(name.into(), dialer)
+        let name = name.into();
+        self.network_change_targets.remove(&name);
+        self.outbounds.insert(name, dialer)
+    }
+
+    /// Registers a [`BautaOutbound`] under its policy name and tracks it for
+    /// [`Self::notify_network_changed`] chained QUIC carrier migration (V005).
+    pub fn register_bauta(
+        &mut self,
+        outbound: Arc<BautaOutbound>,
+    ) -> Option<Arc<dyn OutboundDialer>> {
+        let name = outbound.name().to_owned();
+        self.register_bauta_as(name, outbound)
+    }
+
+    /// Registers a [`BautaOutbound`] under an explicit alias name and tracks it for
+    /// [`Self::notify_network_changed`] chained QUIC carrier migration (V005).
+    pub fn register_bauta_as(
+        &mut self,
+        name: impl Into<String>,
+        outbound: Arc<BautaOutbound>,
+    ) -> Option<Arc<dyn OutboundDialer>> {
+        let name = name.into();
+        let cloned = Arc::clone(&outbound);
+        let dialer: Arc<dyn OutboundDialer> = cloned;
+        self.network_change_targets
+            .insert(name.clone(), NetworkChangeTarget::Bauta(outbound));
+        self.outbounds.insert(name, dialer)
+    }
+
+    /// Registers a [`MasqueOutbound`] under its policy name and tracks it for
+    /// [`Self::notify_network_changed`] chained QUIC carrier migration (V005).
+    pub fn register_masque(
+        &mut self,
+        outbound: Arc<MasqueOutbound>,
+    ) -> Option<Arc<dyn OutboundDialer>> {
+        let name = outbound.name().to_owned();
+        self.register_masque_as(name, outbound)
+    }
+
+    /// Registers a [`MasqueOutbound`] under an explicit alias name and tracks it for
+    /// [`Self::notify_network_changed`] chained QUIC carrier migration (V005).
+    pub fn register_masque_as(
+        &mut self,
+        name: impl Into<String>,
+        outbound: Arc<MasqueOutbound>,
+    ) -> Option<Arc<dyn OutboundDialer>> {
+        let name = name.into();
+        let cloned = Arc::clone(&outbound);
+        let dialer: Arc<dyn OutboundDialer> = cloned;
+        self.network_change_targets
+            .insert(name.clone(), NetworkChangeTarget::Masque(outbound));
+        self.outbounds.insert(name, dialer)
+    }
+
+    /// Notifies every registered [`BautaOutbound`] and [`MasqueOutbound`] that the host network
+    /// path changed, migrating chained QUIC carriers onto fresh
+    /// [`crate::masque::ChainDatagramTransport`] relays and returning the number of rebound
+    /// carriers (V005).
+    pub fn notify_network_changed(&self) -> usize {
+        let mut seen: Vec<*const ()> = Vec::with_capacity(self.network_change_targets.len());
+        let mut rebound = 0usize;
+        for target in self.network_change_targets.values() {
+            let ptr = target.identity_ptr();
+            if seen.iter().any(|&prev| std::ptr::addr_eq(prev, ptr)) {
+                continue;
+            }
+            seen.push(ptr);
+            if target.notify_network_changed() {
+                rebound += 1;
+            }
+        }
+        rebound
     }
 
     /// Looks up a registered outbound dialer by exact policy name.

@@ -1,0 +1,218 @@
+name: Release
+
+# Releases two separate single-architecture macOS disk images (`Velum-<version>-macos-arm64.dmg`
+# and `Velum-<version>-macos-x86_64.dmg`) with `SHA256SUMS` and GitHub build provenance
+# attestations. A `v*` tag push verifies that `ci.yml` succeeded on `main` for the tagged commit,
+# builds and verifies both DMGs on `macos-15`, and leaves a draft GitHub Release for maintainer
+# verification and publication.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  ci-passed:
+    name: require CI on tagged commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Require a successful ci.yml run on main for the tagged commit
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # `github.sha` is the full 40-character commit SHA pointed to by the tag. Only a green
+          # `ci.yml` push run on `main` counts; pull-request runs do not.
+          runs="$(gh run list --commit "${{ github.sha }}" --workflow ci.yml \
+            --event push --branch main \
+            --limit 20 --json databaseId,status,conclusion,event,headBranch,headSha)"
+          echo "$runs"
+
+          green="$(printf '%s' "$runs" | jq --arg sha "${{ github.sha }}" \
+            '[.[] | select(.event == "push" and .headBranch == "main" and .headSha == $sha and .status == "completed" and .conclusion == "success")] | length')"
+          running="$(printf '%s' "$runs" | jq --arg sha "${{ github.sha }}" \
+            '[.[] | select(.event == "push" and .headBranch == "main" and .headSha == $sha and .status != "completed")] | length')"
+
+          if [ "$green" -eq 0 ] && [ "$running" -gt 0 ]; then
+            echo "::error::the ci.yml run of the push to main for ${{ github.sha }} has not finished; re-run this workflow once it is green to publish ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+          if [ "$green" -eq 0 ]; then
+            echo "::error::no successful ci.yml run of a push to main for ${{ github.sha }} (a pull-request run does not count, and only the head commit of a push gets a run); refusing to publish ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+
+          echo "ci.yml is green for the push of ${{ github.sha }} to main ($green successful run(s))"
+
+  build:
+    name: build DMG (${{ matrix.arch }})
+    needs: ci-passed
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+          - arch: x86_64
+            rust_target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          crate_version="$(awk -F'"' '/^version = "/{print $2; exit}' Cargo.toml)"
+          if [ -z "$crate_version" ]; then
+            echo "::error::failed to parse workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [ "$tag_version" != "$crate_version" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${crate_version}" >&2
+              exit 1
+            fi
+            version="$tag_version"
+          else
+            version="$crate_version"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package macOS DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./script/package-dmg.sh \
+            --arch "${{ matrix.arch }}" \
+            --version "${{ steps.meta.outputs.version }}" \
+            --out-dir dist
+
+      - name: Mount read-only and verify DMG contents, signing, and slice architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg="dist/Velum-${{ steps.meta.outputs.version }}-macos-${{ matrix.arch }}.dmg"
+          test -f "$dmg"
+
+          mnt="$(mktemp -d /tmp/velum-dmg-verify.XXXXXX)"
+          cleanup() {
+            /usr/bin/hdiutil detach "$mnt" -force >/dev/null 2>&1 || true
+            rmdir "$mnt" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          /usr/bin/hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mnt"
+          test -d "$mnt/Velum.app"
+          test -L "$mnt/Applications"
+          test -f "$mnt/Velum.app/Contents/Info.plist"
+          test -f "$mnt/Velum.app/Contents/Resources/AppIcon.icns"
+          test -f "$mnt/Velum.app/Contents/Resources/AppIcon.png"
+          test -f "$mnt/Velum.app/Contents/Resources/TrayIconDark.png"
+          test -f "$mnt/Velum.app/Contents/Resources/TrayIconDark@2x.png"
+          test -f "$mnt/Velum.app/Contents/Resources/TrayIconLight.png"
+          test -f "$mnt/Velum.app/Contents/Resources/TrayIconLight@2x.png"
+          test -f "$mnt/Velum.app/Contents/Resources/Default.conf"
+          test -x "$mnt/Velum.app/Contents/Resources/install-macos.sh"
+
+          /usr/bin/codesign --verify --deep --strict --verbose=2 "$mnt/Velum.app"
+
+          for bin in \
+            "$mnt/Velum.app/Contents/MacOS/VelumApp" \
+            "$mnt/Velum.app/Contents/Resources/bin/velumd" \
+            "$mnt/Velum.app/Contents/Resources/bin/velum-helper" \
+            "$mnt/Velum.app/Contents/Resources/bin/velumctl"; do
+            test -x "$bin"
+            actual="$(/usr/bin/lipo -archs "$bin")"
+            if [ "$actual" != "${{ matrix.arch }}" ]; then
+              echo "::error::${bin} carries architectures '${actual}', expected '${{ matrix.arch }}'" >&2
+              exit 1
+            fi
+          done
+
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            "$mnt/Velum.app/Contents/Resources/bin/velumctl" --help >/dev/null
+            "$mnt/Velum.app/Contents/Resources/bin/velumctl" --version
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Velum-macos-${{ matrix.arch }}
+          path: dist/Velum-*-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+
+  release:
+    name: publish draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum *.dmg > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/*.dmg
+
+      - name: Release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          git tag -l --format='%(contents:body)' "${GITHUB_REF_NAME}" > notes.md
+          cat >> notes.md <<'BOILERPLATE'
+
+          ---
+
+          Architecture-specific macOS 15+ disk images for Apple Silicon (`Velum-<version>-macos-arm64.dmg`) and Intel (`Velum-<version>-macos-x86_64.dmg`). Both DMGs carry GitHub build provenance attestations and `SHA256SUMS` digests.
+
+          Installation, verification, and LaunchDaemon bootstrapping instructions are documented in [docs/operations.md](https://github.com/vcarus/velum/blob/main/docs/operations.md#release-dmg-installation-and-verification).
+          BOILERPLATE
+          cat notes.md
+
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          files: |
+            artifacts/*.dmg
+            artifacts/SHA256SUMS
+          generate_release_notes: true
+          body_path: notes.md
+          draft: true

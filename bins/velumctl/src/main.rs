@@ -24,11 +24,13 @@ use velum_config_surge::{
 };
 use velum_control::{
     ConfigMutation, ConnectionFilter, ControlClient, ControlRequest, ControlResponse,
-    DEFAULT_CONTROL_SOCKET, DaemonSettingsPatch, LogLevel, OutboundMode, ProfileView,
+    DEFAULT_CONTROL_SOCKET, DaemonSettingsPatch, DoctorCheck, DoctorCheckStatus,
+    DoctorOverallStatus, DoctorReport, LogLevel, OutboundMode, ProfileView,
 };
 use velum_core_types::TransportProtocol;
 use velum_platform_apple::{
-    AdminHelperResponse, HELPER_ADMIN_SOCKET, HelperAdminClient, MAX_CAPTIVE_BYPASS_SECS,
+    AdminHelperResponse, HELPER_ADMIN_SOCKET, HelperAdminClient, LockdownModeState,
+    MAX_CAPTIVE_BYPASS_SECS,
 };
 
 /// Default Fake-TLS cover domain when regenerating an `ee` secret without `--cover-domain`.
@@ -367,6 +369,8 @@ enum ModuleCommand {
 enum Command {
     /// Show daemon overview, throughput, active flows, and lockdown status.
     Status,
+    /// Run a one-command health check across daemon, lockdown, DNS, policy groups, and resources.
+    Doctor,
     /// Validate a `.conf` profile offline without connecting to `velumd`.
     Check {
         /// Path to the `.conf` profile to validate.
@@ -684,6 +688,7 @@ async fn run(cli: Cli) -> Result<()> {
             let resp = rpc_call(&socket, ControlRequest::GetOverview).await?;
             print_response(&resp, json)
         }
+        Command::Doctor => cmd_doctor(&socket, &helper_admin, json).await,
         Command::Reload => {
             let resp = rpc_call(&socket, ControlRequest::ReloadProfile).await?;
             print_response(&resp, json)
@@ -2244,6 +2249,281 @@ fn cmd_tg_link_offline(
     Ok(())
 }
 
+async fn cmd_doctor(socket: &Path, helper_admin: &Path, json: bool) -> Result<()> {
+    match rpc_call(socket, ControlRequest::Doctor).await {
+        Ok(ControlResponse::Doctor(report)) => print_doctor_report(&report, json),
+        Ok(other) => print_response(&other, json),
+        Err(err) => {
+            let report = build_offline_doctor_report(socket, helper_admin, &err.to_string()).await;
+            print_doctor_report(&report, json)
+        }
+    }
+}
+
+async fn build_offline_doctor_report(
+    socket: &Path,
+    helper_admin: &Path,
+    connect_err: &str,
+) -> DoctorReport {
+    let mut checks = vec![DoctorCheck {
+        id: "daemon".to_owned(),
+        status: DoctorCheckStatus::Fail,
+        summary: format!(
+            "velumd is unreachable at '{}' ({connect_err})",
+            socket.display()
+        ),
+    }];
+
+    let lockdown_state = match HelperAdminClient::connect(helper_admin).await {
+        Ok(mut admin) => match admin.get_status().await {
+            Ok(AdminHelperResponse::Status {
+                mode,
+                pf_anchor_loaded,
+                engine_connected,
+            }) => {
+                let state_str = format_helper_lockdown_mode(&mode);
+                let check = match mode {
+                    LockdownModeState::LockdownHold | LockdownModeState::ArmedLockdown { .. } => {
+                        DoctorCheck {
+                            id: "lockdown".to_owned(),
+                            status: DoctorCheckStatus::Fail,
+                            summary: format!(
+                                "velum-helper reports {state_str} (pf_anchor_loaded={pf_anchor_loaded}, engine_connected={engine_connected}) while velumd is offline; run 'velumctl lockdown off' to disarm fail-closed lockdown and restore network access"
+                            ),
+                        }
+                    }
+                    LockdownModeState::CaptivePortalBypass { remaining_secs } => DoctorCheck {
+                        id: "lockdown".to_owned(),
+                        status: DoctorCheckStatus::Warn,
+                        summary: format!(
+                            "velum-helper reports captive_portal_bypass ({remaining_secs}s remaining, pf_anchor_loaded={pf_anchor_loaded}, engine_connected={engine_connected})"
+                        ),
+                    },
+                    LockdownModeState::ArmedFailOpen => DoctorCheck {
+                        id: "lockdown".to_owned(),
+                        status: DoctorCheckStatus::Warn,
+                        summary: format!(
+                            "velum-helper reports armed_fail_open (pf_anchor_loaded={pf_anchor_loaded}, engine_connected={engine_connected}); run 'velumctl lockdown off' if DNS guard cleanup is needed"
+                        ),
+                    },
+                    LockdownModeState::Disarmed => DoctorCheck {
+                        id: "lockdown".to_owned(),
+                        status: DoctorCheckStatus::Pass,
+                        summary: format!(
+                            "velum-helper reports disarmed (pf_anchor_loaded={pf_anchor_loaded}, engine_connected={engine_connected})"
+                        ),
+                    },
+                };
+                checks.push(check);
+                Some(state_str)
+            }
+            Ok(other) => {
+                checks.push(DoctorCheck {
+                    id: "lockdown".to_owned(),
+                    status: DoctorCheckStatus::Warn,
+                    summary: format!("unexpected velum-helper admin response: {other:?}"),
+                });
+                None
+            }
+            Err(helper_err) => {
+                checks.push(DoctorCheck {
+                    id: "lockdown".to_owned(),
+                    status: DoctorCheckStatus::Warn,
+                    summary: format!(
+                        "velum-helper admin status query failed on '{}': {helper_err}",
+                        helper_admin.display()
+                    ),
+                });
+                None
+            }
+        },
+        Err(_) => {
+            checks.push(DoctorCheck {
+                id: "lockdown".to_owned(),
+                status: DoctorCheckStatus::Warn,
+                summary: format!(
+                    "velum-helper admin socket '{}' is unreachable; lockdown state unknown",
+                    helper_admin.display()
+                ),
+            });
+            None
+        }
+    };
+
+    DoctorReport {
+        overall_status: DoctorOverallStatus::Unhealthy,
+        daemon_online: false,
+        version: None,
+        uptime_secs: None,
+        active_profile: None,
+        profile_dir: None,
+        outbound_mode: None,
+        effective_log_level: None,
+        last_reload_error: None,
+        primary_interface: None,
+        network_generation: None,
+        enhanced_mode: None,
+        utun_name: None,
+        utun_mtu: None,
+        system_proxy: None,
+        lockdown_state,
+        ipv6_underlay: None,
+        ipv6_vif: None,
+        fake_ip_allocated: None,
+        fake_ip_capacity: None,
+        tier1_dns_servers: Vec::new(),
+        tier2_dns_configured: None,
+        tier2_dns_policy: None,
+        last_dns_rtt_ms: None,
+        policy_groups: Vec::new(),
+        resources_total: 0,
+        resources_cached: 0,
+        resources_missing: 0,
+        geoip_loaded: false,
+        enabled_modules: 0,
+        recent_warn_count: 0,
+        recent_error_count: 0,
+        recent_alerts: Vec::new(),
+        checks,
+    }
+}
+
+fn format_helper_lockdown_mode(mode: &LockdownModeState) -> String {
+    match mode {
+        LockdownModeState::Disarmed => "disarmed".to_owned(),
+        LockdownModeState::ArmedLockdown { .. } => "armed_lockdown".to_owned(),
+        LockdownModeState::LockdownHold => "lockdown_hold".to_owned(),
+        LockdownModeState::ArmedFailOpen => "armed_fail_open".to_owned(),
+        LockdownModeState::CaptivePortalBypass { remaining_secs } => {
+            format!("captive_portal_bypass ({remaining_secs}s)")
+        }
+    }
+}
+
+fn print_doctor_report(report: &DoctorReport, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+        return Ok(());
+    }
+
+    let badge = match report.overall_status {
+        DoctorOverallStatus::Healthy => "[HEALTHY]",
+        DoctorOverallStatus::Degraded => "[DEGRADED]",
+        DoctorOverallStatus::Unhealthy => "[UNHEALTHY]",
+    };
+    println!(
+        "{badge} Velum Doctor (daemon_online={})",
+        report.daemon_online
+    );
+
+    if report.daemon_online {
+        println!("\nDaemon:");
+        println!(
+            "  version={} | uptime={}s | profile={} | mode={} | log_level={}",
+            report.version.as_deref().unwrap_or("-"),
+            report.uptime_secs.unwrap_or(0),
+            report.active_profile.as_deref().unwrap_or("-"),
+            report.outbound_mode.as_deref().unwrap_or("-"),
+            report.effective_log_level.as_deref().unwrap_or("-"),
+        );
+        if let Some(dir) = &report.profile_dir {
+            println!("  profile_dir={dir}");
+        }
+        if let Some(err) = &report.last_reload_error {
+            println!("  last_reload_error={err}");
+        }
+
+        println!("\nNetwork & Lockdown:");
+        println!(
+            "  primary_interface={} (gen={}) | enhanced_mode={} | utun={} (mtu={}) | system_proxy={} | lockdown={}",
+            report.primary_interface.as_deref().unwrap_or("-"),
+            report.network_generation.unwrap_or(0),
+            report.enhanced_mode.unwrap_or(false),
+            report.utun_name.as_deref().unwrap_or("-"),
+            report
+                .utun_mtu
+                .map_or_else(|| "-".to_owned(), |m| m.to_string()),
+            report.system_proxy.unwrap_or(false),
+            report.lockdown_state.as_deref().unwrap_or("-"),
+        );
+        println!(
+            "  ipv6_underlay={} | ipv6_vif={}",
+            report.ipv6_underlay.unwrap_or(false),
+            report.ipv6_vif.unwrap_or(false),
+        );
+
+        println!("\nDNS:");
+        println!(
+            "  fake_ip={}/{} | tier1={:?} | tier2_configured={} (policy={}) | last_rtt_ms={}",
+            report.fake_ip_allocated.unwrap_or(0),
+            report.fake_ip_capacity.unwrap_or(0),
+            report.tier1_dns_servers,
+            report.tier2_dns_configured.unwrap_or(false),
+            report.tier2_dns_policy.as_deref().unwrap_or("-"),
+            report
+                .last_dns_rtt_ms
+                .map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
+        );
+
+        println!("\nPolicy Groups:");
+        if report.policy_groups.is_empty() {
+            println!("  (none)");
+        } else {
+            for grp in &report.policy_groups {
+                let lat = grp
+                    .latency_ms
+                    .map_or_else(|| "-".to_owned(), |ms| format!("{ms}ms"));
+                println!(
+                    "  {} ({}) selected={} alive={}/{} latency={lat}",
+                    grp.name,
+                    grp.kind,
+                    grp.selected.as_deref().unwrap_or("-"),
+                    grp.alive_count,
+                    grp.member_count,
+                );
+            }
+        }
+
+        println!("\nResources:");
+        println!(
+            "  cached={}/{} (missing={}) | geoip_loaded={} | enabled_modules={}",
+            report.resources_cached,
+            report.resources_total,
+            report.resources_missing,
+            report.geoip_loaded,
+            report.enabled_modules,
+        );
+    } else if let Some(lockdown) = &report.lockdown_state {
+        println!("\nNetwork & Lockdown:");
+        println!("  lockdown={lockdown}");
+    }
+
+    println!("\nChecks:");
+    for check in &report.checks {
+        let tag = match check.status {
+            DoctorCheckStatus::Pass => "[PASS]",
+            DoctorCheckStatus::Warn => "[WARN]",
+            DoctorCheckStatus::Fail => "[FAIL]",
+        };
+        println!("  {tag} {}: {}", check.id, check.summary);
+    }
+
+    if report.recent_warn_count > 0
+        || report.recent_error_count > 0
+        || !report.recent_alerts.is_empty()
+    {
+        println!(
+            "\nRecent Alerts (warnings={}, errors={}):",
+            report.recent_warn_count, report.recent_error_count
+        );
+        for alert in &report.recent_alerts {
+            println!("  {alert}");
+        }
+    }
+
+    Ok(())
+}
+
 async fn cmd_lockdown(
     action: LockdownAction,
     socket: &Path,
@@ -2668,6 +2948,9 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
         ControlResponse::DiagnosticsBundle(bundle) => {
             println!("{}", serde_json::to_string_pretty(bundle)?);
         }
+        ControlResponse::Doctor(report) => {
+            print_doctor_report(report, false)?;
+        }
         ControlResponse::DaemonSettings(s) => {
             println!(
                 "profile_dir={} | active_profile={} | auto_reload={} | log_level={} (override={:?}) | geoip_url={} | geoip_installed={}",
@@ -2893,6 +3176,88 @@ app.local = 127.0.0.1
         let sel_text = std::fs::read_to_string(state_dir.join("select-state.json"))
             .expect("read select-state.json");
         assert!(sel_text.contains("\"Others\": \"Proxy Group\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn offline_doctor_report_surfaces_lockdown_hold_and_json_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "velumctl-doctor-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let missing_daemon_sock = dir.join("missing-velumd.sock");
+        let helper_admin_sock = dir.join("helper-admin.sock");
+
+        // 1. Both daemon and helper sockets missing: still returns a valid structured report.
+        let both_missing = build_offline_doctor_report(
+            &missing_daemon_sock,
+            &helper_admin_sock,
+            "connection refused",
+        )
+        .await;
+        assert!(!both_missing.daemon_online);
+        assert_eq!(both_missing.overall_status, DoctorOverallStatus::Unhealthy);
+        assert!(both_missing.lockdown_state.is_none());
+        let json_str = serde_json::to_string(&both_missing).expect("serialize offline doctor");
+        let parsed: DoctorReport =
+            serde_json::from_str(&json_str).expect("deserialize offline doctor");
+        assert_eq!(parsed, both_missing);
+
+        // 2. Daemon down while a mock `velum-helper` admin listener reports `LockdownHold`:
+        // doctor must surface `lockdown_hold` and instruct `velumctl lockdown off`.
+        let listener =
+            tokio::net::UnixListener::bind(&helper_admin_sock).expect("bind mock helper admin");
+        let server_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (req_bytes, _) = velum_platform_apple::recv_frame_with_optional_fd(&stream)
+                    .await
+                    .expect("recv admin req");
+                let _req: velum_platform_apple::AdminHelperRequest =
+                    serde_json::from_slice(&req_bytes).expect("parse admin req");
+                let resp = AdminHelperResponse::Status {
+                    mode: LockdownModeState::LockdownHold,
+                    pf_anchor_loaded: true,
+                    engine_connected: false,
+                };
+                let resp_bytes = serde_json::to_vec(&resp).expect("serialize admin resp");
+                velum_platform_apple::send_frame_with_optional_fd(&stream, &resp_bytes, None)
+                    .await
+                    .expect("send admin resp");
+            }
+        });
+
+        let hold_report = build_offline_doctor_report(
+            &missing_daemon_sock,
+            &helper_admin_sock,
+            "connection refused",
+        )
+        .await;
+        let _ = server_task.await;
+        assert!(!hold_report.daemon_online);
+        assert_eq!(hold_report.overall_status, DoctorOverallStatus::Unhealthy);
+        assert_eq!(hold_report.lockdown_state.as_deref(), Some("lockdown_hold"));
+        assert!(hold_report.checks.iter().any(|c| {
+            c.id == "lockdown"
+                && c.status == DoctorCheckStatus::Fail
+                && c.summary.contains("velumctl lockdown off")
+        }));
+
+        // Verify clap parses `velumctl --json doctor` cleanly with no positional arguments.
+        let parsed_cli = Cli::try_parse_from([
+            "velumctl",
+            "--json",
+            "--socket",
+            "/tmp/test-velumd.sock",
+            "--helper-admin-socket",
+            "/tmp/test-helper-admin.sock",
+            "doctor",
+        ])
+        .expect("parse velumctl doctor");
+        assert!(parsed_cli.json);
+        assert!(matches!(parsed_cli.command, Command::Doctor));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

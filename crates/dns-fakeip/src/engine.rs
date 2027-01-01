@@ -136,6 +136,10 @@ impl UpstreamDnsCache {
     fn clear(&mut self) {
         self.entries.clear();
     }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| entry.expires_at > now);
+    }
 }
 
 /// DNS meta-QTYPE codes intercepted locally to prevent Fake-IP or suppression bypasses.
@@ -394,6 +398,45 @@ impl DnsEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         pool_cleared
+    }
+
+    /// Notifies every configured upstream DNS transport (Tier-1, Tier-2, and per-`[Host]` custom
+    /// upstreams) that the host network path changed and prunes expired upstream TTL cache entries
+    /// (V005).
+    ///
+    /// Fake-IP pool mappings and still-valid positive upstream TTL cache entries are intentionally
+    /// preserved across network transitions so active applications holding allocated
+    /// `198.18.0.0/15` or `fd00:198:18::/48` addresses keep their domain reverse-mappings across
+    /// Wi-Fi, Ethernet, or hotspot roaming.
+    pub async fn notify_network_changed(&self) {
+        let mut upstreams: Vec<Arc<dyn DnsUpstream>> = Vec::new();
+        let mut push_unique = |upstream: &Arc<dyn DnsUpstream>| {
+            let ptr = Arc::as_ptr(upstream).cast::<()>();
+            if !upstreams
+                .iter()
+                .any(|seen| std::ptr::addr_eq(Arc::as_ptr(seen).cast::<()>(), ptr))
+            {
+                upstreams.push(Arc::clone(upstream));
+            }
+        };
+        if let Some(t1) = &self.tier1_upstream {
+            push_unique(t1);
+        }
+        if let Some(t2) = &self.tier2_upstream {
+            push_unique(t2);
+        }
+        for target in &self.host_targets {
+            if let HostRuleTarget::Upstream(upstream) = target {
+                push_unique(upstream);
+            }
+        }
+        for upstream in upstreams {
+            upstream.notify_network_changed().await;
+        }
+        self.upstream_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prune_expired(Instant::now());
     }
 
     /// Returns whether upstream IPv6 `AAAA` resolution is enabled on [`DnsResolver::resolve_ips`].

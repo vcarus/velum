@@ -6,7 +6,7 @@ Velum uses Surge-grammar INI profiles parsed into a lossless Concrete Syntax Tre
 
 `ProfileDocument` preserves blank lines, full-line comments (`#`, `;`, `//`), inline comments, section ordering, and key ordering across edits made by `velumctl` or `Velum.app`. Programmatic updates rewrite only the targeted key or rule line so hand-maintained profiles remain diff-friendly.
 
-On cold start when the configured profile directory contains no `.conf` files, `velumd` materializes the minimal tracked template from `docs/Default.conf` (`0600`) without injecting any default `rule-dns-server`. Users can also relocate profile storage to a custom directory via `velumctl profile set-dir <PATH>` or `More -> Profile` in `Velum.app`.
+On cold start when the configured profile directory contains no `.conf` files, `velumd` materializes the minimal tracked template from `docs/Default.conf` (`0600`) without injecting any unsolicited `rule-dns-server`. Machine-local workstation preferences live separately in `<state_dir>/daemon-settings.json` (`0600`, atomic rename) so synced `.conf` profiles stay clean; this file stores `custom_profile_dir` (relocated via `velumctl profile set-dir <PATH>` or `More -> Profile`), `active_profile_name`, `auto_reload_profile` (`auto_reload` file-watcher toggle), machine-local `log_level_override` (`velumctl log-level`), and preset or custom GeoIP `Country.mmdb` refresh settings (`geoip_custom_url`, `auto_update_geoip_weekly`).
 
 Rules can be disabled in place without deletion by prefixing the line with `#!velum-disabled `. The compiler records disabled lines with `enabled = false` while leaving their position and comments intact in the profile file.
 
@@ -210,9 +210,15 @@ mtproto-listen = 127.0.0.1:6154
 mtproto-secret = ee00112233445566778899aabbccddeeff6578616d706c652e636f6d
 ```
 
+## Runtime .sgmodule overlays
+
+Velum applies Surge `.sgmodule` extensions as runtime overlays without mutating base `.conf` CST rule slots. Installed overlays are stored under `<profile_dir>/modules/` and indexed in `<state_dir>/modules.json` (`0600`), managed via `velumctl module <list | add | enable | disable | remove>` or `More -> Module` in `Velum.app`.
+
+Supported `.sgmodule` sections (`[General]`, `[Host]`, `[Rule]`, `[Proxy]`, `[Proxy Group]`) merge deterministically on top of the active profile during compilation and hot-reload via `ArcSwap`, while unsupported sections such as `[MITM]` or `[Script]` are recorded as inert warnings. Use `velumctl config diff` to inspect active `.sgmodule` and ephemeral `rule temp` overlays relative to the base profile.
+
 ## Importing Surge profiles
 
-Existing Surge configurations that invoke `bauta` as an `external` proxy can be converted losslessly with `velumctl import-surge`. Supply one `--bauta-toml <surge-config-arg>=<local-file>` flag per companion `bauta.toml` file referenced in the Surge profile.
+Existing Surge configurations that invoke `bauta` as an `external` proxy can be converted losslessly with `velumctl import-surge`. Supply one `--bauta-toml <surge-config-arg>=<local-file>` flag per companion `bauta.toml` file referenced in the Surge profile, and optionally pass `--sgmodule <PATH>` (or `--surge-active-modules`) to install active Surge modules as runtime overlays (or add `--bake-modules` to inline them into the output `.conf`).
 
 ```sh
 velumctl import-surge /path/to/Surge.conf \

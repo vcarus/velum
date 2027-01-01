@@ -492,6 +492,99 @@ pub(crate) fn enumerate_routed_subnets() -> Vec<(String, NonZeroU32, IpAddr, u8)
     resolved
 }
 
+/// Maximum `PF_ROUTE` datagrams drained per kqueue wakeup so a routing storm never starves the
+/// Tokio executor (V006).
+const MAX_PF_ROUTE_READS_PER_WAKEUP: usize = 256;
+
+/// Stack buffer size for one Darwin `PF_ROUTE` notification datagram (`rt_msghdr` + `RTAX_MAX`
+/// `sockaddr_storage` payloads fit well under 4 KiB, V006).
+const PF_ROUTE_READ_BUF_BYTES: usize = 4096;
+
+pub(crate) use crate::interface::is_relevant_pf_route_message;
+
+/// Opens a non-blocking, close-on-exec Darwin `PF_ROUTE` raw socket for zero-polling interface,
+/// address, and route change notifications (V006).
+pub(crate) fn open_pf_route_socket() -> io::Result<OwnedFd> {
+    // SAFETY: `libc::socket` with valid `PF_ROUTE`/`SOCK_RAW`/`AF_UNSPEC` arguments either returns
+    // a new descriptor or `-1` with `errno` set.
+    let raw_fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is a newly created descriptor returned by `libc::socket` and is wrapped
+    // immediately so any subsequent setup error closes it without leaking.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    rustix::io::ioctl_fioclex(&fd).map_err(io::Error::from)?;
+    let flags = rustix::fs::fcntl_getfl(&fd).map_err(io::Error::from)?;
+    rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK).map_err(io::Error::from)?;
+
+    // Best-effort suppression of self-originated route echoes on this socket.
+    let disable: libc::c_int = 0;
+    if let Ok(optlen) = libc::socklen_t::try_from(size_of::<libc::c_int>()) {
+        // SAFETY: `disable` is an initialized `c_int` of length `optlen` for `SO_USELOOPBACK`.
+        let _ = unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_USELOOPBACK,
+                ptr::addr_of!(disable).cast::<c_void>(),
+                optlen,
+            )
+        };
+    }
+
+    Ok(fd)
+}
+
+/// Registers an exclusively owned non-blocking descriptor with the Tokio reactor using
+/// `AsyncFd::register` (I/O-safe replacement for deprecated `AsyncFd::new`, V006).
+pub(crate) fn register_owned_async_fd(
+    fd: OwnedFd,
+) -> io::Result<tokio::io::unix::AsyncFd<OwnedFd>> {
+    // SAFETY: `OwnedFd` guarantees the descriptor is valid, open, uniquely owned, and refers to
+    // the same underlying file description until `AsyncFd<OwnedFd>` drops or releases it.
+    unsafe { tokio::io::unix::AsyncFd::register(fd) }.map_err(io::Error::from)
+}
+
+/// Drains pending `PF_ROUTE` datagrams from a non-blocking socket until `EAGAIN`/`EWOULDBLOCK` or
+/// `MAX_PF_ROUTE_READS_PER_WAKEUP`, returning `(relevant_seen, drained_to_would_block)` (V006).
+pub(crate) fn drain_pf_route_socket_status(fd: BorrowedFd<'_>) -> io::Result<(bool, bool)> {
+    let mut buf = [0u8; PF_ROUTE_READ_BUF_BYTES];
+    let mut relevant = false;
+    let mut reads = 0usize;
+
+    while reads < MAX_PF_ROUTE_READS_PER_WAKEUP {
+        match rustix::io::read(fd, &mut buf) {
+            Ok(0) => return Ok((relevant, true)),
+            Ok(n) => {
+                reads += 1;
+                if is_relevant_pf_route_message(&buf[..n]) {
+                    relevant = true;
+                }
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) if err == rustix::io::Errno::AGAIN || err == rustix::io::Errno::WOULDBLOCK => {
+                return Ok((relevant, true));
+            }
+            Err(rustix::io::Errno::NOBUFS) => {
+                // Kernel dropped route messages under burst pressure, so force a host refresh.
+                return Ok((true, true));
+            }
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+
+    Ok((relevant, false))
+}
+
+/// Drains pending `PF_ROUTE` datagrams until `WouldBlock`/`EAGAIN` (capped at
+/// `MAX_PF_ROUTE_READS_PER_WAKEUP` frames) and returns `Ok(true)` if at least one relevant
+/// interface, address, or routing transition message was observed (V006).
+pub(crate) fn drain_pf_route_socket(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    drain_pf_route_socket_status(fd).map(|(relevant, _)| relevant)
+}
+
 /// Fetches a raw `pcblist_n` byte snapshot via two-pass `sysctlbyname` with retry on `ENOMEM`.
 pub(crate) fn sysctl_pcblist_n(mib_name: &CStr) -> io::Result<Vec<u8>> {
     for _ in 0..2 {

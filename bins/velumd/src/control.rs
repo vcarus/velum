@@ -10,17 +10,18 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use velum_config_surge::{
-    BuiltInPolicy, MtProtoSecret, ProfileDocument, ProxyConfig, ProxyGroupKind, VelumProfile,
-    import_surge_profile_with_raw_toml, parse_sgmodule_meta, tg_proxy_links,
+    BuiltInPolicy, MtProtoSecret, ProfileDocument, ProxyConfig, ProxyGroupKind, RuleExpr, RuleKind,
+    VelumProfile, import_surge_profile_with_raw_toml, parse_sgmodule_meta, tg_proxy_links,
 };
 use velum_control::{
     ConfigDiffOverlayItem, ConfigDiffReport, ConfigMutation, ConnectionFilter, ConnectionSnapshot,
     ControlErrorCode, ControlHandler, ControlRequest, ControlResponse, DaemonSettingsPatch,
-    DiagnosticsBundle, DryRunRuleResult, FakeIpEntry, GroupMemberStatus, HttpProbeReport,
-    LatencyProbeResult, LockdownState, LogLevel, OutboundMode, OverviewSnapshot, PoliciesSnapshot,
-    PolicyCard, ProfileInfo, ProfileView, ProxyGroupCard, RuleExplainReport, RuleExplainStepView,
-    RuleHitStatView, SurgeImportPreview, TelegramLinksResponse, TrafficTotals,
-    apply_config_mutations, redact_url_token,
+    DiagnosticsBundle, DoctorCheck, DoctorCheckStatus, DoctorGroupSummary, DoctorOverallStatus,
+    DoctorReport, DryRunRuleResult, ExternalResourceKind, FakeIpEntry, GroupMemberStatus,
+    HttpProbeReport, LatencyProbeResult, LockdownState, LogLevel, OutboundMode, OverviewSnapshot,
+    PoliciesSnapshot, PolicyCard, ProfileInfo, ProfileView, ProxyGroupCard, RuleExplainReport,
+    RuleExplainStepView, RuleHitStatView, SurgeImportPreview, TelegramLinksResponse, TrafficTotals,
+    apply_config_mutations, redact_secrets, redact_url_token,
 };
 use velum_core_types::{
     BoxFuture, DnsResolver, DnsTier, DomainSource, InboundSource, SessionMeta, TargetAddr,
@@ -35,7 +36,8 @@ use crate::dns_builder::run_dns_probe;
 use crate::engine::{
     BUILTIN_DEFAULT_PROFILE, CaptiveBypassError, DEFAULT_PROBE_HTTP_URL, DEFAULT_PROBE_UDP_TARGET,
     DaemonState, atomic_write_private_file, materialize_default_profile_if_needed,
-    parse_udp_probe_spec, validate_profile_text_with_modules, validated_default_utun_mtu,
+    parse_udp_probe_spec, pick_tier2_dns_policy, validate_profile_text_with_modules,
+    validated_default_utun_mtu,
 };
 use crate::modules::{
     ModuleRecord, build_module_views, derive_module_id, is_safe_module_id, load_module_registry,
@@ -65,6 +67,7 @@ impl DaemonControlHandler {
             ControlRequest::Ping => ControlResponse::Pong {
                 daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
             },
+            ControlRequest::Doctor => ControlResponse::Doctor(Box::new(self.build_doctor_report())),
             ControlRequest::GetOverview => ControlResponse::Overview(self.build_overview()),
             ControlRequest::SetSystemProxy { enabled } => {
                 self.handle_set_system_proxy(enabled).await
@@ -367,6 +370,327 @@ impl DaemonControlHandler {
             global_policy: Some(global_policy.to_string()),
             http_listen,
             socks5_listen,
+        }
+    }
+
+    fn build_doctor_report(&self) -> DoctorReport {
+        let overview = self.build_overview();
+        let settings = self.state.daemon_settings_view();
+        let policies = self.build_policies();
+
+        let geoip_loaded =
+            settings.geoip_installed || self.state.options.geo_asn_override.is_some();
+        let (
+            ipv6_underlay,
+            ipv6_vif,
+            tier1_dns_servers,
+            tier2_dns_configured,
+            tier2_dns_policy,
+            resources_total,
+            resources_cached,
+            resources_missing,
+            required_resources_missing,
+            enabled_modules,
+        ) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let g = &guard.profile.general;
+            let raw_t1 = if !g.encrypted_dns_server.is_empty() {
+                &g.encrypted_dns_server
+            } else {
+                &g.dns_server
+            };
+            let t1_servers: Vec<String> =
+                raw_t1.iter().map(|entry| redact_secrets(entry)).collect();
+            let t2_configured = !g.rule_dns_server.is_empty();
+            let t2_policy = pick_tier2_dns_policy(&guard.profile);
+            let geoip_required = g.geoip_maxmind_url.is_some()
+                || guard
+                    .profile
+                    .rules
+                    .iter()
+                    .any(|r| r.enabled && rule_expr_uses_geo_or_asn(&r.expr));
+            let res_total = guard.external_resources.len();
+            let mut res_cached = 0usize;
+            let mut req_missing = 0usize;
+            for r in &guard.external_resources {
+                let loaded = r.fetched_unix_secs.is_some()
+                    || r.entry_count > 0
+                    || (r.kind == ExternalResourceKind::GeoIpMmdb && geoip_loaded);
+                if loaded {
+                    res_cached += 1;
+                } else if r.kind != ExternalResourceKind::GeoIpMmdb || geoip_required {
+                    req_missing += 1;
+                }
+            }
+            let res_missing = res_total.saturating_sub(res_cached);
+            let mods = guard.module_reports.len();
+            (
+                g.ipv6,
+                g.ipv6_vif,
+                t1_servers,
+                t2_configured,
+                t2_policy,
+                res_total,
+                res_cached,
+                res_missing,
+                req_missing,
+                mods,
+            )
+        };
+        let dns_engine = self.state.dns_resolver.load();
+        let fake_ip_allocated = Some(dns_engine.pool().len());
+        let fake_ip_capacity = Some(dns_engine.pool().capacity());
+        let last_dns_rtt_ms = overview.tier1_dns_rtt_ms.or(overview.tier2_dns_rtt_ms);
+        let network_generation = self.state.iface_monitor.generation();
+        let lockdown_str = format_lockdown_state(overview.lockdown_state);
+
+        let mut dead_tested_groups: Vec<String> = Vec::new();
+        let mut policy_groups = Vec::with_capacity(policies.groups.len());
+        for grp in &policies.groups {
+            let any_probed = grp.members.iter().any(|m| {
+                m.tcp_rtt_ms.is_some()
+                    || m.udp_rtt_ms.is_some()
+                    || m.ewma_score_ms.is_some()
+                    || m.in_cooldown
+            });
+            let alive_count = if any_probed {
+                grp.members
+                    .iter()
+                    .filter(|m| {
+                        !m.in_cooldown
+                            && (m.tcp_rtt_ms.is_some()
+                                || m.udp_rtt_ms.is_some()
+                                || m.ewma_score_ms.is_some()
+                                || is_builtin_policy_name(&m.name))
+                    })
+                    .count()
+            } else {
+                grp.members.iter().filter(|m| !m.in_cooldown).count()
+            };
+            if any_probed && alive_count == 0 && !grp.members.is_empty() {
+                dead_tested_groups.push(grp.name.clone());
+            }
+            let selected_latency = grp.selected.as_deref().and_then(|sel| {
+                grp.members
+                    .iter()
+                    .find(|m| m.name == sel)
+                    .and_then(|m| m.tcp_rtt_ms.or(m.ewma_score_ms).or(m.udp_rtt_ms))
+            });
+            policy_groups.push(DoctorGroupSummary {
+                name: grp.name.clone(),
+                kind: match grp.kind {
+                    ProxyGroupKind::Select => "select".to_owned(),
+                    ProxyGroupKind::Smart => "smart".to_owned(),
+                },
+                selected: grp.selected.clone(),
+                member_count: grp.members.len(),
+                alive_count,
+                latency_ms: selected_latency,
+            });
+        }
+
+        let warn_and_err = self
+            .state
+            .log_buffer
+            .query(Some(LogLevel::Warn), None, None, 0);
+        let recent_error_count = warn_and_err
+            .iter()
+            .filter(|e| e.level == LogLevel::Error)
+            .count();
+        let recent_warn_count = warn_and_err
+            .iter()
+            .filter(|e| e.level == LogLevel::Warn)
+            .count();
+        let recent_alerts: Vec<String> = warn_and_err
+            .iter()
+            .rev()
+            .take(10)
+            .rev()
+            .map(|e| format!("[{}] {}: {}", e.level.as_str(), e.subsystem, e.message))
+            .collect();
+
+        let mut checks = Vec::with_capacity(7);
+        checks.push(DoctorCheck {
+            id: "daemon".to_owned(),
+            status: DoctorCheckStatus::Pass,
+            summary: format!(
+                "velumd {} online (uptime {}s, profile '{}')",
+                overview.daemon_version, overview.uptime_secs, overview.active_profile
+            ),
+        });
+        checks.push(match &overview.last_reload_error {
+            Some(err) => DoctorCheck {
+                id: "profile_reload".to_owned(),
+                status: DoctorCheckStatus::Warn,
+                summary: format!("last reload failed (serving previous valid profile): {err}"),
+            },
+            None => DoctorCheck {
+                id: "profile_reload".to_owned(),
+                status: DoctorCheckStatus::Pass,
+                summary: "active profile compiled cleanly with no reload errors".to_owned(),
+            },
+        });
+        checks.push(match &overview.primary_interface {
+            Some(iface) => DoctorCheck {
+                id: "primary_interface".to_owned(),
+                status: DoctorCheckStatus::Pass,
+                summary: format!(
+                    "primary physical interface '{iface}' (generation {network_generation})"
+                ),
+            },
+            None if overview.enhanced_mode_enabled => DoctorCheck {
+                id: "primary_interface".to_owned(),
+                status: DoctorCheckStatus::Warn,
+                summary:
+                    "no primary physical network interface detected while Enhanced Mode is active"
+                        .to_owned(),
+            },
+            None => DoctorCheck {
+                id: "primary_interface".to_owned(),
+                status: DoctorCheckStatus::Pass,
+                summary: "no primary physical interface cached (using OS default routing)"
+                    .to_owned(),
+            },
+        });
+        checks.push(match overview.lockdown_state {
+            LockdownState::LockdownHold => DoctorCheck {
+                id: "lockdown".to_owned(),
+                status: DoctorCheckStatus::Warn,
+                summary: "pf com.velum anchor in LockdownHold; run 'velumctl enhanced-mode on' or 'velumctl lockdown off'".to_owned(),
+            },
+            LockdownState::CaptivePortalBypass { remaining_secs } => DoctorCheck {
+                id: "lockdown".to_owned(),
+                status: DoctorCheckStatus::Warn,
+                summary: format!("captive-portal bypass active ({remaining_secs}s remaining)"),
+            },
+            LockdownState::ArmedLockdown => DoctorCheck {
+                id: "lockdown".to_owned(),
+                status: DoctorCheckStatus::Pass,
+                summary: "pf com.velum ArmedLockdown active".to_owned(),
+            },
+            LockdownState::ArmedFailOpen => DoctorCheck {
+                id: "lockdown".to_owned(),
+                status: DoctorCheckStatus::Pass,
+                summary: "pf com.velum ArmedFailOpen active (DNS leak guard armed)".to_owned(),
+            },
+            LockdownState::Disarmed => DoctorCheck {
+                id: "lockdown".to_owned(),
+                status: DoctorCheckStatus::Pass,
+                summary: "pf com.velum lockdown disarmed".to_owned(),
+            },
+        });
+        checks.push(
+            if tier1_dns_servers.is_empty() && overview.enhanced_mode_enabled {
+                DoctorCheck {
+                    id: "dns".to_owned(),
+                    status: DoctorCheckStatus::Warn,
+                    summary: "no Tier-1 DNS servers configured while Enhanced Mode is active"
+                        .to_owned(),
+                }
+            } else {
+                DoctorCheck {
+                    id: "dns".to_owned(),
+                    status: DoctorCheckStatus::Pass,
+                    summary: format!(
+                        "{} Tier-1 server(s); Tier-2 {}",
+                        tier1_dns_servers.len(),
+                        if tier2_dns_configured {
+                            "configured"
+                        } else {
+                            "not configured"
+                        }
+                    ),
+                }
+            },
+        );
+        checks.push(if !dead_tested_groups.is_empty() {
+            DoctorCheck {
+                id: "policy_groups".to_owned(),
+                status: DoctorCheckStatus::Warn,
+                summary: format!(
+                    "{} group(s) have 0 alive tested members: {}",
+                    dead_tested_groups.len(),
+                    dead_tested_groups.join(", ")
+                ),
+            }
+        } else {
+            DoctorCheck {
+                id: "policy_groups".to_owned(),
+                status: DoctorCheckStatus::Pass,
+                summary: format!("{} policy group(s) healthy", policy_groups.len()),
+            }
+        });
+        checks.push(if required_resources_missing > 0 {
+            DoctorCheck {
+                id: "external_resources".to_owned(),
+                status: DoctorCheckStatus::Warn,
+                summary: format!(
+                    "{required_resources_missing} required external resource(s) missing from cache ({resources_cached}/{resources_total} cached; run 'velumctl update-resources')"
+                ),
+            }
+        } else if resources_missing > 0 {
+            DoctorCheck {
+                id: "external_resources".to_owned(),
+                status: DoctorCheckStatus::Pass,
+                summary: format!(
+                    "{resources_cached}/{resources_total} external resource(s) cached (optional default GeoIP MMDB not yet downloaded)"
+                ),
+            }
+        } else {
+            DoctorCheck {
+                id: "external_resources".to_owned(),
+                status: DoctorCheckStatus::Pass,
+                summary: format!("{resources_cached}/{resources_total} external resource(s) cached"),
+            }
+        });
+
+        let overall_status = if checks.iter().any(|c| c.status == DoctorCheckStatus::Fail) {
+            DoctorOverallStatus::Unhealthy
+        } else if checks.iter().any(|c| c.status == DoctorCheckStatus::Warn) {
+            DoctorOverallStatus::Degraded
+        } else {
+            DoctorOverallStatus::Healthy
+        };
+
+        DoctorReport {
+            overall_status,
+            daemon_online: true,
+            version: Some(overview.daemon_version),
+            uptime_secs: Some(overview.uptime_secs),
+            active_profile: Some(overview.active_profile),
+            profile_dir: Some(settings.profile_dir),
+            outbound_mode: Some(overview.outbound_mode.to_string()),
+            effective_log_level: Some(settings.effective_log_level.as_str().to_owned()),
+            last_reload_error: overview.last_reload_error,
+            primary_interface: overview.primary_interface,
+            network_generation: Some(network_generation),
+            enhanced_mode: Some(overview.enhanced_mode_enabled),
+            utun_name: overview.utun_interface,
+            utun_mtu: overview.utun_mtu,
+            system_proxy: Some(overview.system_proxy_enabled),
+            lockdown_state: Some(lockdown_str),
+            ipv6_underlay: Some(ipv6_underlay),
+            ipv6_vif: Some(ipv6_vif),
+            fake_ip_allocated,
+            fake_ip_capacity,
+            tier1_dns_servers,
+            tier2_dns_configured: Some(tier2_dns_configured),
+            tier2_dns_policy,
+            last_dns_rtt_ms,
+            policy_groups,
+            resources_total,
+            resources_cached,
+            resources_missing,
+            geoip_loaded,
+            enabled_modules,
+            recent_warn_count,
+            recent_error_count,
+            recent_alerts,
+            checks,
         }
     }
 
@@ -2551,6 +2875,33 @@ pub(crate) fn csprng_16_bytes() -> std::io::Result<[u8; 16]> {
 
 fn error_resp(code: ControlErrorCode, message: String) -> ControlResponse {
     ControlResponse::Error { code, message }
+}
+
+fn format_lockdown_state(state: LockdownState) -> String {
+    match state {
+        LockdownState::Disarmed => "disarmed".to_owned(),
+        LockdownState::ArmedLockdown => "armed_lockdown".to_owned(),
+        LockdownState::LockdownHold => "lockdown_hold".to_owned(),
+        LockdownState::ArmedFailOpen => "armed_fail_open".to_owned(),
+        LockdownState::CaptivePortalBypass { remaining_secs } => {
+            format!("captive_portal_bypass ({remaining_secs}s)")
+        }
+    }
+}
+
+fn is_builtin_policy_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("DIRECT")
+        || name.eq_ignore_ascii_case("REJECT")
+        || name.eq_ignore_ascii_case("REJECT-TINYGIF")
+        || name.eq_ignore_ascii_case("REJECT-DROP")
+}
+
+fn rule_expr_uses_geo_or_asn(expr: &RuleExpr) -> bool {
+    match expr {
+        RuleExpr::Leaf { kind, .. } => matches!(kind, RuleKind::GeoIp | RuleKind::IpAsn),
+        RuleExpr::And(items) | RuleExpr::Or(items) => items.iter().any(rule_expr_uses_geo_or_asn),
+        RuleExpr::Not(inner) => rule_expr_uses_geo_or_asn(inner),
+    }
 }
 
 fn now_unix_secs() -> u64 {

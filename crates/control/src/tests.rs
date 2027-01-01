@@ -16,7 +16,8 @@ use crate::logs::{LogLevel, MAX_LOG_ENTRIES, RedactedLogBuffer, redact_secrets, 
 use crate::rpc::{ControlHandler, MAX_CONTROL_FRAME_BYTES, RpcError, read_frame, write_frame};
 use crate::schema::{
     ConfigMutation, ConnectionFilter, ConnectionSnapshot, ControlErrorCode, ControlRequest,
-    ControlResponse, DiagnosticsBundle, DnsProbeResult, DryRunRuleResult, ExternalResourceKind,
+    ControlResponse, DiagnosticsBundle, DnsProbeResult, DoctorCheck, DoctorCheckStatus,
+    DoctorGroupSummary, DoctorOverallStatus, DoctorReport, DryRunRuleResult, ExternalResourceKind,
     ExternalResourceStatus, GroupMemberStatus, LatencyProbeResult, LockdownState, OverviewSnapshot,
     PoliciesSnapshot, PolicyCard, ProfileInfo, ProfileView, ProxyGroupCard, SurgeImportPreview,
     TelegramLinksResponse, TrafficTotals, apply_config_mutations,
@@ -51,6 +52,7 @@ impl ControlHandler for MockControlHandler {
                 ControlRequest::Ping => ControlResponse::Pong {
                     daemon_version: "0.1.0-test".to_owned(),
                 },
+                ControlRequest::Doctor => ControlResponse::Doctor(Box::new(sample_doctor_report())),
                 ControlRequest::GetOverview => ControlResponse::Overview(sample_overview()),
                 ControlRequest::SetOutboundMode {
                     mode,
@@ -1020,4 +1022,70 @@ fn daemon_settings_and_profile_management_rpc_round_trip() {
     let json = serde_json::to_string(&resp).expect("serialize response");
     let parsed: ControlResponse = serde_json::from_str(&json).expect("deserialize response");
     assert_eq!(parsed, resp);
+}
+
+fn sample_doctor_report() -> DoctorReport {
+    DoctorReport {
+        overall_status: DoctorOverallStatus::Healthy,
+        daemon_online: true,
+        version: Some("0.1.0-test".to_owned()),
+        uptime_secs: Some(42),
+        active_profile: Some("Default".to_owned()),
+        profile_dir: Some("/tmp/velum-profiles".to_owned()),
+        outbound_mode: Some("rule".to_owned()),
+        effective_log_level: Some("info".to_owned()),
+        last_reload_error: None,
+        primary_interface: Some("en0".to_owned()),
+        network_generation: Some(3),
+        enhanced_mode: Some(true),
+        utun_name: Some("utun4".to_owned()),
+        utun_mtu: Some(4064),
+        system_proxy: Some(true),
+        lockdown_state: Some("armed_lockdown".to_owned()),
+        ipv6_underlay: Some(false),
+        ipv6_vif: Some(false),
+        fake_ip_allocated: Some(12),
+        fake_ip_capacity: Some(65_536),
+        tier1_dns_servers: vec!["quic://223.5.5.5:853".to_owned()],
+        tier2_dns_configured: Some(true),
+        tier2_dns_policy: Some("SMART".to_owned()),
+        last_dns_rtt_ms: Some(14),
+        policy_groups: vec![DoctorGroupSummary {
+            name: "SMART".to_owned(),
+            kind: "smart".to_owned(),
+            selected: Some("EdgeBauta".to_owned()),
+            member_count: 2,
+            alive_count: 2,
+            latency_ms: Some(42),
+        }],
+        resources_total: 2,
+        resources_cached: 2,
+        resources_missing: 0,
+        geoip_loaded: true,
+        enabled_modules: 1,
+        recent_warn_count: 0,
+        recent_error_count: 0,
+        recent_alerts: Vec::new(),
+        checks: vec![DoctorCheck {
+            id: "daemon".to_owned(),
+            status: DoctorCheckStatus::Pass,
+            summary: "velumd 0.1.0-test online".to_owned(),
+        }],
+    }
+}
+
+#[test]
+fn doctor_request_and_response_serde_round_trip() {
+    let req = ControlRequest::Doctor;
+    let req_json = serde_json::to_string(&req).expect("serialize doctor request");
+    assert_eq!(req_json, r#"{"method":"doctor"}"#);
+    let req_parsed: ControlRequest =
+        serde_json::from_str(&req_json).expect("deserialize doctor request");
+    assert_eq!(req_parsed, req);
+
+    let resp = ControlResponse::Doctor(Box::new(sample_doctor_report()));
+    let resp_json = serde_json::to_string(&resp).expect("serialize doctor response");
+    let resp_parsed: ControlResponse =
+        serde_json::from_str(&resp_json).expect("deserialize doctor response");
+    assert_eq!(resp_parsed, resp);
 }

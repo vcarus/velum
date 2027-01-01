@@ -2090,3 +2090,226 @@ async fn direct_udp_datagram_reuses_recv_buffer_and_fast_paths_lock_free_snapsho
 
     echo_task.abort();
 }
+
+#[tokio::test]
+async fn network_change_rebinds_chained_bauta_and_masque_and_skips_unchained() {
+    let (tcp_echo_addr, tcp_echo_task) = spawn_tcp_echo_server().await;
+    let server = LocalVoltoServer::start(
+        "[auth]\nusers = [{ username = \"velum\", password = \"secret-pass\" }]\n\
+         [limits]\nanswer_before_connect = false\n",
+    )
+    .await;
+
+    let ss_pass = test_password_for_cipher(ShadowsocksCipher::Blake3_2022Aes256Gcm, 0x55);
+    let (_, ss_udp_addr, ss_tasks) = spawn_oracle_ss_server(
+        ShadowsocksCipher::Blake3_2022Aes256Gcm,
+        &ss_pass,
+        Vec::new(),
+    )
+    .await;
+
+    let direct: Arc<dyn OutboundDialer> = Arc::new(DirectOutbound::new(
+        "DIRECT",
+        None,
+        IpVersionPref::V4Only,
+        None,
+    ));
+    let ss_outer = Arc::new(
+        ShadowsocksOutbound::new(ShadowsocksConfig {
+            name: "RelaySS".into(),
+            host: TargetHost::from_ip(ss_udp_addr.ip()),
+            port: ss_udp_addr.port(),
+            cipher: ShadowsocksCipher::Blake3_2022Aes256Gcm,
+            password: Zeroizing::new(ss_pass),
+            udp_relay: true,
+            eih: Vec::new(),
+            carrier: Arc::clone(&direct),
+        })
+        .expect("build outer SS"),
+    );
+    let outer_overhead = ss_outer.own_udp_mtu_overhead();
+
+    let direct_bauta = Arc::new(
+        BautaOutbound::from_config(BautaConfig {
+            name: "direct-bauta".into(),
+            host: TargetHost::from_ip(server.addr.ip()),
+            port: server.addr.port(),
+            sni: "localhost".into(),
+            username: Some("velum".into()),
+            password: Some(Zeroizing::new("secret-pass".into())),
+            server_cert_fingerprint_sha256: Some(server.fingerprint_hex.clone()),
+            ml_dsa_cert_fingerprint_sha256: None,
+            ml_dsa_algorithm: None,
+            ech_config: None,
+            obfuscation_key: None,
+            fec: None,
+            initial_rtt: InProcessConfig::default_initial_rtt(),
+            carrier: MasqueCarrierConfig::Direct {
+                datapath: InProcessDatapath::Socket,
+                dns: None,
+                ip_version: IpVersionPref::V4Only,
+                interface_provider: None,
+                destination_interface_resolver: None,
+            },
+        })
+        .await
+        .expect("build direct BautaOutbound"),
+    );
+    let direct_masque = Arc::new(
+        MasqueOutbound::from_config(MasqueConfig {
+            name: "direct-masque".into(),
+            host: TargetHost::from_ip(server.addr.ip()),
+            port: server.addr.port(),
+            sni: "localhost".into(),
+            username: Some("velum".into()),
+            password: Some(Zeroizing::new("secret-pass".into())),
+            server_cert_fingerprint_sha256: None,
+            ml_dsa_cert_fingerprint_sha256: None,
+            ml_dsa_algorithm: None,
+            ech_config: None,
+            custom_tls: Some(server.custom_rustls_client_config()),
+            initial_rtt: InProcessConfig::default_initial_rtt(),
+            carrier: MasqueCarrierConfig::Direct {
+                datapath: InProcessDatapath::Socket,
+                dns: None,
+                ip_version: IpVersionPref::V4Only,
+                interface_provider: None,
+                destination_interface_resolver: None,
+            },
+        })
+        .await
+        .expect("build direct MasqueOutbound"),
+    );
+
+    // 1. Unchained BautaOutbound / MasqueOutbound and Shadowsocks-only registries are safe no-ops.
+    assert!(!direct_bauta.notify_network_changed());
+    assert!(!direct_masque.notify_network_changed());
+    let mut unchained_reg = OutboundRegistry::new();
+    unchained_reg.register(Arc::clone(&direct));
+    unchained_reg.register(Arc::new(RejectOutbound::default()));
+    unchained_reg.register(ss_outer.clone());
+    unchained_reg.register_bauta(Arc::clone(&direct_bauta));
+    unchained_reg.register_masque(Arc::clone(&direct_masque));
+    assert_eq!(unchained_reg.notify_network_changed(), 0);
+
+    // 2. Chained BautaOutbound and MasqueOutbound migrate onto fresh ChainDatagramTransports.
+    let chained_bauta = Arc::new(
+        BautaOutbound::from_config(BautaConfig {
+            name: "chained-bauta".into(),
+            host: TargetHost::from_ip(server.addr.ip()),
+            port: server.addr.port(),
+            sni: "localhost".into(),
+            username: Some("velum".into()),
+            password: Some(Zeroizing::new("secret-pass".into())),
+            server_cert_fingerprint_sha256: Some(server.fingerprint_hex.clone()),
+            ml_dsa_cert_fingerprint_sha256: None,
+            ml_dsa_algorithm: None,
+            ech_config: None,
+            obfuscation_key: None,
+            fec: None,
+            initial_rtt: InProcessConfig::default_initial_rtt(),
+            carrier: MasqueCarrierConfig::Chained {
+                underlying_name: "RelaySS".into(),
+                outer: ss_outer.clone(),
+                outer_mtu_overhead: outer_overhead,
+            },
+        })
+        .await
+        .expect("build chained BautaOutbound"),
+    );
+    let chained_masque = Arc::new(
+        MasqueOutbound::from_config(MasqueConfig {
+            name: "chained-masque".into(),
+            host: TargetHost::from_ip(server.addr.ip()),
+            port: server.addr.port(),
+            sni: "localhost".into(),
+            username: Some("velum".into()),
+            password: Some(Zeroizing::new("secret-pass".into())),
+            server_cert_fingerprint_sha256: None,
+            ml_dsa_cert_fingerprint_sha256: None,
+            ml_dsa_algorithm: None,
+            ech_config: None,
+            custom_tls: Some(server.custom_rustls_client_config()),
+            initial_rtt: InProcessConfig::default_initial_rtt(),
+            carrier: MasqueCarrierConfig::Chained {
+                underlying_name: "RelaySS".into(),
+                outer: ss_outer.clone(),
+                outer_mtu_overhead: outer_overhead,
+            },
+        })
+        .await
+        .expect("build chained MasqueOutbound"),
+    );
+
+    // Open a live TCP tunnel on chained_bauta before network change.
+    let mut live_tcp = tokio::time::timeout(
+        TEST_TIMEOUT,
+        chained_bauta.dial_tcp(
+            &TargetAddr::from_socket_addr(tcp_echo_addr),
+            b"BEFORE-ROAMING",
+        ),
+    )
+    .await
+    .expect("chained bauta tcp timeout")
+    .expect("chained bauta tcp ok");
+    let mut head = [0u8; 14];
+    live_tcp
+        .read_exact(&mut head)
+        .await
+        .expect("read pre-roaming head");
+    assert_eq!(&head, b"BEFORE-ROAMING");
+
+    // Register chained and unchained outbounds together (including a duplicate alias to confirm
+    // pointer deduplication).
+    let mut reg = unchained_reg;
+    reg.register_bauta(Arc::clone(&chained_bauta));
+    reg.register_bauta_as("chained-bauta-alias", Arc::clone(&chained_bauta));
+    reg.register_masque(Arc::clone(&chained_masque));
+    assert_eq!(reg.notify_network_changed(), 2);
+
+    // Live TCP tunnel on chained_bauta stays open and relays after the registry rebind.
+    live_tcp
+        .write_all(b":AFTER-ROAMING")
+        .await
+        .expect("write post-roaming tail");
+    live_tcp.shutdown().await.expect("shutdown live tcp");
+    let mut tail = Vec::new();
+    live_tcp.read_to_end(&mut tail).await.expect("read tail");
+    assert_eq!(tail, b":AFTER-ROAMING");
+
+    // Direct call on chained MasqueOutbound rebounds cleanly and dials a new tunnel.
+    assert!(chained_masque.notify_network_changed());
+    let mut masque_tcp = tokio::time::timeout(
+        TEST_TIMEOUT,
+        chained_masque.dial_tcp(
+            &TargetAddr::from_socket_addr(tcp_echo_addr),
+            b"MASQUE-ROAMED",
+        ),
+    )
+    .await
+    .expect("chained masque tcp timeout")
+    .expect("chained masque tcp ok");
+    masque_tcp.shutdown().await.expect("shutdown masque tcp");
+    let mut masque_echo = Vec::new();
+    masque_tcp
+        .read_to_end(&mut masque_echo)
+        .await
+        .expect("read masque echo");
+    assert_eq!(masque_echo, b"MASQUE-ROAMED");
+
+    // Overwriting a chained registration with a non-chained dialer removes its rebind handle.
+    reg.register_as("chained-masque", Arc::new(RejectOutbound::default()));
+    assert_eq!(reg.notify_network_changed(), 1);
+
+    direct_bauta.close();
+    direct_masque.close();
+    chained_bauta.close();
+    chained_masque.close();
+    chained_bauta.closed().await;
+    chained_masque.closed().await;
+    for t in ss_tasks {
+        t.abort();
+    }
+    server.stop().await;
+    tcp_echo_task.abort();
+}

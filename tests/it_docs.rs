@@ -3,7 +3,8 @@
 //! Documentation consistency gate: verifies MSRV parity across `Cargo.toml`, `README.md`, and
 //! `.github/workflows/ci.yml`, confirms every markdown anchor link resolves, checks coverage of
 //! `[General]` keys, proxy types, ciphers, `velumctl` subcommands, and Unix sockets, and enforces
-//! single-line unwrapped prose paragraphs across `README.md` and `docs/*.md` (V001).
+//! single-line unwrapped prose paragraphs across `README.md`, `SECURITY.md`, and `docs/*.md`
+//! (V001).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -79,6 +80,7 @@ const ALL_RULE_KEYWORDS: &[&str] = &[
 
 const ALL_VELUMCTL_SUBCOMMANDS: &[&str] = &[
     "status",
+    "doctor",
     "check",
     "import-surge",
     "reload",
@@ -125,7 +127,7 @@ fn read_text(path: &Path) -> String {
 }
 
 fn tracked_markdown_files(root: &Path) -> Vec<PathBuf> {
-    let mut files = vec![root.join("README.md")];
+    let mut files = vec![root.join("README.md"), root.join("SECURITY.md")];
     let docs_dir = root.join("docs");
     let mut doc_paths: Vec<PathBuf> = fs::read_dir(&docs_dir)
         .expect("read docs/")
@@ -415,8 +417,8 @@ fn operations_doc_covers_all_velumctl_subcommands_and_socket_paths() {
 
     assert_eq!(
         ALL_VELUMCTL_SUBCOMMANDS.len(),
-        29,
-        "expected exactly 29 velumctl subcommands in test list"
+        30,
+        "expected exactly 30 velumctl subcommands in test list"
     );
     for subcmd in ALL_VELUMCTL_SUBCOMMANDS {
         let needle = format!("`{subcmd}`");
@@ -534,7 +536,7 @@ fn kani_workflow_and_workspace_proof_counts_match_exactly() {
             "duplicate package {pkg} in kani_matrix"
         );
     }
-    assert_eq!(expected_total, 21, "expected 21 Kani proof harnesses");
+    assert_eq!(expected_total, 23, "expected 23 Kani proof harnesses");
 
     let mut actual_by_pkg = std::collections::BTreeMap::new();
     for group in ["crates", "bins"] {

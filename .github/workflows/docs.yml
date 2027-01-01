@@ -1,0 +1,237 @@
+name: Docs
+
+# The published site at https://vcarus.github.io/velum/, rebuilt from `main` on every push. It
+# ships two halves from one build job into `site/`:
+#
+#   * the **manual** at `/` -- mdBook over `docs/`, with `docs/SUMMARY.md`, `docs/index.md`,
+#     `docs/assets/logo.png`, and `docs/theme/favicon.png`; and
+#   * the workspace **rustdoc** under `/api/`, redirecting `/api/` to `/api/velum/index.html` and
+#     linking all 13 workspace library crates.
+#
+# Pull requests build and crawl the site to catch broken links or missing anchors before merge.
+# Only pushes or manual runs on `main` upload and deploy to GitHub Pages.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - docs/**
+      - book.toml
+      - Cargo.toml
+      - Cargo.lock
+      - src/**
+      - crates/**
+      - bins/**
+      - .github/actions/cmake-libclang/**
+      - .github/workflows/docs.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && 'pages' || format('docs-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: site
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # mdBook pinned by version and SHA-256 digest of the exact release archive.
+      MDBOOK_VERSION: "0.5.4"
+      MDBOOK_SHA256: "5222beabd3e37dc5be0d18ff99b79058469354db5c220153a1b92db5ba12be89"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cmake and libclang
+        uses: ./.github/actions/cmake-libclang
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install mdBook
+        shell: bash
+        run: |
+          set -euo pipefail
+          tarball="mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL -o "$tarball" \
+            "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/${tarball}"
+          echo "${MDBOOK_SHA256}  ${tarball}" | sha256sum --check --strict -
+          mkdir -p "$HOME/.local/bin"
+          tar xzf "$tarball" -C "$HOME/.local/bin" mdbook
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build the manual
+        shell: bash
+        run: |
+          set -euo pipefail
+          mdbook --version
+          mdbook build
+          mkdir -p site
+          cp -R target/book/. site/
+          test -f site/index.html
+          test -f site/assets/logo.png
+          test -f site/favicon.png
+
+      - name: Build workspace rustdoc
+        run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Stage workspace rustdoc under /api/
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import shutil
+
+          built = pathlib.Path("target/doc")
+          api = pathlib.Path("site/api")
+          if not (built / "velum" / "index.html").is_file():
+              raise SystemExit(f"{built / 'velum' / 'index.html'} is missing; did cargo doc run?")
+          if api.exists():
+              shutil.rmtree(api)
+          shutil.copytree(built, api)
+          (api / ".lock").unlink(missing_ok=True)
+          (api / "index.html").write_text(
+              "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+              "<link rel=\"icon\" href=\"../favicon.png\">"
+              "<script>location.replace(\"./velum/index.html\" + location.hash)</script>"
+              "<meta http-equiv=\"refresh\" content=\"0;URL=./velum/index.html\">"
+              "<title>Velum API Documentation</title></head><body>"
+              "<a href=\"./velum/index.html\">Redirecting to Velum API documentation.</a>"
+              "</body></html>\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Verify the site has no broken links or dangling anchors
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory site &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            curl -sf -o /dev/null http://127.0.0.1:8080/ && break
+            sleep 0.2
+          done
+          python3 - <<'PY'
+          import collections
+          import html.parser
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          base = "http://127.0.0.1:8080/"
+          api = base + "api/"
+
+          class Page(html.parser.HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.links = []
+                  self.ids = set()
+
+              def handle_starttag(self, tag, attrs):
+                  for name, value in attrs:
+                      if name in ("href", "src") and value:
+                          self.links.append(value)
+                      elif name == "id" and value:
+                          self.ids.add(value)
+
+          status = {}
+          ids = {}
+          origin = {base: "the crawl root", api: "the crawl root"}
+          anchors = []
+          queue = collections.deque([base, api])
+
+          while queue:
+              url = queue.popleft()
+              if url in status:
+                  continue
+              try:
+                  with urllib.request.urlopen(url) as response:
+                      status[url] = response.status
+                      kind = response.headers.get_content_type()
+                      body = response.read() if kind == "text/html" else b""
+              except urllib.error.HTTPError as error:
+                  status[url] = error.code
+                  continue
+              if not body:
+                  continue
+              page = Page()
+              page.feed(body.decode("utf-8", "replace"))
+              ids[url] = page.ids
+              for link in page.links:
+                  target, fragment = urllib.parse.urldefrag(urllib.parse.urljoin(url, link))
+                  if not target.startswith(base):
+                      continue
+                  if target not in status:
+                      origin.setdefault(target, url)
+                      queue.append(target)
+                  if fragment and not target.startswith(api):
+                      anchors.append((target, fragment, url))
+
+          # Optional allowance for tracing's blanket-impl relative link `dispatcher#...`, which
+          # cannot resolve under `--no-deps`.
+          allowed = ("/dispatcher",)
+
+          failed = sorted(url for url, code in status.items() if code != 200)
+          excused = [url for url in failed if url.endswith(allowed)]
+          broken = [url for url in failed if not url.endswith(allowed)]
+
+          for url in broken:
+              print(f"{url} -> {status[url]}, linked from {origin[url]}")
+          if broken:
+              raise SystemExit(f"the published site would serve {len(broken)} broken links")
+
+          for required in (base + "assets/logo.png", base + "favicon.png"):
+              if status.get(required) != 200:
+                  raise SystemExit(f"required brand asset {required} was not served with HTTP 200")
+
+          dangling = sorted(
+              f"{urllib.parse.urlparse(target).path}#{fragment}, linked from {source}"
+              for target, fragment, source in anchors
+              if status.get(target) == 200 and fragment not in ids.get(target, set())
+          )
+          for entry in dangling:
+              print(entry)
+          if dangling:
+              raise SystemExit(f"the manual would serve {len(dangling)} links into nothing")
+
+          if len(status) < 50:
+              raise SystemExit(f"only {len(status)} URLs crawled; the crawl, not the site, is broken")
+          if len(anchors) < 10:
+              raise SystemExit(f"only {len(anchors)} fragments seen; the anchor check is broken")
+          print(f"crawled {len(status)} URLs: {len(status) - len(excused)} served, {len(excused)} excused upstream links")
+          print(f"checked {len(anchors)} fragments against the ids of {len(ids)} pages")
+          PY
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          path: site
+
+  deploy:
+    name: deploy
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -4,15 +4,70 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 use tracing::debug;
 
 /// Minimum elapsed time between on-demand `getifaddrs` connected-subnet refreshes triggered by
 /// misses on private/local destinations (such as lazily created OrbStack Docker bridges, V001).
 const SUBNET_ON_DEMAND_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Broadcast channel capacity for [`NetworkChangeEvent`] notifications (V006).
+const NETWORK_CHANGE_CHANNEL_CAPACITY: usize = 32;
+
+/// Coalescing window after a relevant macOS `PF_ROUTE` event so multi-step Wi-Fi/DHCP/route
+/// bursts trigger a single host interface refresh (V006).
+#[cfg(target_os = "macos")]
+const PF_ROUTE_COALESCE_WINDOW: Duration = Duration::from_millis(75);
+
+/// Darwin BSD routing socket header version (`RTM_VERSION` in `<net/route.h>`, V006).
+#[cfg(any(target_os = "macos", test, kani))]
+const DARWIN_RTM_VERSION: u8 = 5;
+
+/// Darwin `PF_ROUTE` message types indicating route, address, or interface transitions (V006).
+#[cfg(any(target_os = "macos", test, kani))]
+const DARWIN_RTM_ADD: u8 = 0x1;
+#[cfg(any(target_os = "macos", test, kani))]
+const DARWIN_RTM_DELETE: u8 = 0x2;
+#[cfg(any(target_os = "macos", test, kani))]
+const DARWIN_RTM_CHANGE: u8 = 0x3;
+#[cfg(any(target_os = "macos", test, kani))]
+const DARWIN_RTM_NEWADDR: u8 = 0xc;
+#[cfg(any(target_os = "macos", test, kani))]
+const DARWIN_RTM_DELADDR: u8 = 0xd;
+#[cfg(any(target_os = "macos", test, kani))]
+const DARWIN_RTM_IFINFO: u8 = 0xe;
+
+/// Returns `true` when `buf` starts with a well-formed Darwin `PF_ROUTE` message header whose
+/// `rtm_version` matches `RTM_VERSION` (`5`) and whose `rtm_type` signals an interface, address,
+/// or routing transition (`RTM_ADD`, `RTM_DELETE`, `RTM_CHANGE`, `RTM_NEWADDR`, `RTM_DELADDR`, or
+/// `RTM_IFINFO`, V006).
+#[cfg(any(target_os = "macos", test, kani))]
+pub(crate) fn is_relevant_pf_route_message(buf: &[u8]) -> bool {
+    if buf.len() < 4 {
+        return false;
+    }
+    let msg_len = usize::from(u16::from_ne_bytes([buf[0], buf[1]]));
+    if msg_len < 4 || msg_len > buf.len() {
+        return false;
+    }
+    if buf[2] != DARWIN_RTM_VERSION {
+        return false;
+    }
+    matches!(
+        buf[3],
+        DARWIN_RTM_ADD
+            | DARWIN_RTM_DELETE
+            | DARWIN_RTM_CHANGE
+            | DARWIN_RTM_NEWADDR
+            | DARWIN_RTM_DELADDR
+            | DARWIN_RTM_IFINFO
+    )
+}
 
 /// Directly connected host subnet harvested from an active non-tunnel interface (`en*`, `bridge*`,
 /// `vmenet*`, etc.) for destination-aware egress socket binding (V001).
@@ -428,6 +483,44 @@ fn interface_rank_key(iface: &PrimaryInterface) -> (u8, u8, u32, u32) {
     (address_tier, en_tier, en_num, iface.index.get())
 }
 
+/// Effective host network transition emitted by [`PhysicalInterfaceMonitor`] when the primary
+/// physical egress interface or the connected/routed subnet table changes (V006).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkChangeEvent {
+    /// Monotonically increasing generation counter incremented on each effective host network
+    /// transition.
+    pub generation: u64,
+    /// Primary physical interface prior to the transition.
+    pub previous: Option<PrimaryInterface>,
+    /// Primary physical interface after the transition.
+    pub current: Option<PrimaryInterface>,
+    /// Whether the set of directly connected / routed host subnets changed.
+    pub subnets_changed: bool,
+}
+
+fn subnet_sort_key(subnet: &ConnectedSubnet) -> (&str, u32, u8, u8, [u8; 16]) {
+    let (family, bytes) = match subnet.network {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            (4u8, [a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        }
+        IpAddr::V6(v6) => (6u8, v6.octets()),
+    };
+    (
+        subnet.name.as_str(),
+        subnet.index.get(),
+        subnet.prefix_len,
+        family,
+        bytes,
+    )
+}
+
+fn canonicalize_subnets(mut subnets: Vec<ConnectedSubnet>) -> Vec<ConnectedSubnet> {
+    subnets.sort_by(|a, b| subnet_sort_key(a).cmp(&subnet_sort_key(b)));
+    subnets.dedup();
+    subnets
+}
+
 struct SubnetCache {
     subnets: Vec<ConnectedSubnet>,
     last_refreshed: Instant,
@@ -435,10 +528,13 @@ struct SubnetCache {
 }
 
 /// Thread-safe tracker caching the current primary physical egress interface and directly
-/// connected host subnets with manual, periodic, and lazy on-demand refresh (V001).
+/// connected host subnets with event-driven `PF_ROUTE`, periodic, and lazy on-demand refresh
+/// (V001, V006).
 pub struct PhysicalInterfaceMonitor {
     current: RwLock<Option<PrimaryInterface>>,
     subnets: RwLock<SubnetCache>,
+    generation: AtomicU64,
+    change_tx: broadcast::Sender<NetworkChangeEvent>,
 }
 
 impl PhysicalInterfaceMonitor {
@@ -446,13 +542,16 @@ impl PhysicalInterfaceMonitor {
     /// [`detect_connected_subnets`] snapshots.
     #[must_use]
     pub fn new() -> Self {
+        let (change_tx, _) = broadcast::channel(NETWORK_CHANGE_CHANNEL_CAPACITY);
         Self {
             current: RwLock::new(detect_primary_physical_interface()),
             subnets: RwLock::new(SubnetCache {
-                subnets: detect_connected_subnets(),
+                subnets: canonicalize_subnets(detect_connected_subnets()),
                 last_refreshed: Instant::now(),
                 allow_on_demand_refresh: true,
             }),
+            generation: AtomicU64::new(0),
+            change_tx,
         }
     }
 
@@ -469,13 +568,16 @@ impl PhysicalInterfaceMonitor {
         initial: Option<PrimaryInterface>,
         subnets: Vec<ConnectedSubnet>,
     ) -> Self {
+        let (change_tx, _) = broadcast::channel(NETWORK_CHANGE_CHANNEL_CAPACITY);
         Self {
             current: RwLock::new(initial),
             subnets: RwLock::new(SubnetCache {
-                subnets,
+                subnets: canonicalize_subnets(subnets),
                 last_refreshed: Instant::now(),
                 allow_on_demand_refresh: false,
             }),
+            generation: AtomicU64::new(0),
+            change_tx,
         }
     }
 
@@ -486,6 +588,20 @@ impl PhysicalInterfaceMonitor {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Returns the monotonically increasing generation counter incremented on each effective
+    /// host network transition (V006).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Subscribes to [`NetworkChangeEvent`] broadcasts emitted whenever the primary physical
+    /// interface or connected/routed subnet set changes (V006).
+    #[must_use]
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<NetworkChangeEvent> {
+        self.change_tx.subscribe()
     }
 
     /// Resolves the best egress interface index for `dst` so directly connected local host
@@ -517,7 +633,7 @@ impl PhysicalInterfaceMonitor {
             // Re-harvest connected subnets once when a private/ULA destination misses so lazily
             // created bridges (such as OrbStack `bridge102`) work immediately without waiting for
             // the periodic refresh timer.
-            let fresh = detect_connected_subnets();
+            let fresh = canonicalize_subnets(detect_connected_subnets());
             let mut guard = self
                 .subnets
                 .write()
@@ -532,28 +648,108 @@ impl PhysicalInterfaceMonitor {
         self.current().map(|iface| iface.index)
     }
 
-    /// Re-queries the host network interfaces and connected subnets, updates the cached snapshots,
-    /// and returns the current primary physical interface.
-    pub fn refresh(&self) -> Option<PrimaryInterface> {
-        let next = detect_primary_physical_interface();
-        let next_subnets = detect_connected_subnets();
-        {
+    /// Applies an explicit `(primary, subnets)` snapshot, incrementing [`Self::generation`] and
+    /// broadcasting a [`NetworkChangeEvent`] only when either the primary interface or the
+    /// canonicalized connected-subnet set actually changed (V006).
+    pub(crate) fn apply_snapshot(
+        &self,
+        next: Option<PrimaryInterface>,
+        next_subnets: Vec<ConnectedSubnet>,
+    ) -> (Option<PrimaryInterface>, Option<NetworkChangeEvent>) {
+        let canonical_subnets = canonicalize_subnets(next_subnets);
+
+        // Always lock `current` before `subnets` to guarantee atomic generation ordering without
+        // deadlocking against readers, which never hold both locks simultaneously.
+        let mut current_guard = self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let subnets_changed = {
             let mut sub_guard = self
                 .subnets
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            sub_guard.subnets = next_subnets;
+            let changed = sub_guard.subnets != canonical_subnets;
+            sub_guard.subnets = canonical_subnets;
             sub_guard.last_refreshed = Instant::now();
-        }
-        let mut guard = self
-            .current
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *guard != next {
-            debug!(previous = ?*guard, current = ?next, "primary physical interface updated");
-            *guard = next.clone();
-        }
-        next
+            changed
+        };
+
+        let primary_changed = *current_guard != next;
+        let event = if primary_changed || subnets_changed {
+            let previous = current_guard.clone();
+            if primary_changed {
+                debug!(previous = ?previous, current = ?next, "primary physical interface updated");
+                *current_guard = next.clone();
+            }
+            let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            let ev = NetworkChangeEvent {
+                generation,
+                previous,
+                current: next.clone(),
+                subnets_changed,
+            };
+            let _ = self.change_tx.send(ev.clone());
+            Some(ev)
+        } else {
+            None
+        };
+
+        (next, event)
+    }
+
+    /// Re-queries the host network interfaces and connected subnets, updates cached state, and
+    /// returns the current primary interface alongside a [`NetworkChangeEvent`] whenever the
+    /// primary interface or connected-subnet set changed (V006).
+    pub fn refresh_with_event(&self) -> (Option<PrimaryInterface>, Option<NetworkChangeEvent>) {
+        let next = detect_primary_physical_interface();
+        let next_subnets = detect_connected_subnets();
+        self.apply_snapshot(next, next_subnets)
+    }
+
+    /// Re-queries the host network interfaces and connected subnets, updates the cached snapshots,
+    /// and returns the current primary physical interface.
+    pub fn refresh(&self) -> Option<PrimaryInterface> {
+        self.refresh_with_event().0
+    }
+
+    /// Spawns a background Tokio task that watches for host network transitions using a macOS
+    /// `PF_ROUTE` socket via `AsyncFd` (zero periodic wakeups at idle) and falls back to
+    /// `fallback_interval` polling on non-macOS targets or if `PF_ROUTE` setup fails (V006).
+    #[must_use]
+    pub fn spawn_event_watcher(
+        self: &Arc<Self>,
+        fallback_interval: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let monitor = Arc::clone(self);
+        tokio::spawn(async move {
+            #[cfg(target_os = "macos")]
+            {
+                match crate::macos_ffi::open_pf_route_socket()
+                    .and_then(crate::macos_ffi::register_owned_async_fd)
+                {
+                    Ok(async_fd) => {
+                        debug!("started event-driven macOS PF_ROUTE network watcher");
+                        if run_pf_route_watcher_loop(&monitor, async_fd).await {
+                            return;
+                        }
+                        debug!(
+                            fallback_ms = fallback_interval.as_millis(),
+                            "macOS PF_ROUTE watcher encountered socket error; switching to fallback polling"
+                        );
+                    }
+                    Err(err) => {
+                        debug!(
+                            error = %err,
+                            fallback_ms = fallback_interval.as_millis(),
+                            "macOS PF_ROUTE watcher unavailable; switching to fallback polling"
+                        );
+                    }
+                }
+            }
+
+            run_polling_refresh_loop(&monitor, fallback_interval).await;
+        })
     }
 
     /// Spawns a background Tokio task refreshing the primary physical interface every `interval`.
@@ -561,15 +757,58 @@ impl PhysicalInterfaceMonitor {
     pub fn spawn_refresh_loop(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
         let monitor = Arc::clone(self);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Consume the immediate first tick so periodic refreshes start after `interval`.
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                let _ = monitor.refresh();
-            }
+            run_polling_refresh_loop(&monitor, interval).await;
         })
+    }
+}
+
+async fn run_polling_refresh_loop(monitor: &PhysicalInterfaceMonitor, interval: Duration) {
+    let safe_interval = interval.max(Duration::from_millis(1));
+    let mut ticker = tokio::time::interval(safe_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so periodic refreshes start after `interval`.
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        let _ = monitor.refresh_with_event();
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn run_pf_route_watcher_loop(
+    monitor: &PhysicalInterfaceMonitor,
+    async_fd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+) -> bool {
+    use std::os::fd::AsFd as _;
+
+    loop {
+        let Ok(mut guard) = async_fd.readable().await else {
+            return true;
+        };
+        let drain_result =
+            crate::macos_ffi::drain_pf_route_socket_status(async_fd.get_ref().as_fd());
+        match drain_result {
+            Ok((relevant, drained_to_would_block)) => {
+                if drained_to_would_block {
+                    guard.clear_ready();
+                }
+                drop(guard);
+
+                if relevant {
+                    // Coalesce multi-message Wi-Fi/DHCP/route bursts into one host snapshot refresh.
+                    tokio::time::sleep(PF_ROUTE_COALESCE_WINDOW).await;
+                    let _ = crate::macos_ffi::drain_pf_route_socket(async_fd.get_ref().as_fd());
+                    let _ = monitor.refresh_with_event();
+                } else if !drained_to_would_block {
+                    tokio::task::yield_now().await;
+                }
+            }
+            Err(err) => {
+                drop(guard);
+                debug!(error = %err, "PF_ROUTE socket drain failed");
+                return false;
+            }
+        }
     }
 }
 
@@ -645,4 +884,39 @@ pub fn bind_tokio_tcp_socket(
     }
     let std_stream = std::net::TcpStream::from(sock);
     Ok(tokio::net::TcpSocket::from_std_stream(std_stream))
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves that `is_relevant_pf_route_message` is panic-free across all short and malformed
+    /// header slices (`0..=8` bytes) and accepts iff `rtm_msglen` fits `[4, buf.len()]`,
+    /// `rtm_version == 5`, and `rtm_type` is one of the six network transition opcodes (V006,
+    /// volto D169).
+    #[kani::proof]
+    fn proof_pf_route_message_header_filter_bounds() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+
+        let accepted = is_relevant_pf_route_message(slice);
+        let expected = if len < 4 {
+            false
+        } else {
+            let msg_len = usize::from(u16::from_ne_bytes([raw[0], raw[1]]));
+            let valid_type = matches!(
+                raw[3],
+                DARWIN_RTM_ADD
+                    | DARWIN_RTM_DELETE
+                    | DARWIN_RTM_CHANGE
+                    | DARWIN_RTM_NEWADDR
+                    | DARWIN_RTM_DELADDR
+                    | DARWIN_RTM_IFINFO
+            );
+            msg_len >= 4 && msg_len <= len && raw[2] == DARWIN_RTM_VERSION && valid_type
+        };
+        assert!(accepted == expected);
+    }
 }

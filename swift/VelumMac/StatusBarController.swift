@@ -5,9 +5,9 @@ import SharedUI
 import SwiftUI
 
 /// Native AppKit `NSStatusItem` + dynamic `NSMenu` controller modeled after high-density macOS
-/// network tools: live shield icon, optional stacked throughput rate in the status bar, hover
-/// submenus for Outbound Mode, Policy Groups, Modules, and Profiles, and instant window routing
-/// (V001).
+/// network tools: Velum archway tray icon, optional stacked throughput rate in the status bar,
+/// hover submenus for Outbound Mode, Policy Groups, Modules, and Profiles, and instant window
+/// routing (V001).
 @MainActor
 public final class StatusBarController: NSObject, NSMenuDelegate {
     private static let rightTabLocation: CGFloat = 268
@@ -65,6 +65,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             _ = store.overview?.systemProxyEnabled
             _ = store.overview?.enhancedModeEnabled
             _ = store.activeOutboundMode
+            _ = preferences.themeMode
             _ = preferences.showSpeedInMenuBar
             _ = preferences.showOutboundModeInMenuBar
             _ = preferences.grayOutWhenInactive
@@ -76,16 +77,22 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Updates the menu bar shield symbol, disabled appearance, optional compact mode badge
+    /// Updates the menu bar archway tray icon, disabled appearance, optional compact mode badge
     /// (`R`/`G`/`D`), and optional stacked live throughput readout.
     public func refreshStatusBarButton() {
         guard let button = statusItem.button else { return }
 
-        let symbol = symbolName(for: store.effectiveLockdownState)
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Velum")
-        image?.isTemplate = true
-        button.image = image
+        let isCaptiveBypass: Bool = {
+            if case .captivePortalBypass = store.effectiveLockdownState { return true }
+            return false
+        }()
+        button.image = VelumBrandAssets.statusBarImage(
+            appearanceOverride: preferences.themeMode,
+            lockdownHold: store.isInLockdownHold,
+            captiveBypass: isCaptiveBypass
+        )
         button.imagePosition = .imageLeading
+        button.needsDisplay = true
 
         let activeTraffic =
             (store.overview?.systemProxyEnabled ?? false)
@@ -582,16 +589,6 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         }
         item.attributedTitle = attr
         return item
-    }
-
-    private func symbolName(for state: LockdownState) -> String {
-        switch state {
-        case .disarmed: return "shield"
-        case .armedLockdown: return "lock.shield.fill"
-        case .lockdownHold: return "exclamationmark.shield.fill"
-        case .armedFailOpen: return "shield.lefthalf.filled"
-        case .captivePortalBypass: return "wifi.exclamationmark"
-        }
     }
 
     // MARK: - Menu Action Targets

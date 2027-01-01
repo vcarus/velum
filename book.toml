@@ -1,0 +1,29 @@
+# The published manual at https://vcarus.github.io/velum/.
+#
+# The book's source directory is `docs/`, the tracked pages that `tests/it_docs.rs`
+# checks. mdBook renders what is tracked; `SUMMARY.md`, `index.md`, `theme/` and
+# `assets/` are its scaffolding.
+#
+# The workspace rustdoc is not built by mdBook. It is published beside the book,
+# under `/api/`, by `.github/workflows/docs.yml`.
+
+[book]
+title = "Velum"
+src = "docs"
+language = "en"
+
+[build]
+build-dir = "target/book"
+
+[output.html]
+# Only the favicon is overridden; every other theme file stays mdBook's default.
+theme = "docs/theme"
+git-repository-url = "https://github.com/vcarus/velum"
+# What the site is served from, so the 404 page can find its own assets from
+# any depth. GitHub Pages puts a project site under the repository name.
+site-url = "/velum/"
+default-theme = "light"
+preferred-dark-theme = "navy"
+# Collapse the table of contents to its top level; the book is four pages and
+# the sections inside them are long.
+fold = { enable = true, level = 0 }

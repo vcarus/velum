@@ -147,6 +147,9 @@ final class VelumAppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let icon = VelumBrandAssets.loadApplicationIcon() {
+            NSApplication.shared.applicationIconImage = icon
+        }
         let runtime = VelumAppRuntime.shared
         runtime.preferences.applyAppearance()
         runtime.store.startPolling()

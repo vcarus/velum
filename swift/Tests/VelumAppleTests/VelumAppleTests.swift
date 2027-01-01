@@ -7,6 +7,9 @@ import XCTest
 #if canImport(NetworkExtension)
 import NetworkExtension
 #endif
+#if os(macOS)
+import AppKit
+#endif
 
 final class VelumAppleTests: XCTestCase {
 
@@ -1648,3 +1651,194 @@ final class ProxyShareLinkAndDaemonSettingsTests: XCTestCase {
         XCTAssertEqual(decoded, resp)
     }
 }
+
+#if os(macOS)
+final class VelumBrandAssetsTests: XCTestCase {
+    private func opaqueInkLuminance(of rep: NSBitmapImageRep) -> (count: Int, meanLuminance: Double) {
+        var count = 0
+        var sum = 0.0
+        for y in 0..<rep.pixelsHigh {
+            for x in 0..<rep.pixelsWide {
+                guard let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                if color.alphaComponent > 0.5 {
+                    let lum =
+                        0.2126 * Double(color.redComponent)
+                        + 0.7152 * Double(color.greenComponent)
+                        + 0.0722 * Double(color.blueComponent)
+                    sum += lum
+                    count += 1
+                }
+            }
+        }
+        return (count, count > 0 ? sum / Double(count) : 0.0)
+    }
+
+    private func renderImageToBitmap(
+        _ image: NSImage,
+        appearance: NSAppearance,
+        scale: Int = 2
+    ) throws -> NSBitmapImageRep {
+        let pixelWidth = Int(image.size.width) * scale
+        let pixelHeight = Int(image.size.height) * scale
+        let rep = try XCTUnwrap(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pixelWidth,
+                pixelsHigh: pixelHeight,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .calibratedRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            )
+        )
+        rep.size = image.size
+        let ctx = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep))
+        appearance.performAsCurrentDrawingAppearance {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            image.draw(
+                in: NSRect(origin: .zero, size: image.size),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        return rep
+    }
+
+    func testEmbeddedTrayIconsHaveMultiRepMetricsAndDistinctLuminance() throws {
+        let dark = VelumBrandAssets.trayDarkImage
+        let light = VelumBrandAssets.trayLightImage
+
+        for image in [dark, light] {
+            XCTAssertEqual(image.size, NSSize(width: 18, height: 18))
+            XCTAssertFalse(image.isTemplate)
+            let bitmaps = image.representations.compactMap { $0 as? NSBitmapImageRep }
+            XCTAssertEqual(bitmaps.count, 2)
+            let dims = Set(bitmaps.map { "\($0.pixelsWide)x\($0.pixelsHigh)" })
+            XCTAssertEqual(dims, Set(["18x18", "36x36"]))
+            for rep in bitmaps {
+                XCTAssertTrue(rep.hasAlpha)
+                XCTAssertEqual(rep.size, NSSize(width: 18, height: 18))
+            }
+        }
+
+        let dark2x = try XCTUnwrap(
+            dark.representations.compactMap { $0 as? NSBitmapImageRep }.first { $0.pixelsWide == 36 }
+        )
+        let light2x = try XCTUnwrap(
+            light.representations.compactMap { $0 as? NSBitmapImageRep }.first { $0.pixelsWide == 36 }
+        )
+
+        let darkStats = opaqueInkLuminance(of: dark2x)
+        let lightStats = opaqueInkLuminance(of: light2x)
+        XCTAssertGreaterThan(darkStats.count, 50)
+        XCTAssertGreaterThan(lightStats.count, 50)
+        XCTAssertGreaterThan(darkStats.meanLuminance, 0.85)
+        XCTAssertLessThan(lightStats.meanLuminance, 0.15)
+        XCTAssertGreaterThan(darkStats.meanLuminance - lightStats.meanLuminance, 0.7)
+    }
+
+    func testResolveUseDarkTrayIconMatchesDrawingAppearanceAndFallback() throws {
+        let darkAppearance = try XCTUnwrap(NSAppearance(named: .darkAqua))
+        let lightAppearance = try XCTUnwrap(NSAppearance(named: .aqua))
+
+        XCTAssertTrue(
+            VelumBrandAssets.resolveUseDarkTrayIcon(
+                drawingAppearance: darkAppearance,
+                preference: .light
+            )
+        )
+        XCTAssertFalse(
+            VelumBrandAssets.resolveUseDarkTrayIcon(
+                drawingAppearance: lightAppearance,
+                preference: .dark
+            )
+        )
+        XCTAssertTrue(
+            VelumBrandAssets.resolveUseDarkTrayIcon(drawingAppearance: nil, preference: .dark)
+        )
+        XCTAssertFalse(
+            VelumBrandAssets.resolveUseDarkTrayIcon(drawingAppearance: nil, preference: .light)
+        )
+        XCTAssertFalse(
+            VelumBrandAssets.resolveUseDarkTrayIcon(drawingAppearance: nil, preference: .auto)
+        )
+    }
+
+    func testStatusBarImageRendersUnderAquaDarkAquaAndEmergencyBadges() throws {
+        let darkAppearance = try XCTUnwrap(NSAppearance(named: .darkAqua))
+        let lightAppearance = try XCTUnwrap(NSAppearance(named: .aqua))
+
+        let normalImage = VelumBrandAssets.statusBarImage(
+            appearanceOverride: .auto,
+            lockdownHold: false,
+            captiveBypass: false
+        )
+        XCTAssertEqual(normalImage.size, NSSize(width: 18, height: 18))
+        XCTAssertFalse(normalImage.isTemplate)
+
+        let darkRep = try renderImageToBitmap(normalImage, appearance: darkAppearance)
+        let lightRep = try renderImageToBitmap(normalImage, appearance: lightAppearance)
+        let darkInk = opaqueInkLuminance(of: darkRep)
+        let lightInk = opaqueInkLuminance(of: lightRep)
+        XCTAssertGreaterThan(darkInk.count, 50)
+        XCTAssertGreaterThan(lightInk.count, 50)
+        XCTAssertGreaterThan(darkInk.meanLuminance, 0.8)
+        XCTAssertLessThan(lightInk.meanLuminance, 0.2)
+
+        // LockdownHold overlays a red status dot in the bottom-right corner.
+        let lockdownImage = VelumBrandAssets.statusBarImage(
+            appearanceOverride: .auto,
+            lockdownHold: true,
+            captiveBypass: false
+        )
+        let lockdownRep = try renderImageToBitmap(lockdownImage, appearance: darkAppearance)
+        var redBadgePixels = 0
+        for y in 24..<36 {
+            for x in 24..<36 {
+                guard let c = lockdownRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else {
+                    continue
+                }
+                if c.alphaComponent > 0.8 && c.redComponent > 0.65 && c.greenComponent < 0.4 {
+                    redBadgePixels += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(redBadgePixels, 15)
+
+        // Captive bypass overlays an orange status dot in the bottom-right corner.
+        let bypassImage = VelumBrandAssets.statusBarImage(
+            appearanceOverride: .auto,
+            lockdownHold: false,
+            captiveBypass: true
+        )
+        let bypassRep = try renderImageToBitmap(bypassImage, appearance: lightAppearance)
+        var orangeBadgePixels = 0
+        for y in 24..<36 {
+            for x in 24..<36 {
+                guard let c = bypassRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else {
+                    continue
+                }
+                if c.alphaComponent > 0.8
+                    && c.redComponent > 0.7
+                    && c.greenComponent > 0.35
+                    && c.blueComponent < 0.25
+                {
+                    orangeBadgePixels += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(orangeBadgePixels, 15)
+
+        // Development checkout resolves the full-color application icon cleanly.
+        let appIcon = try XCTUnwrap(VelumBrandAssets.loadApplicationIcon())
+        XCTAssertGreaterThan(appIcon.size.width, 0)
+        XCTAssertGreaterThan(appIcon.size.height, 0)
+    }
+}
+#endif

@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use quinn::crypto::rustls::QuicClientConfig;
@@ -37,6 +37,14 @@ pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum RFC 1035 TCP / RFC 9250 DoQ framed DNS payload length (`65,535` bytes).
 pub const MAX_DNS_MESSAGE_BYTES: usize = 65_535;
+
+/// Idle timeout configured on [`DoqClient`]'s QUIC transport (`30 s`) and mirrored by the
+/// dual-clock sleep detector (V005, volto D169).
+const DOQ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Keep-alive interval configured on [`DoqClient`]'s QUIC transport (`10 s`) and minimum sleep
+/// duration counted toward a slept-through session close (V005, volto D169).
+const DOQ_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Synthetic RFC 5737 peer address handed to `quinn` when dialing a domain-addressed proxied DoQ
 /// server whose real packets are carried exclusively by [`ProxyDatagram`].
@@ -95,6 +103,12 @@ pub trait DnsUpstream: Send + Sync {
         &'a self,
         wire_query: &'a [u8],
     ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>>;
+
+    /// Notifies the upstream transport that the host network path changed so pooled sockets bound
+    /// to a stale physical interface can be closed and rebound lazily on the next query.
+    fn notify_network_changed<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Builds the default `rustls::ClientConfig` for RFC 9250 DoQ backed by `aws-lc-rs`,
@@ -133,11 +147,97 @@ fn build_quinn_client_config(
     let mut transport = TransportConfig::default();
     let idle = VarInt::from_u32(30_000).into();
     transport.max_idle_timeout(Some(idle));
-    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    transport.keep_alive_interval(Some(DOQ_KEEP_ALIVE_INTERVAL));
     let mut client_cfg = QuinnClientConfig::new(Arc::new(quic_crypto));
     client_cfg.transport_config(Arc::new(transport));
     Ok(client_cfg)
 }
+
+/// Paired reading of the awake-only clock (`std::time::Instant`) and a sleep-inclusive monotonic
+/// clock (`CLOCK_MONOTONIC` on Apple, `CLOCK_BOOTTIME` on Linux/Android) to detect same-network
+/// sleep/wake cycles while `quinn`'s idle timer paused (V005, volto D169).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SleepClockReading {
+    awake: Instant,
+    total: Option<Duration>,
+}
+
+impl SleepClockReading {
+    #[cfg(test)]
+    pub(crate) const fn new(awake: Instant, total: Option<Duration>) -> Self {
+        Self { awake, total }
+    }
+
+    fn now() -> Self {
+        Self {
+            awake: Instant::now(),
+            total: read_sleep_inclusive_clock(),
+        }
+    }
+
+    pub(crate) fn passed_until(self, later: Self) -> Duration {
+        let awake_delta = later.awake.saturating_duration_since(self.awake);
+        sleep_clock_passed_and_slept(awake_delta, self.total, later.total).0
+    }
+
+    pub(crate) fn slept_until(self, later: Self) -> Duration {
+        let awake_delta = later.awake.saturating_duration_since(self.awake);
+        sleep_clock_passed_and_slept(awake_delta, self.total, later.total).1
+    }
+}
+
+/// Pure `Duration` tick delta computation shared between [`SleepClockReading`] and zero-syscall
+/// Kani harnesses, returning `(passed, slept)` (V006, volto D169).
+pub(crate) fn sleep_clock_passed_and_slept(
+    awake_delta: Duration,
+    before_total: Option<Duration>,
+    after_total: Option<Duration>,
+) -> (Duration, Duration) {
+    let passed = match (before_total, after_total) {
+        (Some(before), Some(after)) => after.saturating_sub(before).max(awake_delta),
+        _ => awake_delta,
+    };
+    let slept = passed.saturating_sub(awake_delta);
+    (passed, slept)
+}
+
+/// Pure threshold check shared between [`session_slept_through`] and Kani proofs (V006).
+pub(crate) fn durations_slept_through(passed: Duration, slept: Duration) -> bool {
+    passed >= DOQ_IDLE_TIMEOUT && slept >= DOQ_KEEP_ALIVE_INTERVAL
+}
+
+/// Returns `true` when elapsed wall-clock time since `last_activity` reached `DOQ_IDLE_TIMEOUT`
+/// (`30 s`) and at least `DOQ_KEEP_ALIVE_INTERVAL` (`10 s`) of that silence occurred while the
+/// machine was asleep, indicating the server has likely already expired the QUIC connection (V005,
+/// volto D169).
+pub(crate) fn session_slept_through(
+    last_activity: SleepClockReading,
+    now: SleepClockReading,
+) -> bool {
+    durations_slept_through(
+        last_activity.passed_until(now),
+        last_activity.slept_until(now),
+    )
+}
+
+#[cfg(target_vendor = "apple")]
+fn read_sleep_inclusive_clock() -> Option<Duration> {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    Duration::try_from(now).ok()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_sleep_inclusive_clock() -> Option<Duration> {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Duration::try_from(now).ok()
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn read_sleep_inclusive_clock() -> Option<Duration> {
+    None
+}
+
+type SleepClockFn = Arc<dyn Fn() -> SleepClockReading + Send + Sync>;
 
 enum DoqMode {
     Direct {
@@ -154,6 +254,7 @@ struct LiveDoqSession {
     // tasks cleanly when replaced or dropped).
     _endpoint: Endpoint,
     connection: Connection,
+    last_activity: SleepClockReading,
 }
 
 /// RFC 9250 DNS over QUIC client supporting both direct UDP sockets (Tier-1 domestic DoQ) and
@@ -164,6 +265,7 @@ pub struct DoqClient {
     quinn_config: QuinnClientConfig,
     timeout: Duration,
     udp_binder: Option<UdpSocketBinder>,
+    clock: Option<SleepClockFn>,
     session: AsyncMutex<Option<LiveDoqSession>>,
 }
 
@@ -201,6 +303,7 @@ impl DoqClient {
             quinn_config,
             timeout: DEFAULT_DNS_TIMEOUT,
             udp_binder: None,
+            clock: None,
             session: AsyncMutex::new(None),
         })
     }
@@ -232,6 +335,7 @@ impl DoqClient {
             quinn_config,
             timeout: DEFAULT_DNS_TIMEOUT,
             udp_binder: None,
+            clock: None,
             session: AsyncMutex::new(None),
         })
     }
@@ -251,6 +355,29 @@ impl DoqClient {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: SleepClockFn) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn read_clock(&self) -> SleepClockReading {
+        self.clock
+            .as_ref()
+            .map_or_else(SleepClockReading::now, |clock| clock())
+    }
+
+    /// Closes and drops any cached QUIC session so its bound UDP socket or proxied UDP relay
+    /// closes immediately and the next [`Self::query`] dials fresh on the active network interface
+    /// (V005).
+    pub async fn reset_session(&self) {
+        let live = self.session.lock().await.take();
+        if let Some(live) = live {
+            live.connection.close(0u32.into(), b"network changed");
+            drop(live);
+        }
+    }
+
     /// Executes one RFC 9250 DoQ query, reusing the active QUIC connection and automatically
     /// reconnecting once if the cached connection closed.
     pub async fn query(&self, wire_query: &[u8]) -> Result<Vec<u8>, DnsUpstreamError> {
@@ -268,7 +395,10 @@ impl DoqClient {
     async fn query_with_retry(&self, wire_query: &[u8]) -> Result<Vec<u8>, DnsUpstreamError> {
         let conn = self.get_or_connect().await?;
         match exchange_over_doq_conn(&conn, wire_query).await {
-            Ok(resp) => Ok(resp),
+            Ok(resp) => {
+                self.mark_activity(&conn).await;
+                Ok(resp)
+            }
             Err(DnsUpstreamError::Transport(first_err)) => {
                 debug!(
                     server = %self.server_name,
@@ -277,9 +407,21 @@ impl DoqClient {
                 );
                 self.invalidate_if_same(&conn).await;
                 let fresh = self.get_or_connect().await?;
-                exchange_over_doq_conn(&fresh, wire_query).await
+                let resp = exchange_over_doq_conn(&fresh, wire_query).await?;
+                self.mark_activity(&fresh).await;
+                Ok(resp)
             }
             Err(err) => Err(err),
+        }
+    }
+
+    async fn mark_activity(&self, active: &Connection) {
+        let now = self.read_clock();
+        let mut guard = self.session.lock().await;
+        if let Some(live) = guard.as_mut()
+            && live.connection.stable_id() == active.stable_id()
+        {
+            live.last_activity = now;
         }
     }
 
@@ -294,10 +436,24 @@ impl DoqClient {
 
     async fn get_or_connect(&self) -> Result<Connection, DnsUpstreamError> {
         let mut guard = self.session.lock().await;
-        if let Some(live) = guard.as_ref()
-            && live.connection.close_reason().is_none()
-        {
-            return Ok(live.connection.clone());
+        if let Some(live) = guard.as_ref() {
+            if live.connection.close_reason().is_none()
+                && !session_slept_through(live.last_activity, self.read_clock())
+            {
+                return Ok(live.connection.clone());
+            }
+            if let Some(stale) = guard.take() {
+                if stale.connection.close_reason().is_none() {
+                    debug!(
+                        server = %self.server_name,
+                        "DoQ session slept through idle timeout; closing and reconnecting"
+                    );
+                    stale
+                        .connection
+                        .close(0u32.into(), b"slept through idle timeout");
+                }
+                drop(stale);
+            }
         }
         let live = self.connect_fresh().await?;
         let conn = live.connection.clone();
@@ -381,6 +537,7 @@ impl DoqClient {
         Ok(LiveDoqSession {
             _endpoint: endpoint,
             connection,
+            last_activity: self.read_clock(),
         })
     }
 }
@@ -391,6 +548,12 @@ impl DnsUpstream for DoqClient {
         wire_query: &'a [u8],
     ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
         Box::pin(async move { self.query(wire_query).await })
+    }
+
+    fn notify_network_changed<'a>(&'a self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.reset_session().await;
+        })
     }
 }
 
@@ -868,5 +1031,54 @@ impl DnsUpstream for PlainDnsUpstream {
                 .await
                 .map_err(|_| DnsUpstreamError::Timeout)?
         })
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves that `sleep_clock_passed_and_slept` and `durations_slept_through` are overflow- and
+    /// panic-free across all `Duration` pairs, preserve `passed >= awake_delta` and
+    /// `passed == awake_delta + slept`, never report sleep when the second clock is absent, and
+    /// trigger session expiry iff `passed >= 30 s` and `slept >= 10 s` (V006, volto D169).
+    #[kani::proof]
+    fn proof_doq_sleep_clock_thresholds_and_monotonicity() {
+        let awake_secs: u64 = kani::any();
+        let awake_nanos: u32 = kani::any();
+        kani::assume(awake_nanos < 1_000_000_000);
+        let awake_delta = Duration::new(awake_secs, awake_nanos);
+
+        let has_before: bool = kani::any();
+        let has_after: bool = kani::any();
+        let before_secs: u64 = kani::any();
+        let before_nanos: u32 = kani::any();
+        let after_secs: u64 = kani::any();
+        let after_nanos: u32 = kani::any();
+        kani::assume(before_nanos < 1_000_000_000);
+        kani::assume(after_nanos < 1_000_000_000);
+
+        let before = if has_before {
+            Some(Duration::new(before_secs, before_nanos))
+        } else {
+            None
+        };
+        let after = if has_after {
+            Some(Duration::new(after_secs, after_nanos))
+        } else {
+            None
+        };
+
+        let (passed, slept) = sleep_clock_passed_and_slept(awake_delta, before, after);
+        assert!(passed >= awake_delta);
+        assert!(awake_delta.checked_add(slept) == Some(passed));
+
+        if !has_before || !has_after {
+            assert!(slept == Duration::ZERO);
+            assert!(!durations_slept_through(passed, slept));
+        }
+
+        let expired = durations_slept_through(passed, slept);
+        assert!(expired == (passed >= DOQ_IDLE_TIMEOUT && slept >= DOQ_KEEP_ALIVE_INTERVAL));
     }
 }

@@ -15,6 +15,7 @@ workspace = true
 bytes.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
+rustix.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rustls-platform-verifier.workspace = true
