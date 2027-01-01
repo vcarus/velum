@@ -102,6 +102,41 @@ impl TargetAddr {
     }
 }
 
+/// Iterative two-pointer ASCII case-insensitive domain glob matcher (`*` matches 0+ bytes, `?`
+/// matches 1 byte) shared across `DOMAIN-WILDCARD`, `always-real-ip`, and `[Host]` matching with
+/// zero allocations and zero backtracking blowup (V001).
+#[must_use]
+pub fn domain_matches_wildcard(domain: &str, pattern: &str) -> bool {
+    let s = domain.trim().trim_end_matches('.').as_bytes();
+    let p = pattern.trim().trim_end_matches('.').as_bytes();
+    let mut si = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&s[si])) {
+            si += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 impl fmt::Display for TargetAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.host {
@@ -312,5 +347,24 @@ mod tests {
         let addr = TargetAddr::from_domain("example.com", 8443);
         assert_eq!(addr.authority(), "example.com:8443");
         assert_eq!(addr.extract_nat64_ipv4(), None);
+    }
+
+    #[test]
+    fn wildcard_matcher_handles_prefix_infix_suffix_and_trailing_dots() {
+        assert!(domain_matches_wildcard("stun.l.google.com.", "stun.*"));
+        assert!(domain_matches_wildcard("STUN.CLOUDFLARE.COM", "stun.*"));
+        assert!(!domain_matches_wildcard("stun", "stun.*"));
+        assert!(domain_matches_wildcard(
+            "xbox.ipv6.microsoft.com",
+            "xbox.*.microsoft.com"
+        ));
+        assert!(domain_matches_wildcard(
+            "srv-a.example.org",
+            "srv-?.example.org"
+        ));
+        assert!(!domain_matches_wildcard(
+            "srv-ab.example.org",
+            "srv-?.example.org"
+        ));
     }
 }

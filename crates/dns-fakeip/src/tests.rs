@@ -1775,7 +1775,11 @@ async fn host_aliases_custom_upstreams_and_exclude_simple_hostnames_bypass_fake_
         suppress_canaries: true,
         exclude_simple_hostnames: true,
         fake_ip_capacity: 128,
-        always_real_ip: vec!["real-target.example.org".into()],
+        always_real_ip: vec![
+            "real-target.example.org".into(),
+            "stun.*".into(),
+            "xbox.*.microsoft.com".into(),
+        ],
         hosts: vec![(
             "etc.example.com".into(),
             vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8))],
@@ -1932,4 +1936,11 @@ async fn host_aliases_custom_upstreams_and_exclude_simple_hostnames_bypass_fake_
     let cleared = engine.flush_ephemeral_state();
     assert!(cleared >= 2);
     assert!(engine.pool().is_empty());
+
+    // 8. General Surge glob wildcards (`stun.*`, `xbox.*.microsoft.com`) in `always-real-ip`
+    //    return real Tier-1 IPs rather than Fake-IPs.
+    let resp_stun = run_query(&engine, 108, "stun.l.google.com", RecordType::A).await;
+    assert!(!is_fake_ip(resp_stun.extract_ips()[0]));
+    let resp_xbox = run_query(&engine, 109, "xbox.ipv6.microsoft.com", RecordType::A).await;
+    assert!(!is_fake_ip(resp_xbox.extract_ips()[0]));
 }

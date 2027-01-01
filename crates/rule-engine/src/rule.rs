@@ -413,38 +413,7 @@ pub(crate) fn domain_contains_ci(actual: &str, needle_lower: &str) -> bool {
         .any(|win| win.eq_ignore_ascii_case(needle))
 }
 
-/// Iterative two-pointer ASCII case-insensitive glob matcher (`*` matches 0+ bytes, `?` matches 1
-/// byte) avoiding recursion and exponential backtracking on crafted `DOMAIN-WILDCARD` patterns.
-pub(crate) fn domain_matches_wildcard(actual: &str, pattern_lower: &str) -> bool {
-    let s = trim_domain(actual).as_bytes();
-    let p = pattern_lower.as_bytes();
-    let mut si = 0usize;
-    let mut pi = 0usize;
-    let mut star_pi: Option<usize> = None;
-    let mut star_si = 0usize;
-
-    while si < s.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si].to_ascii_lowercase()) {
-            si += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            star_si = si;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_si += 1;
-            si = star_si;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
+pub(crate) use velum_core_types::domain_matches_wildcard;
 
 fn process_name_matches(pattern: &str, actual: &str) -> bool {
     if actual.eq_ignore_ascii_case(pattern) {

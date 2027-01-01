@@ -362,14 +362,17 @@ fn host_pattern_matches(pattern: &str, domain_lower: &str) -> bool {
         return false;
     }
     if let Some(suffix) = norm.strip_prefix("+.").or_else(|| norm.strip_prefix('.')) {
-        domain_lower == suffix
-            || (domain_lower.len() > suffix.len()
-                && domain_lower.ends_with(suffix)
-                && domain_lower.as_bytes()[domain_lower.len() - suffix.len() - 1] == b'.')
-    } else if let Some(suffix) = norm.strip_prefix("*.") {
-        domain_lower.len() > suffix.len()
-            && domain_lower.ends_with(suffix)
-            && domain_lower.as_bytes()[domain_lower.len() - suffix.len() - 1] == b'.'
+        if suffix.contains(['*', '?']) {
+            velum_core_types::domain_matches_wildcard(domain_lower, suffix)
+                || velum_core_types::domain_matches_wildcard(domain_lower, &format!("*.{suffix}"))
+        } else {
+            domain_lower == suffix
+                || (domain_lower.len() > suffix.len()
+                    && domain_lower.ends_with(suffix)
+                    && domain_lower.as_bytes()[domain_lower.len() - suffix.len() - 1] == b'.')
+        }
+    } else if norm.contains(['*', '?']) {
+        velum_core_types::domain_matches_wildcard(domain_lower, &norm)
     } else {
         domain_lower == norm
     }

@@ -141,6 +141,7 @@ impl std::fmt::Debug for DnsEngineConfig {
 struct PatternMatcher {
     exact: HashMap<String, usize>,
     wildcards: Vec<(String, usize)>,
+    globs: Vec<(String, usize)>,
     match_all: Option<usize>,
 }
 
@@ -158,13 +159,24 @@ impl PatternMatcher {
         // "+.suffix" and ".suffix" match both the apex "suffix" and any subdomain "*.suffix".
         if let Some(suffix) = norm.strip_prefix("+.").or_else(|| norm.strip_prefix('.')) {
             if !suffix.is_empty() {
-                self.exact.entry(suffix.to_owned()).or_insert(value_idx);
-                self.wildcards.push((format!(".{suffix}"), value_idx));
+                if suffix.contains(['*', '?']) {
+                    self.globs.push((suffix.to_owned(), value_idx));
+                    self.globs.push((format!("*.{suffix}"), value_idx));
+                } else {
+                    self.exact.entry(suffix.to_owned()).or_insert(value_idx);
+                    self.wildcards.push((format!(".{suffix}"), value_idx));
+                }
             }
         } else if let Some(suffix) = norm.strip_prefix("*.") {
             if !suffix.is_empty() {
-                self.wildcards.push((format!(".{suffix}"), value_idx));
+                if suffix.contains(['*', '?']) {
+                    self.globs.push((norm, value_idx));
+                } else {
+                    self.wildcards.push((format!(".{suffix}"), value_idx));
+                }
             }
+        } else if norm.contains(['*', '?']) {
+            self.globs.push((norm, value_idx));
         } else {
             self.exact.entry(norm).or_insert(value_idx);
         }
@@ -174,12 +186,24 @@ impl PatternMatcher {
         if let Some(&idx) = self.exact.get(normalized_domain) {
             return Some(idx);
         }
+        let mut best_wild: Option<usize> = None;
+        let mut consider = |idx: usize| {
+            best_wild = Some(match best_wild {
+                Some(cur) => cur.min(idx),
+                None => idx,
+            });
+        };
         for (dot_suffix, idx) in &self.wildcards {
             if normalized_domain.ends_with(dot_suffix.as_str()) {
-                return Some(*idx);
+                consider(*idx);
             }
         }
-        self.match_all
+        for (glob, idx) in &self.globs {
+            if velum_core_types::domain_matches_wildcard(normalized_domain, glob) {
+                consider(*idx);
+            }
+        }
+        best_wild.or(self.match_all)
     }
 }
 

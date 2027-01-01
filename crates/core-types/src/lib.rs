@@ -9,7 +9,7 @@ mod target;
 mod traits;
 
 pub use packet::{HEADROOM, PacketBuf, TAILROOM};
-pub use target::{TargetAddr, TargetHost};
+pub use target::{TargetAddr, TargetHost, domain_matches_wildcard};
 pub use traits::{
     BoxFuture, DialError, DnsResolveError, DnsResolver, DnsTier, DomainSource, InboundSource,
     OutboundDialer, ProxyDatagram, ProxyStream, SessionMeta, TransportProtocol, TunDevice,
