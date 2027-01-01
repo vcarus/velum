@@ -1236,7 +1236,7 @@ fn interface_index_and_bridge_helpers_roundtrip_and_classify() {
 
     #[cfg(not(target_os = "macos"))]
     {
-        let idx = NonZeroU32::new(1).expect("non-zero");
+        let idx = std::num::NonZeroU32::new(1).expect("non-zero");
         assert_eq!(interface_name_for_index(idx), None);
         assert!(!is_virtual_bridge_interface_index(idx));
     }
