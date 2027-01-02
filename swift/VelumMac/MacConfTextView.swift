@@ -114,6 +114,10 @@ public struct MacConfTextView: NSViewRepresentable {
         context.coordinator.jumpToTargetLineIfNeeded(navigation?.rawEditorTargetLine)
     }
 
+    public static func dismantleNSView(_ nsView: ConfEditorContainerView, coordinator: Coordinator) {
+        coordinator.flushPendingDraftSync()
+    }
+
     @MainActor
     public final class Coordinator: NSObject, NSTextViewDelegate {
         var store: VelumStore?
@@ -124,6 +128,8 @@ public struct MacConfTextView: NSViewRepresentable {
         weak var gutterView: ConfLineNumberGutterView?
 
         private var isApplyingProgrammaticUpdate = false
+        private var lastSyncedLineCount: Int = 0
+        private var draftSyncTask: Task<Void, Never>?
         private let regularFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         private let mediumFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
         private let boldFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
@@ -140,7 +146,22 @@ public struct MacConfTextView: NSViewRepresentable {
             self.onSave = onSave
         }
 
+        func flushPendingDraftSync() {
+            draftSyncTask?.cancel()
+            draftSyncTask = nil
+            guard let textView else { return }
+            let current = textView.string
+            if let textBinding {
+                if textBinding.wrappedValue != current {
+                    textBinding.wrappedValue = current
+                }
+            } else if let store, store.rawProfileText != current {
+                store.updateRawProfileDraft(current)
+            }
+        }
+
         func saveFromShortcut() {
+            flushPendingDraftSync()
             if let onSave {
                 onSave()
                 return
@@ -152,12 +173,16 @@ public struct MacConfTextView: NSViewRepresentable {
         }
 
         func syncTextFromStore(_ text: String) {
-            guard let textView, textView.string != text else { return }
+            guard let textView else { return }
+            // Do not overwrite live user edits while a debounced draft sync is pending.
+            if draftSyncTask != nil { return }
+            guard textView.string != text else { return }
             let wasEmpty = textView.string.isEmpty
             let savedRanges = textView.selectedRanges
             isApplyingProgrammaticUpdate = true
             textView.string = text
-            applySyntaxHighlighting(to: textView)
+            lastSyncedLineCount = Self.lineCount(of: text)
+            applySyntaxHighlighting(to: textView, in: nil)
             if wasEmpty {
                 textView.setSelectedRange(NSRange(location: 0, length: 0))
                 if let scrollView = textView.enclosingScrollView {
@@ -211,24 +236,58 @@ public struct MacConfTextView: NSViewRepresentable {
         public func textDidChange(_ notification: Notification) {
             guard !isApplyingProgrammaticUpdate, let textView else { return }
             let updatedText = textView.string
+            let newLineCount = Self.lineCount(of: updatedText)
+            let isSingleLineEdit = abs(newLineCount - lastSyncedLineCount) <= 1
+            lastSyncedLineCount = newLineCount
+
             isApplyingProgrammaticUpdate = true
-            applySyntaxHighlighting(to: textView)
+            if isSingleLineEdit {
+                let nsString = updatedText as NSString
+                let selLoc = min(textView.selectedRange().location, nsString.length)
+                let editedLineRange = nsString.lineRange(for: NSRange(location: selLoc, length: 0))
+                applySyntaxHighlighting(to: textView, in: editedLineRange)
+            } else {
+                applySyntaxHighlighting(to: textView, in: nil)
+            }
             isApplyingProgrammaticUpdate = false
             gutterView?.needsDisplay = true
-            if let textBinding {
-                textBinding.wrappedValue = updatedText
-            } else {
-                store?.updateRawProfileDraft(updatedText)
+
+            if let store, textBinding == nil {
+                store.rawProfileDirty = true
+            }
+            draftSyncTask?.cancel()
+            draftSyncTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled, let self, let tv = self.textView else { return }
+                self.draftSyncTask = nil
+                let text = tv.string
+                if let textBinding = self.textBinding {
+                    textBinding.wrappedValue = text
+                } else {
+                    self.store?.updateRawProfileDraft(text)
+                }
             }
         }
 
-        /// Applies Surge `.conf` syntax attributes directly to `NSTextStorage` without altering
-        /// characters or resetting `selectedRanges` (`V008`).
-        private func applySyntaxHighlighting(to textView: NSTextView) {
+        private static func lineCount(of text: String) -> Int {
+            var count = 1
+            for byte in text.utf8 where byte == 10 {
+                count += 1
+            }
+            return count
+        }
+
+        /// Applies Surge `.conf` syntax attributes directly to `NSTextStorage` (either to one
+        /// edited paragraph range on single-line typing or the full document on load/multi-line
+        /// paste) without altering characters or resetting `selectedRanges` (`V008`, `V011`).
+        private func applySyntaxHighlighting(to textView: NSTextView, in targetRange: NSRange?) {
             guard let storage = textView.textStorage else { return }
             let nsString = storage.string as NSString
             let fullRange = NSRange(location: 0, length: nsString.length)
             guard fullRange.length > 0 else { return }
+            let highlightRange = targetRange.map { NSIntersectionRange($0, fullRange) } ?? fullRange
+            guard highlightRange.length > 0 else { return }
+            let highlightEnd = NSMaxRange(highlightRange)
 
             storage.beginEditing()
             storage.setAttributes(
@@ -236,11 +295,11 @@ public struct MacConfTextView: NSViewRepresentable {
                     .font: regularFont,
                     .foregroundColor: NSColor.labelColor,
                 ],
-                range: fullRange
+                range: highlightRange
             )
 
-            var cursor = 0
-            while cursor < fullRange.length {
+            var cursor = highlightRange.location
+            while cursor < highlightEnd {
                 let lineRange = nsString.lineRange(for: NSRange(location: cursor, length: 0))
                 cursor = NSMaxRange(lineRange)
                 let lineText = nsString.substring(with: lineRange)

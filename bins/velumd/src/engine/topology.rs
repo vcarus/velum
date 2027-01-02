@@ -50,6 +50,9 @@ pub(crate) struct PolicySnapshot {
     pub registry: Arc<PolicyRegistry>,
     pub outbound_registry: Arc<OutboundRegistry>,
     pub planned: HashMap<String, PlannedProxy>,
+    /// Precomputed `(kind, protocol_chips, underlying_proxy)` metadata across all static and
+    /// subscription-loaded proxies so `ListPolicies` renders chips for subscription members too.
+    pub proxy_meta: HashMap<String, (String, Vec<String>, Option<String>)>,
 }
 
 impl PolicySnapshot {
@@ -181,6 +184,94 @@ pub(super) fn collect_all_proxies(
         }
     }
     map
+}
+
+pub(crate) fn proxy_kind_str(cfg: &ProxyConfig) -> &'static str {
+    match cfg {
+        ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => "direct",
+        ProxyConfig::BuiltIn(BuiltInPolicy::Reject) => "reject",
+        ProxyConfig::BuiltIn(BuiltInPolicy::RejectTinygif) => "reject-tinygif",
+        ProxyConfig::BuiltIn(BuiltInPolicy::RejectDrop) => "reject-drop",
+        ProxyConfig::Bauta(_) => "bauta",
+        ProxyConfig::Masque(_) => "masque",
+        ProxyConfig::Shadowsocks(_) => "ss",
+    }
+}
+
+pub(crate) fn proxy_underlying(cfg: &ProxyConfig) -> Option<&str> {
+    match cfg {
+        ProxyConfig::BuiltIn(_) => None,
+        ProxyConfig::Bauta(b) => b.underlying_proxy.as_deref(),
+        ProxyConfig::Masque(m) => m.underlying_proxy.as_deref(),
+        ProxyConfig::Shadowsocks(s) => s.underlying_proxy.as_deref(),
+    }
+}
+
+pub(crate) fn proxy_chips(cfg: &ProxyConfig) -> Vec<String> {
+    let mut chips = Vec::new();
+    match cfg {
+        ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => chips.push("DIRECT".to_owned()),
+        ProxyConfig::BuiltIn(_) => chips.push("REJECT".to_owned()),
+        ProxyConfig::Bauta(b) => {
+            chips.push("bauta".to_owned());
+            if b.fec {
+                chips.push("FEC".to_owned());
+            }
+            if b.ech_config.is_some() {
+                chips.push("ECH".to_owned());
+            }
+            if let Some(alg) = b.ml_dsa_algorithm {
+                chips.push(alg.as_str().to_ascii_uppercase());
+            } else if b.ml_dsa_cert_fingerprint_sha256.is_some() {
+                chips.push("ML-DSA".to_owned());
+            }
+            if b.obfuscation_key.is_some() {
+                chips.push("OBFS".to_owned());
+            }
+        }
+        ProxyConfig::Masque(m) => {
+            chips.push("masque".to_owned());
+            if m.server_cert_fingerprint_sha256.is_some()
+                || m.ml_dsa_cert_fingerprint_sha256.is_some()
+            {
+                chips.push("PINNED".to_owned());
+            }
+        }
+        ProxyConfig::Shadowsocks(s) => {
+            if matches!(
+                s.cipher,
+                CfgSsCipher::Blake3_2022Aes128Gcm
+                    | CfgSsCipher::Blake3_2022Aes256Gcm
+                    | CfgSsCipher::Blake3_2022ChaCha20Poly1305
+            ) {
+                chips.push("SS-2022".to_owned());
+            } else {
+                chips.push("SS".to_owned());
+            }
+            if s.udp_relay {
+                chips.push("UDP".to_owned());
+            }
+        }
+    }
+    chips
+}
+
+pub(super) fn build_proxy_meta(
+    proxies: &HashMap<String, NamedProxy>,
+) -> HashMap<String, (String, Vec<String>, Option<String>)> {
+    proxies
+        .iter()
+        .map(|(name, p)| {
+            (
+                name.clone(),
+                (
+                    proxy_kind_str(&p.config).to_owned(),
+                    proxy_chips(&p.config),
+                    proxy_underlying(&p.config).map(str::to_owned),
+                ),
+            )
+        })
+        .collect()
 }
 
 /// Late-bound [`OutboundDialer`] adapter allowing a `[Proxy]`'s `underlying-proxy` to reference a
@@ -894,6 +985,7 @@ pub(super) fn build_policy_registry(
     group_names: &HashSet<String>,
     outbound_registry: &OutboundRegistry,
     persisted_selections: &BTreeMap<String, String>,
+    topology_warnings: &mut Vec<String>,
 ) -> Result<Arc<PolicyRegistry>> {
     let mut leaves = Vec::new();
     let mut known_leaf_names = HashSet::new();
@@ -935,11 +1027,10 @@ pub(super) fn build_policy_registry(
             {
                 members.push(canon.to_owned());
             } else {
-                warn!(
-                    group = %grp.name,
-                    member = %m,
-                    "omitting undefined member from proxy group"
-                );
+                topology_warnings.push(format!(
+                    "omitting undefined member '{m}' from proxy group '{}'",
+                    grp.name
+                ));
             }
         }
         let mut include_other_groups = Vec::with_capacity(grp.include_other_groups.len());
@@ -947,21 +1038,20 @@ pub(super) fn build_policy_registry(
             if group_names.contains(inc.as_str()) {
                 include_other_groups.push(inc.clone());
             } else {
-                warn!(
-                    group = %grp.name,
-                    include_other_group = %inc,
-                    "omitting undefined include-other-group from proxy group"
-                );
+                topology_warnings.push(format!(
+                    "omitting undefined include-other-group '{inc}' from proxy group '{}'",
+                    grp.name
+                ));
             }
         }
         // If a subscription group has zero cached members on an offline first boot (or all static
         // members were retired), fall back to REJECT (fail-closed, never DIRECT) so startup still
         // succeeds cleanly.
         if members.is_empty() && include_other_groups.is_empty() {
-            warn!(
-                group = %grp.name,
-                "proxy group has no resolved members yet; using fail-closed REJECT placeholder"
-            );
+            topology_warnings.push(format!(
+                "proxy group '{}' has no resolved members yet; using fail-closed REJECT placeholder",
+                grp.name
+            ));
             members.push("REJECT".to_owned());
         }
         let smart_config = if grp.kind == ProxyGroupKind::Smart {

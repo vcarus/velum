@@ -3238,7 +3238,7 @@ final class V009ObservabilityAndDiagnosticsTests: XCTestCase {
         )
         let domainSeed = ActivityDashboardView.makeFlowRuleSeed(for: domainConn)
         XCTAssertEqual(domainSeed.kind, .domainSuffix)
-        XCTAssertEqual(domainSeed.pattern, "h-adashx.dingtalkapps.com")
+        XCTAssertEqual(domainSeed.pattern, "dingtalkapps.com")
         XCTAssertFalse(domainSeed.noResolve)
         XCTAssertEqual(domainSeed.contextHost, "h-adashx.dingtalkapps.com")
         XCTAssertEqual(domainSeed.contextProcessName, "DingTalk")
@@ -3266,6 +3266,265 @@ final class V009ObservabilityAndDiagnosticsTests: XCTestCase {
         XCTAssertTrue(ipv4Seed.noResolve)
         XCTAssertNil(ipv4Seed.contextHost)
         XCTAssertEqual(ipv4Seed.contextProcessName, "Surge")
+    }
+
+    func testOverviewSparklineSequenceDecodingAndBackwardsCompatibility() throws {
+        let withSeqJSON = """
+        {
+          "daemon_version": "0.1.0",
+          "uptime_secs": 42,
+          "active_profile": "default",
+          "system_proxy_enabled": true,
+          "enhanced_mode_enabled": true,
+          "lockdown_state": {"state": "armed_lockdown"},
+          "upload_bps": 100,
+          "download_bps": 200,
+          "sparkline_up_bps": [10, 20, 30],
+          "sparkline_down_bps": [40, 50, 60],
+          "sparkline_sample_seq": 500,
+          "sparkline_latest_unix_secs": 1735689600,
+          "active_tcp_flows": 1,
+          "active_udp_flows": 0,
+          "traffic_totals": {
+            "direct_tx": 0, "direct_rx": 0,
+            "proxy_tx": 0, "proxy_rx": 0,
+            "rejected_flows": 0, "tcp_tx": 0, "tcp_rx": 0,
+            "udp_tx": 0, "udp_rx": 0, "dns_queries": 0
+          },
+          "pf_anchor_active": true
+        }
+        """
+        let decoded = try JSONDecoder().decode(
+            OverviewSnapshot.self,
+            from: Data(withSeqJSON.utf8)
+        )
+        XCTAssertEqual(decoded.sparklineSampleSeq, 500)
+        XCTAssertEqual(decoded.sparklineLatestUnixSecs, 1_735_689_600)
+
+        let legacyJSON = """
+        {
+          "daemon_version": "0.1.0",
+          "uptime_secs": 42,
+          "active_profile": "default",
+          "system_proxy_enabled": false,
+          "enhanced_mode_enabled": false,
+          "lockdown_state": {"state": "disarmed"},
+          "upload_bps": 0,
+          "download_bps": 0,
+          "sparkline_up_bps": [],
+          "sparkline_down_bps": [],
+          "active_tcp_flows": 0,
+          "active_udp_flows": 0,
+          "traffic_totals": {
+            "direct_tx": 0, "direct_rx": 0,
+            "proxy_tx": 0, "proxy_rx": 0,
+            "rejected_flows": 0, "tcp_tx": 0, "tcp_rx": 0,
+            "udp_tx": 0, "udp_rx": 0, "dns_queries": 0
+          },
+          "pf_anchor_active": false
+        }
+        """
+        let legacyDecoded = try JSONDecoder().decode(
+            OverviewSnapshot.self,
+            from: Data(legacyJSON.utf8)
+        )
+        XCTAssertEqual(legacyDecoded.sparklineSampleSeq, 0)
+        XCTAssertEqual(legacyDecoded.sparklineLatestUnixSecs, 0)
+    }
+
+    func testWaveformWallClockAndScrollingPinMath() {
+        let latestUnix: UInt64 = 1_735_689_600 // 2025-01-01 00:00:00 UTC
+        XCTAssertEqual(
+            MonotoneWaveformMath.sampleUnixSecs(index: 59, count: 60, latestUnixSecs: latestUnix),
+            latestUnix
+        )
+        XCTAssertEqual(
+            MonotoneWaveformMath.sampleUnixSecs(index: 40, count: 60, latestUnixSecs: latestUnix),
+            latestUnix - 19
+        )
+        let utc = TimeZone(secondsFromGMT: 0)!
+        XCTAssertEqual(
+            VelumFormatters.wallClockSeconds(latestUnix - 19, timeZone: utc),
+            "23:59:41"
+        )
+        XCTAssertEqual(
+            VelumFormatters.wallClockSeconds(latestUnix, timeZone: utc),
+            "00:00:00"
+        )
+
+        // Pinning sample index 50 when latestSampleSeq == 1000 yields seq 991.
+        let pinnedSeq = MonotoneWaveformMath.sampleSeq(index: 50, count: 60, latestSampleSeq: 1000)
+        XCTAssertEqual(pinnedSeq, 991)
+        XCTAssertEqual(
+            MonotoneWaveformMath.pinnedIndex(pinnedSeq: pinnedSeq, latestSampleSeq: 1000, count: 60),
+            50
+        )
+        // After 10 ticks, pinned sample moves 10 slots left to index 40.
+        XCTAssertEqual(
+            MonotoneWaveformMath.pinnedIndex(pinnedSeq: pinnedSeq, latestSampleSeq: 1010, count: 60),
+            40
+        )
+        // At index 0 (50 ticks later), still visible; 1 tick later it scrolls off and returns nil.
+        XCTAssertEqual(
+            MonotoneWaveformMath.pinnedIndex(pinnedSeq: pinnedSeq, latestSampleSeq: 1050, count: 60),
+            0
+        )
+        XCTAssertNil(
+            MonotoneWaveformMath.pinnedIndex(pinnedSeq: pinnedSeq, latestSampleSeq: 1051, count: 60)
+        )
+    }
+
+    func testFallbackClientDisplayNameAndDomainRuleSeed() {
+        XCTAssertEqual(ConnectionSnapshot.fallbackClientDisplayName, "System")
+        let nilProc = ConnectionSnapshot(
+            flowId: 1,
+            active: true,
+            protocolKind: .tcp,
+            inbound: .tun,
+            processName: nil,
+            targetHost: "api.dropboxapi.com",
+            targetPort: 443,
+            ruleAction: "Proxy",
+            ruleSummary: "FINAL,Proxy",
+            ruleIndex: 0,
+            ruleLine: 1,
+            evalMicros: 10,
+            outboundChain: ["Proxy"]
+        )
+        XCTAssertEqual(nilProc.clientDisplayName, "System")
+
+        let seed = HostLiteralClassifier.suggestedDomainRuleSeed(
+            host: "api.dropboxapi.com",
+            suggestedPolicy: "Proxy",
+            processName: "Dropbox"
+        )
+        XCTAssertEqual(seed.kind, .domainSuffix)
+        XCTAssertEqual(seed.pattern, "dropboxapi.com")
+        XCTAssertEqual(seed.contextHost, "api.dropboxapi.com")
+        XCTAssertEqual(seed.contextProcessName, "Dropbox")
+    }
+
+    @MainActor
+    func testEffectiveColorSchemeAlwaysConcreteAcrossAllThemeModes() {
+        let suiteName = "com.velum.tests.appearance.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = VelumPreferences(defaults: defaults)
+        prefs.themeMode = .light
+        XCTAssertEqual(prefs.effectiveColorScheme, .light)
+        XCTAssertEqual(prefs.preferredColorScheme, .light)
+
+        prefs.themeMode = .dark
+        XCTAssertEqual(prefs.effectiveColorScheme, .dark)
+        XCTAssertEqual(prefs.preferredColorScheme, .dark)
+
+        prefs.themeMode = .auto
+        XCTAssertNil(prefs.preferredColorScheme)
+        XCTAssertTrue(
+            prefs.effectiveColorScheme == .light || prefs.effectiveColorScheme == .dark
+        )
+    }
+
+    func testFakeIpEntryDecodingAndDnsTableOrdering() throws {
+        let decoder = JSONDecoder()
+
+        let richJson = """
+        {
+            "ip": "155.102.4.145, 155.102.4.146",
+            "domain": "api.example.com",
+            "kind": "Real-IP Cache",
+            "record_type": "A",
+            "source": "Encrypted DNS (Direct)",
+            "ttl_secs": 120,
+            "server": "quic://223.5.5.5",
+            "resolved_result": "155.102.4.145, 155.102.4.146",
+            "fake_ip": "198.18.0.42"
+        }
+        """
+        let rich = try decoder.decode(FakeIpEntry.self, from: Data(richJson.utf8))
+        XCTAssertEqual(rich.server, "quic://223.5.5.5")
+        XCTAssertEqual(rich.resolvedResult, "155.102.4.145, 155.102.4.146")
+        XCTAssertEqual(rich.fakeIp, "198.18.0.42")
+        XCTAssertEqual(rich.ttlSecs, 120)
+
+        let legacyFakeJson = """
+        {
+            "ip": "198.18.0.99",
+            "domain": "proxy-only.example.org"
+        }
+        """
+        let legacyFake = try decoder.decode(FakeIpEntry.self, from: Data(legacyFakeJson.utf8))
+        XCTAssertEqual(legacyFake.kind, "Fake-IP")
+        XCTAssertEqual(legacyFake.server, "")
+        XCTAssertNil(legacyFake.resolvedResult)
+        XCTAssertEqual(legacyFake.fakeIp, "198.18.0.99")
+
+        let legacyHostJson = """
+        {
+            "ip": "10.0.0.1",
+            "domain": "router.lan",
+            "kind": "Static [Host]",
+            "record_type": "HOST",
+            "source": "[Host]"
+        }
+        """
+        let legacyHost = try decoder.decode(FakeIpEntry.self, from: Data(legacyHostJson.utf8))
+        XCTAssertEqual(legacyHost.server, "")
+        XCTAssertEqual(legacyHost.resolvedResult, "10.0.0.1")
+        XCTAssertNil(legacyHost.fakeIp)
+
+        XCTAssertEqual(
+            ActivityDashboardView.DnsCategory.allCases.map(\.rawValue),
+            ["All Records", "Resolved Cache", "Static [Host]", "Fake-IP Pool"]
+        )
+
+        let secondResolved = FakeIpEntry(
+            ip: "93.184.216.34",
+            domain: "second.example.net",
+            kind: "Real-IP Cache",
+            recordType: "A",
+            source: "Remote Rule DNS",
+            ttlSecs: 60,
+            server: "quic://dns.adguard-dns.com",
+            resolvedResult: "93.184.216.34",
+            fakeIp: nil
+        )
+
+        // Input puts Fake-IP first, Static [Host] second, and two Real-IP Cache entries last.
+        let orderedAll = ActivityDashboardView.filterAndSortDnsEntries(
+            [legacyFake, legacyHost, rich, secondResolved],
+            category: .all,
+            query: ""
+        )
+        XCTAssertEqual(
+            orderedAll.map(\.domain),
+            ["api.example.com", "second.example.net", "router.lan", "proxy-only.example.org"]
+        )
+
+        // Correlated Fake-IP on a Real-IP Cache entry must also appear under Fake-IP Pool, ahead of
+        // pure Fake-IP entries.
+        let fakePoolRows = ActivityDashboardView.filterAndSortDnsEntries(
+            [legacyFake, legacyHost, rich, secondResolved],
+            category: .fakeIpPool,
+            query: ""
+        )
+        XCTAssertEqual(fakePoolRows.map(\.domain), ["api.example.com", "proxy-only.example.org"])
+
+        // Search must match answering server and resolved result IPs.
+        let byServer = ActivityDashboardView.filterAndSortDnsEntries(
+            [legacyFake, legacyHost, rich, secondResolved],
+            category: .all,
+            query: "adguard-dns"
+        )
+        XCTAssertEqual(byServer.map(\.domain), ["second.example.net"])
+
+        let byFakeIp = ActivityDashboardView.filterAndSortDnsEntries(
+            [legacyFake, legacyHost, rich, secondResolved],
+            category: .all,
+            query: "198.18.0.42"
+        )
+        XCTAssertEqual(byFakeIp.map(\.domain), ["api.example.com"])
     }
     #endif
 }

@@ -326,6 +326,7 @@ pub async fn establish_shadowsocks_tcp(
         tx_pos: 0,
         rx_key: None,
         rx_nonce: [0u8; NONCE_LEN],
+        rx_scratch: Vec::new(),
         rx_state,
     });
     Ok(boxed)
@@ -343,27 +344,11 @@ fn classify_handshake_write_error(early: &[u8], written_any: bool, err: io::Erro
 }
 
 enum RxState {
-    ReadingClassicalSalt {
-        buf: Vec<u8>,
-        pos: usize,
-    },
-    Reading2022Header {
-        buf: Vec<u8>,
-        pos: usize,
-    },
-    ReadingChunkLen {
-        buf: [u8; 2 + TAG_LEN],
-        pos: usize,
-    },
-    ReadingChunkPayload {
-        buf: Vec<u8>,
-        pos: usize,
-        payload_len: usize,
-    },
-    BufferedPlaintext {
-        buf: Vec<u8>,
-        pos: usize,
-    },
+    ReadingClassicalSalt { buf: Vec<u8>, pos: usize },
+    Reading2022Header { buf: Vec<u8>, pos: usize },
+    ReadingChunkLen { buf: [u8; 2 + TAG_LEN], pos: usize },
+    ReadingChunkPayload { pos: usize, payload_len: usize },
+    BufferedPlaintext { pos: usize, len: usize },
     Eof,
 }
 
@@ -379,6 +364,9 @@ struct ShadowsocksTcpStream {
     tx_pos: usize,
     rx_key: Option<LessSafeKey>,
     rx_nonce: [u8; NONCE_LEN],
+    /// Persistent scratch buffer reused across incoming AEAD payload chunks so steady-state reads
+    /// avoid per-chunk heap allocations (V001).
+    rx_scratch: Vec<u8>,
     rx_state: RxState,
 }
 
@@ -452,12 +440,12 @@ impl AsyncRead for ShadowsocksTcpStream {
         loop {
             match &mut this.rx_state {
                 RxState::Eof => return Poll::Ready(Ok(())),
-                RxState::BufferedPlaintext { buf, pos } => {
-                    let avail = &buf[*pos..];
+                RxState::BufferedPlaintext { pos, len } => {
+                    let avail = &this.rx_scratch[*pos..*len];
                     let take = avail.len().min(out.remaining());
                     out.put_slice(&avail[..take]);
                     *pos += take;
-                    if *pos >= buf.len() {
+                    if *pos >= *len {
                         this.rx_state = RxState::ReadingChunkLen {
                             buf: [0u8; 2 + TAG_LEN],
                             pos: 0,
@@ -527,8 +515,9 @@ impl AsyncRead for ShadowsocksTcpStream {
                             pos: 0,
                         };
                     } else {
+                        this.rx_scratch.clear();
+                        this.rx_scratch.resize(first_len + TAG_LEN, 0);
                         this.rx_state = RxState::ReadingChunkPayload {
-                            buf: vec![0u8; first_len + TAG_LEN],
                             pos: 0,
                             payload_len: first_len,
                         };
@@ -567,18 +556,21 @@ impl AsyncRead for ShadowsocksTcpStream {
                             "zero-length Shadowsocks TCP data chunk",
                         )));
                     }
+                    this.rx_scratch.clear();
+                    this.rx_scratch.resize(payload_len + TAG_LEN, 0);
                     this.rx_state = RxState::ReadingChunkPayload {
-                        buf: vec![0u8; payload_len + TAG_LEN],
                         pos: 0,
                         payload_len,
                     };
                 }
-                RxState::ReadingChunkPayload {
-                    buf,
-                    pos,
-                    payload_len,
-                } => {
-                    let got = std::task::ready!(Self::poll_fill(&mut this.inner, cx, buf, pos))?;
+                RxState::ReadingChunkPayload { pos, payload_len } => {
+                    let frame_len = *payload_len + TAG_LEN;
+                    let got = std::task::ready!(Self::poll_fill(
+                        &mut this.inner,
+                        cx,
+                        &mut this.rx_scratch[..frame_len],
+                        pos,
+                    ))?;
                     if !got {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
@@ -589,7 +581,8 @@ impl AsyncRead for ShadowsocksTcpStream {
                         .rx_key
                         .as_ref()
                         .ok_or_else(|| io::Error::other("missing Shadowsocks RX key"))?;
-                    let decrypted_len = open_in_place(key, this.rx_nonce, buf)?;
+                    let decrypted_len =
+                        open_in_place(key, this.rx_nonce, &mut this.rx_scratch[..frame_len])?;
                     advance_nonce(&mut this.rx_nonce)?;
                     if decrypted_len != *payload_len {
                         return Poll::Ready(Err(io::Error::new(
@@ -597,9 +590,10 @@ impl AsyncRead for ShadowsocksTcpStream {
                             "decrypted chunk length mismatch",
                         )));
                     }
-                    let mut owned = std::mem::take(buf);
-                    owned.truncate(decrypted_len);
-                    this.rx_state = RxState::BufferedPlaintext { buf: owned, pos: 0 };
+                    this.rx_state = RxState::BufferedPlaintext {
+                        pos: 0,
+                        len: decrypted_len,
+                    };
                 }
             }
         }

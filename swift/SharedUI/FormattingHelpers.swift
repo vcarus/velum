@@ -70,6 +70,23 @@ public enum VelumFormatters {
         return date.formatted(date: .abbreviated, time: .shortened)
     }
 
+    /// Formats Unix epoch seconds into local 24-hour wall-clock `HH:mm:ss` for waveform readouts.
+    public static func wallClockSeconds(
+        _ secs: UInt64,
+        timeZone: TimeZone = .current
+    ) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let date = Date(timeIntervalSince1970: TimeInterval(secs))
+        let comps = calendar.dateComponents([.hour, .minute, .second], from: date)
+        return String(
+            format: "%02d:%02d:%02d",
+            comps.hour ?? 0,
+            comps.minute ?? 0,
+            comps.second ?? 0
+        )
+    }
+
     /// Formats Unix epoch milliseconds into `HH:mm:ss.SSS` for log rows.
     public static func logTimestamp(_ millis: UInt64) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(millis) / 1000.0)
@@ -143,6 +160,85 @@ public enum VelumSubscriptionFormatter {
             urgency = .normal
         }
         return ExpiryDisplay(text: text, urgency: urgency)
+    }
+}
+
+/// Pure Swift IP literal classifier avoiding `inet_pton` pointer casts while covering IPv4, IPv6,
+/// and domain targets for rule creation context menus and inspector shortcuts (`V008`, `V011`).
+public enum HostLiteralClassifier: Equatable, Sendable {
+    case domain
+    case ipv4
+    case ipv6
+
+    public static func classify(_ rawHost: String) -> HostLiteralClassifier {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if host.contains(":") {
+            return .ipv6
+        }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4, parts.allSatisfy({ UInt8($0) != nil }) {
+            return .ipv4
+        }
+        return .domain
+    }
+
+    public static func suggestedSuffix(for rawHost: String) -> String {
+        let trimmed = rawHost
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let labels = trimmed.split(separator: ".")
+        guard labels.count >= 2 else { return trimmed }
+        let last = labels[labels.count - 1].lowercased()
+        let secondLast = labels[labels.count - 2].lowercased()
+        let multiPartSlds: Set<String> = ["co", "com", "net", "org", "gov", "edu", "ac"]
+        if labels.count >= 3, last.count == 2, multiPartSlds.contains(secondLast) {
+            return labels.suffix(3).joined(separator: ".")
+        }
+        return labels.suffix(2).joined(separator: ".")
+    }
+
+    /// Builds a smart `RuleCreationSeed` for `host`, suggesting `IP-CIDR`/`IP-CIDR6` for IP
+    /// literals and a clean registrable `DOMAIN-SUFFIX` (e.g. `dropboxapi.com` for
+    /// `api.dropboxapi.com`) for hostnames (`V011`).
+    public static func suggestedDomainRuleSeed(
+        host rawHost: String,
+        suggestedPolicy: String = "DIRECT",
+        processName: String? = nil,
+        temporary: Bool = false
+    ) -> RuleCreationSeed {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch classify(host) {
+        case .ipv4:
+            return RuleCreationSeed(
+                kind: .ipCidr,
+                pattern: "\(host)/32",
+                suggestedPolicy: suggestedPolicy,
+                noResolve: true,
+                temporary: temporary,
+                contextHost: nil,
+                contextProcessName: processName
+            )
+        case .ipv6:
+            return RuleCreationSeed(
+                kind: .ipCidr6,
+                pattern: "\(host)/128",
+                suggestedPolicy: suggestedPolicy,
+                noResolve: true,
+                temporary: temporary,
+                contextHost: nil,
+                contextProcessName: processName
+            )
+        case .domain:
+            return RuleCreationSeed(
+                kind: .domainSuffix,
+                pattern: suggestedSuffix(for: host),
+                suggestedPolicy: suggestedPolicy,
+                noResolve: false,
+                temporary: temporary,
+                contextHost: host,
+                contextProcessName: processName
+            )
+        }
     }
 }
 

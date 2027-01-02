@@ -13,6 +13,13 @@ pub trait GeoAsnLookup: Send + Sync {
     /// Returns the uppercase ISO 3166-1 alpha-2 country code for `ip`, if known.
     fn lookup_country(&self, ip: IpAddr) -> Option<String>;
 
+    /// Returns the uppercase ISO 3166-1 alpha-2 country code for `ip` on the stack without heap
+    /// allocation when available, used on the hot `GEOIP` rule-evaluation path (V001).
+    fn lookup_country_code(&self, ip: IpAddr) -> Option<[u8; 2]> {
+        let code = self.lookup_country(ip)?;
+        ascii_iso_code(code.as_str())
+    }
+
     /// Returns the Autonomous System Number (ASN) for `ip`, if known.
     fn lookup_asn(&self, ip: IpAddr) -> Option<u32>;
 
@@ -36,7 +43,20 @@ impl GeoAsnLookup for EmptyGeoAsn {
         None
     }
 
+    fn lookup_country_code(&self, _ip: IpAddr) -> Option<[u8; 2]> {
+        None
+    }
+
     fn lookup_asn(&self, _ip: IpAddr) -> Option<u32> {
+        None
+    }
+}
+
+fn ascii_iso_code(code: &str) -> Option<[u8; 2]> {
+    let bytes = code.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_alphabetic() {
+        Some([bytes[0].to_ascii_uppercase(), bytes[1].to_ascii_uppercase()])
+    } else {
         None
     }
 }
@@ -105,14 +125,24 @@ impl MaxMindGeoAsn {
         Self::from_bytes(Some(Arc::clone(&bytes)), Some(bytes))
     }
 
-    fn query_country_single(reader: &Reader<SharedBytes>, ip: IpAddr) -> Option<String> {
+    fn query_country_single<'a>(reader: &'a Reader<SharedBytes>, ip: IpAddr) -> Option<&'a str> {
         let result = reader.lookup(ip).ok()?;
-        let record: geoip2::Country<'_> = result.decode().ok()??;
-        let code = record
+        let record: geoip2::Country<'a> = result.decode().ok()??;
+        record
             .country
             .iso_code
-            .or(record.registered_country.iso_code)?;
-        Some(code.to_ascii_uppercase())
+            .or(record.registered_country.iso_code)
+    }
+
+    fn lookup_country_str(&self, ip: IpAddr) -> Option<&str> {
+        let reader = self.country.as_ref()?;
+        let host = TargetHost::from_ip(ip);
+        let canonical = host.as_ip().unwrap_or(ip);
+        if let Some(code) = Self::query_country_single(reader, canonical) {
+            return Some(code);
+        }
+        host.extract_nat64_ipv4()
+            .and_then(|v4| Self::query_country_single(reader, IpAddr::V4(v4)))
     }
 
     fn query_asn_single(reader: &Reader<SharedBytes>, ip: IpAddr) -> Option<u32> {
@@ -130,14 +160,11 @@ impl MaxMindGeoAsn {
 
 impl GeoAsnLookup for MaxMindGeoAsn {
     fn lookup_country(&self, ip: IpAddr) -> Option<String> {
-        let reader = self.country.as_ref()?;
-        let host = TargetHost::from_ip(ip);
-        let canonical = host.as_ip().unwrap_or(ip);
-        if let Some(code) = Self::query_country_single(reader, canonical) {
-            return Some(code);
-        }
-        host.extract_nat64_ipv4()
-            .and_then(|v4| Self::query_country_single(reader, IpAddr::V4(v4)))
+        self.lookup_country_str(ip).map(str::to_ascii_uppercase)
+    }
+
+    fn lookup_country_code(&self, ip: IpAddr) -> Option<[u8; 2]> {
+        self.lookup_country_str(ip).and_then(ascii_iso_code)
     }
 
     fn lookup_asn(&self, ip: IpAddr) -> Option<u32> {
@@ -205,6 +232,13 @@ impl GeoAsnLookup for StaticGeoAsnMap {
             .iter()
             .find(|(net, _)| net.contains(ip))
             .map(|(_, code)| code.clone())
+    }
+
+    fn lookup_country_code(&self, ip: IpAddr) -> Option<[u8; 2]> {
+        self.countries
+            .iter()
+            .find(|(net, _)| net.contains(ip))
+            .and_then(|(_, code)| ascii_iso_code(code.as_str()))
     }
 
     fn lookup_asn(&self, ip: IpAddr) -> Option<u32> {

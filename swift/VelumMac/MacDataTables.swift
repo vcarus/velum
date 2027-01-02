@@ -16,13 +16,49 @@ public enum MacNativeComponentsRegistrar {
         MacAppIconCache.shared.registerWithSharedUI()
 
         VelumPlatformBridge.requestsTableBuilder = { store, navigation, rows in
-            AnyView(MacRequestsTableView(store: store, navigation: navigation, rows: rows))
+            AnyView(
+                ZStack {
+                    MacRequestsTableView(store: store, navigation: navigation, rows: rows)
+                    if rows.isEmpty {
+                        ContentUnavailableView(
+                            "No Matching Requests",
+                            systemImage: "list.bullet.rectangle"
+                        )
+                        .allowsHitTesting(false)
+                    }
+                }
+            )
         }
         VelumPlatformBridge.rulesTableBuilder = { store, navigation, rows in
-            AnyView(MacRulesTableView(store: store, navigation: navigation, rows: rows))
+            AnyView(
+                ZStack {
+                    MacRulesTableView(store: store, navigation: navigation, rows: rows)
+                    if rows.isEmpty {
+                        ContentUnavailableView(
+                            "No Matching Rules",
+                            systemImage: "checklist"
+                        )
+                        .allowsHitTesting(false)
+                    }
+                }
+            )
         }
         VelumPlatformBridge.logsTableBuilder = { store, entries in
             AnyView(MacLogsTableView(store: store, entries: entries))
+        }
+        VelumPlatformBridge.dnsTableBuilder = { entries, onCreateRule in
+            AnyView(
+                ZStack {
+                    MacDnsTableView(entries: entries, onCreateRule: onCreateRule)
+                    if entries.isEmpty {
+                        ContentUnavailableView(
+                            "No Cached DNS Records",
+                            systemImage: "globe"
+                        )
+                        .allowsHitTesting(false)
+                    }
+                }
+            )
         }
         VelumPlatformBridge.rawConfEditorBuilder = { store, navigation in
             AnyView(MacConfTextView(store: store, navigation: navigation))
@@ -34,41 +70,6 @@ public enum MacNativeComponentsRegistrar {
 }
 
 // MARK: - Shared AppKit Table Helpers
-
-/// Pure Swift IP literal classifier avoiding `inet_pton` pointer casts while covering IPv4 and IPv6
-/// targets for rule creation context menus (`V008`).
-private enum HostLiteralClassifier {
-    case domain
-    case ipv4
-    case ipv6
-
-    static func classify(_ rawHost: String) -> HostLiteralClassifier {
-        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        if host.contains(":") {
-            return .ipv6
-        }
-        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
-        if parts.count == 4, parts.allSatisfy({ UInt8($0) != nil }) {
-            return .ipv4
-        }
-        return .domain
-    }
-
-    static func suggestedSuffix(for rawHost: String) -> String {
-        let trimmed = rawHost
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        let labels = trimmed.split(separator: ".")
-        guard labels.count >= 2 else { return trimmed }
-        let last = labels[labels.count - 1].lowercased()
-        let secondLast = labels[labels.count - 2].lowercased()
-        let multiPartSlds: Set<String> = ["co", "com", "net", "org", "gov", "edu", "ac"]
-        if labels.count >= 3, last.count == 2, multiPartSlds.contains(secondLast) {
-            return labels.suffix(3).joined(separator: ".")
-        }
-        return labels.suffix(2).joined(separator: ".")
-    }
-}
 
 @MainActor
 private func policyColor(for policy: String) -> NSColor {
@@ -339,6 +340,9 @@ public struct MacRequestsTableView: NSViewRepresentable {
         private var rawRows: [ConnectionSnapshot] = []
         private var displayedRows: [ConnectionSnapshot] = []
         private var activeSortDescriptors: [NSSortDescriptor] = []
+        private var lastFlowRates: [UInt64: FlowRateSample] = [:]
+        private var lastAppearanceName: NSAppearance.Name? = nil
+        private var hasLoadedOnce: Bool = false
         private var isApplyingProgrammaticSelection = false
         private var contextConnection: ConnectionSnapshot?
 
@@ -361,27 +365,47 @@ public struct MacRequestsTableView: NSViewRepresentable {
         }
 
         func update(rows: [ConnectionSnapshot], selectedFlowId: UInt64?) {
+            let rates = store.displayedFlowRates
+            let nextDisplayed = sortedRows(from: rows, rates: rates)
+            let currentAppearance = tableView?.effectiveAppearance.bestMatch(
+                from: [.darkAqua, .aqua]
+            )
+            let needsReload =
+                !hasLoadedOnce
+                || nextDisplayed != displayedRows
+                || rates != lastFlowRates
+                || currentAppearance != lastAppearanceName
+
             rawRows = rows
-            rebuildSortedRows()
-            reloadPreservingScrollAndSelection(selectedFlowId: selectedFlowId)
+            displayedRows = nextDisplayed
+            lastFlowRates = rates
+            lastAppearanceName = currentAppearance
+            hasLoadedOnce = true
+
+            if needsReload {
+                reloadPreservingScrollAndSelection(selectedFlowId: selectedFlowId)
+            } else {
+                syncSelectionIfNeeded(selectedFlowId: selectedFlowId)
+            }
         }
 
-        private func rebuildSortedRows() {
+        private func sortedRows(
+            from source: [ConnectionSnapshot],
+            rates: [UInt64: FlowRateSample]
+        ) -> [ConnectionSnapshot] {
             guard let descriptor = activeSortDescriptors.first, let key = descriptor.key else {
-                displayedRows = rawRows
-                return
+                return source
             }
             let asc = descriptor.ascending
-            let rates = store.flowRates
-            displayedRows = rawRows.sorted { lhs, rhs in
+            return source.sorted { lhs, rhs in
                 if lhs.flowId == rhs.flowId { return false }
                 let (a, b) = asc ? (lhs, rhs) : (rhs, lhs)
                 switch key {
                 case "flowId":
                     return a.flowId < b.flowId
                 case "client":
-                    let aName = a.processName ?? "System"
-                    let bName = b.processName ?? "System"
+                    let aName = a.clientDisplayName
+                    let bName = b.clientDisplayName
                     let cmp = aName.localizedCaseInsensitiveCompare(bName)
                     return cmp == .orderedSame ? lhs.flowId > rhs.flowId : cmp == .orderedAscending
                 case "target":
@@ -412,6 +436,24 @@ public struct MacRequestsTableView: NSViewRepresentable {
                     return a.flowId < b.flowId
                 }
             }
+        }
+
+        private func syncSelectionIfNeeded(selectedFlowId: UInt64?) {
+            guard let tableView else { return }
+            let currentSelectedFlowId: UInt64? = {
+                let idx = tableView.selectedRow
+                return displayedRows.indices.contains(idx) ? displayedRows[idx].flowId : nil
+            }()
+            guard currentSelectedFlowId != selectedFlowId else { return }
+            isApplyingProgrammaticSelection = true
+            if let selectedFlowId,
+               let idx = displayedRows.firstIndex(where: { $0.flowId == selectedFlowId })
+            {
+                tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+            } else {
+                tableView.deselectAll(nil)
+            }
+            isApplyingProgrammaticSelection = false
         }
 
         private func reloadPreservingScrollAndSelection(selectedFlowId: UInt64?) {
@@ -447,7 +489,9 @@ public struct MacRequestsTableView: NSViewRepresentable {
             sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]
         ) {
             activeSortDescriptors = tableView.sortDescriptors
-            rebuildSortedRows()
+            let rates = store.displayedFlowRates
+            displayedRows = sortedRows(from: rawRows, rates: rates)
+            lastFlowRates = rates
             reloadPreservingScrollAndSelection(selectedFlowId: store.selectedFlowId)
         }
 
@@ -515,7 +559,7 @@ public struct MacRequestsTableView: NSViewRepresentable {
                     font: monoDigit,
                     alignment: .right
                 )
-                let upBps = store.flowRates[conn.flowId]?.txBps ?? 0
+                let upBps = store.displayedFlowRates[conn.flowId]?.txBps ?? 0
                 if upBps > 0 {
                     cell.textField?.stringValue = VelumFormatters.compactRate(upBps)
                     cell.textField?.textColor = .labelColor
@@ -532,7 +576,7 @@ public struct MacRequestsTableView: NSViewRepresentable {
                     font: monoDigit,
                     alignment: .right
                 )
-                let downBps = store.flowRates[conn.flowId]?.rxBps ?? 0
+                let downBps = store.displayedFlowRates[conn.flowId]?.rxBps ?? 0
                 if downBps > 0 {
                     cell.textField?.stringValue = VelumFormatters.compactRate(downBps)
                     cell.textField?.textColor = .labelColor
@@ -596,8 +640,10 @@ public struct MacRequestsTableView: NSViewRepresentable {
                 ])
             }
             if let dot = cell.subviews.first(where: { $0.identifier?.rawValue == "dot" }) {
-                dot.layer?.backgroundColor =
-                    (conn.active ? NSColor.systemGreen : NSColor.tertiaryLabelColor).cgColor
+                tableView.effectiveAppearance.performAsCurrentDrawingAppearance {
+                    dot.layer?.backgroundColor =
+                        (conn.active ? NSColor.systemGreen : NSColor.tertiaryLabelColor).cgColor
+                }
             }
             cell.textField?.stringValue = "\(conn.flowId)"
             cell.textField?.textColor = conn.active ? .labelColor : .secondaryLabelColor
@@ -644,7 +690,7 @@ public struct MacRequestsTableView: NSViewRepresentable {
                 processPath: conn.processPath,
                 pointSize: 16
             )
-            let name = conn.processName ?? "System"
+            let name = conn.clientDisplayName
             cell.textField?.stringValue = name
             cell.textField?.textColor = .labelColor
             if let path = conn.processPath, !path.isEmpty {
@@ -707,7 +753,7 @@ public struct MacRequestsTableView: NSViewRepresentable {
 
             menu.addItem(.separator())
 
-            let clientName = conn.processName ?? "System"
+            let clientName = conn.clientDisplayName
             let filterItem = NSMenuItem(
                 title: "Filter by Client \"\(clientName)\"",
                 action: #selector(filterByClient),
@@ -984,6 +1030,8 @@ public struct MacRulesTableView: NSViewRepresentable {
         private var rawRows: [CompiledRuleTableRow] = []
         private var displayedRows: [CompiledRuleTableRow] = []
         private var activeSortDescriptors: [NSSortDescriptor] = []
+        private var lastAppearanceName: NSAppearance.Name? = nil
+        private var hasLoadedOnce: Bool = false
         private var contextRow: CompiledRuleTableRow?
 
         private let monoRegular = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
@@ -1006,13 +1054,25 @@ public struct MacRulesTableView: NSViewRepresentable {
         }
 
         func update(rows: [CompiledRuleTableRow]) {
+            let nextDisplayed = sortedRows(from: rows)
+            let currentAppearance = tableView?.effectiveAppearance.bestMatch(
+                from: [.darkAqua, .aqua]
+            )
+            let needsReload =
+                !hasLoadedOnce
+                || nextDisplayed != displayedRows
+                || currentAppearance != lastAppearanceName
+            rawRows = rows
+            guard needsReload else { return }
+
             let previousSelectedId: String? = {
                 guard let tableView else { return nil }
                 let idx = tableView.selectedRow
                 return displayedRows.indices.contains(idx) ? displayedRows[idx].id : nil
             }()
-            rawRows = rows
-            rebuildSortedRows()
+            displayedRows = nextDisplayed
+            lastAppearanceName = currentAppearance
+            hasLoadedOnce = true
             guard let tableView else { return }
             let savedOrigin = scrollView?.contentView.bounds.origin
             tableView.reloadData()
@@ -1027,13 +1087,12 @@ public struct MacRulesTableView: NSViewRepresentable {
             }
         }
 
-        private func rebuildSortedRows() {
+        private func sortedRows(from source: [CompiledRuleTableRow]) -> [CompiledRuleTableRow] {
             guard let descriptor = activeSortDescriptors.first, let key = descriptor.key else {
-                displayedRows = rawRows
-                return
+                return source
             }
             let asc = descriptor.ascending
-            displayedRows = rawRows.sorted { lhs, rhs in
+            return source.sorted { lhs, rhs in
                 if lhs.orderNumber == rhs.orderNumber && lhs.id == rhs.id { return false }
                 let (a, b) = asc ? (lhs, rhs) : (rhs, lhs)
                 switch key {
@@ -1072,7 +1131,7 @@ public struct MacRulesTableView: NSViewRepresentable {
                 return displayedRows.indices.contains(idx) ? displayedRows[idx].id : nil
             }()
             activeSortDescriptors = tableView.sortDescriptors
-            rebuildSortedRows()
+            displayedRows = sortedRows(from: rawRows)
             tableView.reloadData()
             if let selectedId,
                let idx = displayedRows.firstIndex(where: { $0.id == selectedId })
@@ -1431,6 +1490,7 @@ public struct MacLogsTableView: NSViewRepresentable {
         weak var scrollView: NSScrollView?
 
         private var displayedEntries: [LogEntry] = []
+        private var lastAppearanceName: NSAppearance.Name? = nil
         private var hasPerformedInitialTail = false
         private var contextEntry: LogEntry?
 
@@ -1444,7 +1504,12 @@ public struct MacLogsTableView: NSViewRepresentable {
 
         func update(entries: [LogEntry]) {
             let chronological = entries.sorted { $0.seq < $1.seq }
-            let changed = chronological != displayedEntries
+            let currentAppearance = tableView?.effectiveAppearance.bestMatch(
+                from: [.darkAqua, .aqua]
+            )
+            let changed =
+                chronological != displayedEntries
+                || currentAppearance != lastAppearanceName
             guard changed || !hasPerformedInitialTail else { return }
 
             let shouldAutoTail: Bool = {
@@ -1462,6 +1527,7 @@ public struct MacLogsTableView: NSViewRepresentable {
             let savedOrigin = scrollView?.contentView.bounds.origin
 
             displayedEntries = chronological
+            lastAppearanceName = currentAppearance
             guard let tableView else { return }
             tableView.reloadData()
 
@@ -1598,6 +1664,423 @@ public struct MacLogsTableView: NSViewRepresentable {
             store.logSubsystemFilter = ""
             store.logLevelFilter = nil
             Task { await store.refreshLogs(reset: true) }
+        }
+    }
+}
+
+// MARK: - 4. High-Density DNS Cache & Fake-IP NSTableView (V011)
+
+/// Pure AppKit `NSTableView` backing `Velum Dashboard -> DNS` with answering server and real
+/// resolved results placed strictly ahead of Fake-IP, multi-line hover tooltips, native context
+/// actions, and dirty-checked 3s refresh stability (`V011`).
+public struct MacDnsTableView: NSViewRepresentable {
+    public let entries: [FakeIpEntry]
+    public let onCreateRule: @MainActor (RuleCreationSeed) -> Void
+
+    public init(
+        entries: [FakeIpEntry],
+        onCreateRule: @escaping @MainActor (RuleCreationSeed) -> Void
+    ) {
+        self.entries = entries
+        self.onCreateRule = onCreateRule
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(onCreateRule: onCreateRule)
+    }
+
+    public func makeNSView(context: Context) -> NSScrollView {
+        let tableView = NSTableView()
+        configureDenseTableView(tableView, rowHeight: 23)
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.dataSource = context.coordinator
+        tableView.delegate = context.coordinator
+
+        let columns: [NSTableColumn] = [
+            makeColumn(id: "domain", title: "Domain", width: 215, minWidth: 140, maxWidth: 440),
+            makeColumn(id: "type", title: "Type", width: 54, minWidth: 46, maxWidth: 72),
+            makeColumn(id: "server", title: "Server", width: 185, minWidth: 120, maxWidth: 340),
+            makeColumn(
+                id: "resolved",
+                title: "Resolved Result",
+                width: 235,
+                minWidth: 150,
+                maxWidth: 520
+            ),
+            makeColumn(id: "fake_ip", title: "Fake-IP", width: 116, minWidth: 96, maxWidth: 150),
+            makeColumn(
+                id: "ttl",
+                title: "TTL",
+                width: 64,
+                minWidth: 50,
+                maxWidth: 90,
+                alignment: .right
+            ),
+        ]
+        for col in columns {
+            tableView.addTableColumn(col)
+        }
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = context.coordinator
+        tableView.menu = menu
+
+        let scrollView = makeBaseScrollView(documentView: tableView)
+        context.coordinator.tableView = tableView
+        context.coordinator.scrollView = scrollView
+        context.coordinator.update(entries: entries)
+        return scrollView
+    }
+
+    public func updateNSView(_ nsView: NSScrollView, context: Context) {
+        context.coordinator.onCreateRule = onCreateRule
+        context.coordinator.update(entries: entries)
+    }
+
+    @MainActor
+    public final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate,
+        NSMenuDelegate
+    {
+        var onCreateRule: @MainActor (RuleCreationSeed) -> Void
+        weak var tableView: NSTableView?
+        weak var scrollView: NSScrollView?
+
+        private var displayedEntries: [FakeIpEntry] = []
+        private var lastAppearanceName: NSAppearance.Name? = nil
+        private var contextEntry: FakeIpEntry?
+
+        private let systemRegular = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        private let monoRegular = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        private let monoSemibold = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .semibold)
+        private let monoDigit = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+
+        init(onCreateRule: @escaping @MainActor (RuleCreationSeed) -> Void) {
+            self.onCreateRule = onCreateRule
+        }
+
+        func update(entries: [FakeIpEntry]) {
+            let currentAppearance = tableView?.effectiveAppearance.bestMatch(
+                from: [.darkAqua, .aqua]
+            )
+            let changed = entries != displayedEntries || currentAppearance != lastAppearanceName
+            guard changed else { return }
+
+            let selectedId: String? = {
+                guard let tableView,
+                      tableView.selectedRow >= 0,
+                      displayedEntries.indices.contains(tableView.selectedRow)
+                else { return nil }
+                return displayedEntries[tableView.selectedRow].id
+            }()
+            let savedOrigin = scrollView?.contentView.bounds.origin
+
+            displayedEntries = entries
+            lastAppearanceName = currentAppearance
+            guard let tableView else { return }
+            tableView.reloadData()
+
+            if let selectedId,
+               let nextIndex = displayedEntries.firstIndex(where: { $0.id == selectedId })
+            {
+                tableView.selectRowIndexes(IndexSet(integer: nextIndex), byExtendingSelection: false)
+            }
+            if let savedOrigin, let clipView = scrollView?.contentView {
+                clipView.scroll(to: savedOrigin)
+                scrollView?.reflectScrolledClipView(clipView)
+            }
+        }
+
+        // MARK: NSTableViewDataSource
+
+        public func numberOfRows(in tableView: NSTableView) -> Int {
+            displayedEntries.count
+        }
+
+        // MARK: NSTableViewDelegate
+
+        public func tableView(
+            _ tableView: NSTableView,
+            viewFor tableColumn: NSTableColumn?,
+            row: Int
+        ) -> NSView? {
+            guard let colId = tableColumn?.identifier, displayedEntries.indices.contains(row) else {
+                return nil
+            }
+            let entry = displayedEntries[row]
+            let tooltip = Self.rowTooltip(for: entry)
+
+            switch colId.rawValue {
+            case "domain":
+                let cell = reusableTextCell(
+                    in: tableView,
+                    id: colId,
+                    font: monoRegular,
+                    lineBreakMode: .byTruncatingMiddle
+                )
+                configureField(
+                    cell,
+                    text: entry.domain,
+                    font: monoRegular,
+                    color: .labelColor,
+                    lineBreakMode: .byTruncatingMiddle,
+                    tooltip: tooltip
+                )
+                return cell
+
+            case "type":
+                let cell = reusableTextCell(in: tableView, id: colId, font: monoSemibold)
+                configureField(
+                    cell,
+                    text: entry.recordType,
+                    font: monoSemibold,
+                    color: Self.recordTypeColor(entry.recordType),
+                    lineBreakMode: .byTruncatingTail,
+                    tooltip: tooltip
+                )
+                return cell
+
+            case "server":
+                let isExplicitServer = !entry.server.isEmpty
+                let display = isExplicitServer
+                    ? entry.server
+                    : (entry.kind == "Fake-IP" ? "Remote Proxy" : entry.source)
+                let color: NSColor = display == "Remote Proxy"
+                    ? .tertiaryLabelColor
+                    : .secondaryLabelColor
+                let font = isExplicitServer ? monoRegular : systemRegular
+                let cell = reusableTextCell(
+                    in: tableView,
+                    id: colId,
+                    font: font,
+                    lineBreakMode: .byTruncatingMiddle
+                )
+                configureField(
+                    cell,
+                    text: display,
+                    font: font,
+                    color: color,
+                    lineBreakMode: .byTruncatingMiddle,
+                    tooltip: tooltip
+                )
+                return cell
+
+            case "resolved":
+                let hasResolved = !(entry.resolvedResult ?? "").isEmpty
+                let display = hasResolved ? (entry.resolvedResult ?? "") : "Resolved on Proxy"
+                let font = hasResolved ? monoRegular : systemRegular
+                let color: NSColor = hasResolved ? .labelColor : .tertiaryLabelColor
+                let cell = reusableTextCell(
+                    in: tableView,
+                    id: colId,
+                    font: font,
+                    lineBreakMode: .byTruncatingTail
+                )
+                configureField(
+                    cell,
+                    text: display,
+                    font: font,
+                    color: color,
+                    lineBreakMode: .byTruncatingTail,
+                    tooltip: tooltip
+                )
+                return cell
+
+            case "fake_ip":
+                let hasFakeIp = !(entry.fakeIp ?? "").isEmpty
+                let display = hasFakeIp ? (entry.fakeIp ?? "") : "--"
+                let color: NSColor = hasFakeIp ? .secondaryLabelColor : .tertiaryLabelColor
+                let cell = reusableTextCell(in: tableView, id: colId, font: monoRegular)
+                configureField(
+                    cell,
+                    text: display,
+                    font: monoRegular,
+                    color: color,
+                    lineBreakMode: .byTruncatingTail,
+                    tooltip: tooltip
+                )
+                return cell
+
+            case "ttl":
+                let cell = reusableTextCell(
+                    in: tableView,
+                    id: colId,
+                    font: monoDigit,
+                    alignment: .right
+                )
+                configureField(
+                    cell,
+                    text: Self.ttlLabel(for: entry),
+                    font: monoDigit,
+                    color: .secondaryLabelColor,
+                    lineBreakMode: .byTruncatingTail,
+                    tooltip: tooltip
+                )
+                return cell
+
+            default:
+                return nil
+            }
+        }
+
+        private func configureField(
+            _ cell: NSTableCellView,
+            text: String,
+            font: NSFont,
+            color: NSColor,
+            lineBreakMode: NSLineBreakMode,
+            tooltip: String
+        ) {
+            if let field = cell.textField {
+                field.stringValue = text
+                field.font = font
+                field.textColor = color
+                field.lineBreakMode = lineBreakMode
+                field.allowsExpansionToolTips = true
+                field.toolTip = tooltip
+            }
+            cell.toolTip = tooltip
+        }
+
+        private static func recordTypeColor(_ recordType: String) -> NSColor {
+            switch recordType.uppercased() {
+            case "A": return .systemBlue
+            case "AAAA": return .systemPurple
+            case "HOST": return .systemTeal
+            default: return .secondaryLabelColor
+            }
+        }
+
+        private static func ttlLabel(for entry: FakeIpEntry) -> String {
+            if let ttl = entry.ttlSecs {
+                return "\(ttl)s"
+            }
+            return entry.kind == "Static [Host]" ? "Static" : "Pool"
+        }
+
+        private static func rowTooltip(for entry: FakeIpEntry) -> String {
+            let serverDisplay = entry.server.isEmpty
+                ? (entry.kind == "Fake-IP" ? "Remote Proxy" : entry.source)
+                : entry.server
+            let serverLine: String = {
+                if !entry.source.isEmpty && entry.source != serverDisplay {
+                    return "Server: \(serverDisplay) (\(entry.source))"
+                }
+                return "Server: \(serverDisplay)"
+            }()
+
+            let resolvedLine: String = {
+                guard let resolved = entry.resolvedResult, !resolved.isEmpty else {
+                    return "Resolved Result: Resolved on Proxy"
+                }
+                let parts = resolved
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if parts.count > 1 {
+                    return "Resolved Result:\n" + parts.map { "  \($0)" }.joined(separator: "\n")
+                }
+                return "Resolved Result: \(resolved)"
+            }()
+
+            let fakeIpDisplay = (entry.fakeIp?.isEmpty == false) ? (entry.fakeIp ?? "--") : "--"
+            return [
+                "Domain: \(entry.domain)",
+                "Type: \(entry.recordType)",
+                serverLine,
+                resolvedLine,
+                "Fake-IP: \(fakeIpDisplay)",
+                "TTL: \(ttlLabel(for: entry))",
+            ].joined(separator: "\n")
+        }
+
+        // MARK: NSMenuDelegate
+
+        public func menuNeedsUpdate(_ menu: NSMenu) {
+            menu.removeAllItems()
+            guard let tableView else { return }
+            let targetRow = tableView.clickedRow >= 0 ? tableView.clickedRow : tableView.selectedRow
+            guard displayedEntries.indices.contains(targetRow) else {
+                contextEntry = nil
+                return
+            }
+            let entry = displayedEntries[targetRow]
+            contextEntry = entry
+
+            let copyDomainItem = NSMenuItem(
+                title: "Copy Domain",
+                action: #selector(copyDomain),
+                keyEquivalent: ""
+            )
+            copyDomainItem.target = self
+            menu.addItem(copyDomainItem)
+
+            let copyResolvedItem = NSMenuItem(
+                title: "Copy Resolved Result",
+                action: #selector(copyResolvedResult),
+                keyEquivalent: ""
+            )
+            copyResolvedItem.target = self
+            copyResolvedItem.isEnabled = !(entry.resolvedResult ?? "").isEmpty
+            menu.addItem(copyResolvedItem)
+
+            let copyFakeIpItem = NSMenuItem(
+                title: "Copy Fake-IP",
+                action: #selector(copyFakeIp),
+                keyEquivalent: ""
+            )
+            copyFakeIpItem.target = self
+            copyFakeIpItem.isEnabled = !(entry.fakeIp ?? "").isEmpty
+            menu.addItem(copyFakeIpItem)
+
+            let copyServerItem = NSMenuItem(
+                title: "Copy DNS Server",
+                action: #selector(copyDnsServer),
+                keyEquivalent: ""
+            )
+            copyServerItem.target = self
+            copyServerItem.isEnabled = !entry.server.isEmpty
+            menu.addItem(copyServerItem)
+
+            menu.addItem(.separator())
+
+            let newRuleItem = NSMenuItem(
+                title: "New Rule...",
+                action: #selector(createRuleForDomain),
+                keyEquivalent: ""
+            )
+            newRuleItem.target = self
+            menu.addItem(newRuleItem)
+        }
+
+        @objc private func copyDomain() {
+            guard let entry = contextEntry else { return }
+            VelumClipboard.copy(entry.domain)
+        }
+
+        @objc private func copyResolvedResult() {
+            guard let resolved = contextEntry?.resolvedResult, !resolved.isEmpty else { return }
+            VelumClipboard.copy(resolved)
+        }
+
+        @objc private func copyFakeIp() {
+            guard let fakeIp = contextEntry?.fakeIp, !fakeIp.isEmpty else { return }
+            VelumClipboard.copy(fakeIp)
+        }
+
+        @objc private func copyDnsServer() {
+            guard let server = contextEntry?.server, !server.isEmpty else { return }
+            VelumClipboard.copy(server)
+        }
+
+        @objc private func createRuleForDomain() {
+            guard let entry = contextEntry else { return }
+            onCreateRule(
+                HostLiteralClassifier.suggestedDomainRuleSeed(
+                    host: entry.domain,
+                    suggestedPolicy: "DIRECT"
+                )
+            )
         }
     }
 }

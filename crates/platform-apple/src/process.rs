@@ -439,7 +439,7 @@ mod pcblist {
     /// XNU `INP_IPV6` bit in `xinpcb_n.inp_vflag`.
     const INP_IPV6: u8 = 0x02;
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum MatchQuality {
         None,
         Wildcard,
@@ -552,18 +552,21 @@ mod pcblist {
             return MatchQuality::None;
         }
 
+        // Check `INP_IPV4` before `INP_IPV6`: XNU marks dual-stack IPv6 sockets connected to an
+        // IPv4 peer with `vflag = INP_IPV4 | INP_IPV6` (`0x03`) and writes the IPv4 address at
+        // offsets `60..64` / `76..80` rather than a full IPv4-mapped IPv6 address.
         let vflag = rec[44];
-        let (foreign_ip, local_ip) = if (vflag & INP_IPV6) != 0 {
+        let (foreign_ip, local_ip) = if (vflag & INP_IPV4) != 0 {
+            let f4 = Ipv4Addr::new(rec[60], rec[61], rec[62], rec[63]);
+            let l4 = Ipv4Addr::new(rec[76], rec[77], rec[78], rec[79]);
+            (IpAddr::V4(f4), IpAddr::V4(l4))
+        } else if (vflag & INP_IPV6) != 0 {
             let f6 = read_ipv6(&rec[48..64]);
             let l6 = read_ipv6(&rec[64..80]);
             (
                 canonicalize_ip(IpAddr::V6(f6)),
                 canonicalize_ip(IpAddr::V6(l6)),
             )
-        } else if (vflag & INP_IPV4) != 0 {
-            let f4 = Ipv4Addr::new(rec[60], rec[61], rec[62], rec[63]);
-            let l4 = Ipv4Addr::new(rec[76], rec[77], rec[78], rec[79]);
-            (IpAddr::V4(f4), IpAddr::V4(l4))
         } else {
             return MatchQuality::None;
         };
@@ -614,5 +617,34 @@ mod pcblist {
 
     const fn align8(n: usize) -> usize {
         (n.saturating_add(7)) & !7
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn match_xinpcb_n_handles_dual_stack_ipv4_socket() {
+            let mut rec = [0u8; XINPCB_N_MIN_LEN];
+            // Foreign port 6152, local port 54321 (network byte order).
+            rec[16..18].copy_from_slice(&6152u16.to_be_bytes());
+            rec[18..20].copy_from_slice(&54321u16.to_be_bytes());
+            // Dual-stack socket: both `INP_IPV4` (0x01) and `INP_IPV6` (0x02) set.
+            rec[44] = INP_IPV4 | INP_IPV6;
+            // XNU stores IPv4 addresses at offsets `60..64` (foreign) and `76..80` (local)
+            // without requiring `::ffff:` prefix bytes in `58..60` / `74..76`.
+            rec[60..64].copy_from_slice(&[127, 0, 0, 1]);
+            rec[76..80].copy_from_slice(&[127, 0, 0, 1]);
+
+            let quality = match_xinpcb_n(
+                &rec,
+                TransportProtocol::Tcp,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                54321,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                6152,
+            );
+            assert_eq!(quality, MatchQuality::Exact);
+        }
     }
 }

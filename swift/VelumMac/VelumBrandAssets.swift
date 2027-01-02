@@ -10,93 +10,127 @@ public enum VelumBrandAssets {
     private static let trayPointSize = NSSize(width: 18, height: 18)
 
     private static let trayDark1xBase64 = """
-        iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdp
-        AAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAEqADAAQAAAABAAAAEgAAAACaqbJVAAAB1ElE
-        QVQ4EbXSS4jNURwH8Hu9Y4GEMDbYICGPhaYsJBvsFEkWasrCgpSwnaEmrIRsTCmlGRtZoMjbJHvD5NGw0swo8kjq
-        +nz/7p2u+t+N8qvP/3f+55z/+Z9XpfK/olarzecqI7xngGEG2dPqv+OaG3Tc6n2Iz1yol7/K97hIpz63mKRcHhrX
-        8IvDNEfqGtGr8JBr5aOo1fiULhrRp9BPN7cblXIPWeqG5sGKpamcq3Ixy+uNd+QHfOIdE3jJTfZyiYOMRWOPNqt5
-        zrZ6ywt5TsrVavWcNMo3HpGosaIo1R/VZDPqkPLBeDKTARbwgS+8ZR/z6jLoqJ8slItozCgvl/9UVZ7Ja+nlECfZ
-        TTdX+MET8oOxaB6oUZnjnsgwXf6aZR0je3KDdbxitpWclYvIJpZF7lA2dbrO6w12X97lvYc3LOII7eqva99eNiPt
-        lfMsI+2ndZ4iH/DBRnkyj9lBO5soOib/FT7IqWRJ3+lnJ20GXC1n8KPkZPv0nSYX9yO5LHKigyxlFae4ywwS+2kr
-        Sh6tlpb2TDv3ahYrycaeIZETfG02I8WbR9lAHZaQi5d9+Ehmlln8ZAul0biQ+WAmOcUh8lGrWKIhF3Iqx83qRKuO
-        /1T/G12Y7au3h90jAAAAAElFTkSuQmCC
+        iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAAABGdBTUEAALGPC/xhBQAAACBjSFJNAAB6JgAAgIQA
+        APoAAACA6AAAdTAAAOpgAAA6mAAAF3CculE8AAAARGVYSWZNTQAqAAAACAABh2kABAAAAAEAAAAaAAAAAAADoAEA
+        AwAAAAEAAQAAoAIABAAAAAEAAAASoAMABAAAAAEAAAASAAAAAJqpslUAAAHJaVRYdFhNTDpjb20uYWRvYmUueG1w
+        AAAAAAA8eDp4bXBtZXRhIHhtbG5zOng9ImFkb2JlOm5zOm1ldGEvIiB4OnhtcHRrPSJYTVAgQ29yZSA2LjAuMCI+
+        CiAgIDxyZGY6UkRGIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5z
+        IyI+CiAgICAgIDxyZGY6RGVzY3JpcHRpb24gcmRmOmFib3V0PSIiCiAgICAgICAgICAgIHhtbG5zOmV4aWY9Imh0
+        dHA6Ly9ucy5hZG9iZS5jb20vZXhpZi8xLjAvIj4KICAgICAgICAgPGV4aWY6Q29sb3JTcGFjZT4xPC9leGlmOkNv
+        bG9yU3BhY2U+CiAgICAgICAgIDxleGlmOlBpeGVsWERpbWVuc2lvbj4xODwvZXhpZjpQaXhlbFhEaW1lbnNpb24+
+        CiAgICAgICAgIDxleGlmOlBpeGVsWURpbWVuc2lvbj4xODwvZXhpZjpQaXhlbFlEaW1lbnNpb24+CiAgICAgIDwv
+        cmRmOkRlc2NyaXB0aW9uPgogICA8L3JkZjpSREY+CjwveDp4bXBtZXRhPgr2zstcAAAB0klEQVQ4EbXUSyhEURzH
+        8TvyipQIhRQ2IklCSSwkK2UjLGSvKFFib6NYCSlRSsnYYCFF8sgUe+MVeaRkWMgzGt/fdA/mGln518f/3HPO/M89
+        59xY1n+H3+9vxiFu4MU5fJhBqnP9cGcHkyLpW0AOhlCKTPiwhmScMa/O5XIt0g4dTJjDBmZh4s007NxFVl9RyCoM
+        lEFbmYSJZRr98MBtOsl92DaFwkzDzh3kCbRgCfvQ9k9xh3WsQJGHbIql6MFZKJ8+vwaITTzilrMYVgeh89kLtCyr
+        lryLaj279McE1c9pJyAGV7Zxsg47Dum4hC6iAu9oZaEx563dM+BFOaaxg3Zo9WfU28+rZBWaQiA+t8bb6KqTcIBi
+        6Gp1Zr2seEvuww0i8ICgCLwRRebp1aRu6KA7kYUmipwwXkI7F2kYhc4qKMwbVdGr7ejVtxBFgUpyG0WiyQPQXBUb
+        wY8IFOJHsYy4oRvpQRgFCsk63EZ48ATdoLlVHr/i+2Fr1Qt7qIFcAxXpwgv0TWmLIcNszWIlHzOO0W/PHCTrAgqQ
+        CN2cth8yvr+Rc4Le6BXx0Pd2LWx5k5yFoPj8IJnQy4iu+BExOMJvof8QGXjDHbv5cYu//fDP/g918uZ+dUp/IgAA
+        AABJRU5ErkJggg==
         """
 
     private static let trayDark2xBase64 = """
-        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
-        TAW3B0rpAAAAAElFTkSuQmCC
+        iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAABGdBTUEAALGPC/xhBQAAACBjSFJNAAB6JgAAgIQA
+        APoAAACA6AAAdTAAAOpgAAA6mAAAF3CculE8AAAARGVYSWZNTQAqAAAACAABh2kABAAAAAEAAAAaAAAAAAADoAEA
+        AwAAAAEAAQAAoAIABAAAAAEAAAAkoAMABAAAAAEAAAAkAAAAACoO4/wAAAHJaVRYdFhNTDpjb20uYWRvYmUueG1w
+        AAAAAAA8eDp4bXBtZXRhIHhtbG5zOng9ImFkb2JlOm5zOm1ldGEvIiB4OnhtcHRrPSJYTVAgQ29yZSA2LjAuMCI+
+        CiAgIDxyZGY6UkRGIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5z
+        IyI+CiAgICAgIDxyZGY6RGVzY3JpcHRpb24gcmRmOmFib3V0PSIiCiAgICAgICAgICAgIHhtbG5zOmV4aWY9Imh0
+        dHA6Ly9ucy5hZG9iZS5jb20vZXhpZi8xLjAvIj4KICAgICAgICAgPGV4aWY6Q29sb3JTcGFjZT4xPC9leGlmOkNv
+        bG9yU3BhY2U+CiAgICAgICAgIDxleGlmOlBpeGVsWERpbWVuc2lvbj4zNjwvZXhpZjpQaXhlbFhEaW1lbnNpb24+
+        CiAgICAgICAgIDxleGlmOlBpeGVsWURpbWVuc2lvbj4zNjwvZXhpZjpQaXhlbFlEaW1lbnNpb24+CiAgICAgIDwv
+        cmRmOkRlc2NyaXB0aW9uPgogICA8L3JkZjpSREY+CjwveDp4bXBtZXRhPgp5RB5TAAAE0UlEQVRYCe2Xa4hVVRTH
+        7x018ZEpY0ZoooGV+EFKzDIx0B6C5Astg0SdKEixArM08vEhERTzFQyRlaOQ4CvfGX1IRy2NksgPpmAzhpqa1mg+
+        KNTr77/vWrc9lzMz947OB6EFv7Mee++11zn77H3PTaX+lyZ6AplMZhishT8gSRRX+/BiSkgX01l9mWAQagXcB5Jz
+        8DUckGPSB61+d5t/HF2WTqfV79YJxWwDlz0Y/aEVDILRxhjzW6L7wm5w+eqWVEO29qACJOdgIKiQVfAvJIniam8H
+        6n8KJPuh/U0VRoJdyoTsUyL0h8Er/PKRjfOntafRBTHnXJv3Z3QprDM/VhfMec/06bjR7M1oPemfzJ9fdFEMvN8G
+        S3WH1ZHv5g8YKvIADLDgTNPfmna1AUN5rlvgwfyiSvIDef4U86UHwNiofaHZO9B9YS88AYfhIVjNruqPjmUkzmCY
+        ZME34sYGbe7iMlxSR/RJuyup2TBJBjIyqzL3ovVElsERWA46qyTlWRWuZy1fDd6VBovwDnTWlpZ8AuOClb3owGsO
+        h+AELIHfQbH5MAQkvWEhVMJ0iGUijhepp5qT+pZsiPX6Bv18bkQqNQ97FGhZlsBr8AHLcxXexu4GuvNj8ChcgHwZ
+        TaDSgs/mNyb63MFK3ZIaUVWyTdqi9UT+BC2PpI0nwdZu/BxKQP3Gwg7QErlUW175K31svZqOOtQk8cGnCUKh6LfU
+        iEyAx0FF+DI/jN0VJI+AilRR8XvoeYsuaCuJ8uVTAjqxtcP0BPU+LQBt690WW4yt3zC1S/R++Rkkf4suSMEF1bVk
+        2j1n4DubzF/Yu4j1gs4W144rA99pw7G9oGrrQ6jwgnzJ/Af1GoPfsURTsVuC7yg/r9QchLbO0AY+Bn8XG1cQ45+G
+        GiUy0dPq4pNJ479gbWviuLXpZt6EdqBT+UuLe0FV5tPUwBOiQ4V6mcxCdwRNPtmSyNcLLFmkWCzE+oWWTKYP+lWz
+        h6kPduEF0bk17LQEK9AdQDtF74JExQ0FbXfJi3EhbhM/ChutAP3I/gYtzC+qoHIGSqbb4G7Yf8EvoG08AyTfwwNe
+        QKyJL1UHRMeAll3yuvfBLqqgMJrLRXgJDoLvpJnYkvIoeQv8uXCnYugnQfJuVmU2of+BkmhMUQVpsHZENbiUYjxm
+        zmfoOPn7+Drc2lpBx7G3gwqRvgJh6RpVUDSoC4kkYfeg/StvRNRH75vkFStmfPAy4RdfZ9Q882f4GOuX9IRWxX0S
+        bZKtt4SDTbs6gqEPd+2e8FliE2l515utba53SNIqngC/0QVpy0ouZVWtqw5ILUuFFdDMWsPHGPZ58ILuKLag3DsR
+        D+Qz4kd8PcrWcRz7V9AYnSvLQVKWVam9Kgx7F5y32FTTBavEgmx0WpripI9Z7G+0/xP9gvn1WRt+Fqx9O/o5qDTf
+        +5qbUyF3zouM+gqKuv1nUt9mvKFQCvplnwOS67Qprg87f7L91JAg8U3Uam5ey2vY0e7Su1IDz4Am16RHYZG16Sk+
+        BUEs5m7uQ84D+brQgvyOepBA/y6SZGBSsI5YnUuWWBB3NYVEPZUMW9/J98hGKqAqWNmLCs1P7sV73H2N6AovQyfL
+        q1hP7Gks9wI5Pkh2TugQJ8nFm9KgoMRamnLO2zP3DcxITY8f/HdKAAAAAElFTkSuQmCC
         """
 
     private static let trayLight1xBase64 = """
-        iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdp
-        AAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAEqADAAQAAAABAAAAEgAAAACaqbJVAAABs0lE
-        QVQ4EbXTSSjEUQDH8bEXKcpSlkRyoHBASinhhpRcZLsoLpKTpBS54CJykBwcOXAxB3tDiKPlYF9yIFtZo8H3N/3/
-        09D8b/zqM+/93/vPm7eNzfaPiWXsSdzgFLu4wiHq4DW+v1rLeD7BHUZwiVesGM+dlHMIgmVy6PlAK748vHvUJ6gv
-        YQqW2aCnC+YgWt46ejELJ9Q3Di01H+6YS4uhJRGZRs8ipZbzgHP4YR921GAMLXDHHKiYlk2UGj07lNHwwRBu8QzN
-        UNHAaa6a8aEXlSYMIAAO7CEOms0jLlALnai84B5650caeRqF9qAfW6hCMCKwikpovzTIAvRj7phLczdQeYKOV7/Y
-        Dd2nDug0Z5AFDRKJYbjib5SaiWf0Qj1CkY1lVEOzPkYS2pCLaZR7mxHtrsuYSqlN1VIDoX0sMOprlBXIQyFsVgN9
-        0qfb/QadpvYrHhnQAbVjG3Zo1jZzaar/jr5wgBTofvVhHtp8pRkJrhofVjNSv6ZdgiikQ9djEIqWe4RrPSjeBmqg
-        3QHtg17UQYTBiSJ4jXkh9d8Jhy7kGT5glWQ6nhECXYse/F2+AcUqZY05DmSuAAAAAElFTkSuQmCC
+        iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAAABGdBTUEAALGPC/xhBQAAACBjSFJNAAB6JgAAgIQA
+        APoAAACA6AAAdTAAAOpgAAA6mAAAF3CculE8AAAARGVYSWZNTQAqAAAACAABh2kABAAAAAEAAAAaAAAAAAADoAEA
+        AwAAAAEAAQAAoAIABAAAAAEAAAASoAMABAAAAAEAAAASAAAAAJqpslUAAAHJaVRYdFhNTDpjb20uYWRvYmUueG1w
+        AAAAAAA8eDp4bXBtZXRhIHhtbG5zOng9ImFkb2JlOm5zOm1ldGEvIiB4OnhtcHRrPSJYTVAgQ29yZSA2LjAuMCI+
+        CiAgIDxyZGY6UkRGIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5z
+        IyI+CiAgICAgIDxyZGY6RGVzY3JpcHRpb24gcmRmOmFib3V0PSIiCiAgICAgICAgICAgIHhtbG5zOmV4aWY9Imh0
+        dHA6Ly9ucy5hZG9iZS5jb20vZXhpZi8xLjAvIj4KICAgICAgICAgPGV4aWY6Q29sb3JTcGFjZT4xPC9leGlmOkNv
+        bG9yU3BhY2U+CiAgICAgICAgIDxleGlmOlBpeGVsWERpbWVuc2lvbj4xODwvZXhpZjpQaXhlbFhEaW1lbnNpb24+
+        CiAgICAgICAgIDxleGlmOlBpeGVsWURpbWVuc2lvbj4xODwvZXhpZjpQaXhlbFlEaW1lbnNpb24+CiAgICAgIDwv
+        cmRmOkRlc2NyaXB0aW9uPgogICA8L3JkZjpSREY+CjwveDp4bXBtZXRhPgr2zstcAAABtklEQVQ4Eb3US4hPURwH
+        8PEuj0KJPEMSFiyYklJCVorsPLK28i5hhdVkIyIW0iwsKGwMWRAKsZJHeYZYeEtmkmnw+XJv3Tvzn5386jO/c849
+        c+49v3P6NzX9h1jvHU95ywNe8IHTjKMW/Wq9v51B0kVWcpQuhvKZM/ThBHd5RK9x1pMrnOJX4UelnbEtdNJMw1ho
+        NFtpJf+Qr7lECzfJtsrF92jf4k/0LRtF3iQfZx1tPCbbf8UXrnOZxBwmMzad7gvNMlbWLV/QzkcOkdqM5j6J5dxm
+        aTp5WI3XOiMYzJtCqzyBYUwkc2aSMqROGznS359qfNXJScznJHfIxBV0FHmzfJUslJekZrWtHdYfxUPmcp6czm5y
+        f/aSK5Dr8Y1alF90zuh7drCWrUwp2s/kecxgPHnhGMqofdFiowtYxQ0GsogNRXu/nENIbY7RI8pTSyHbuMdOcgiz
+        SZFXk9P5zid+0iPKreVBCy+LGWvkZSRvp4MnNNMwqgu9MyP1uMA2DnKAkTxnOtNoGNWFuk9YYqCL4aSgeVEO5BpT
+        qUVqUcYujX20M4T8hPQWAzyYRCe5Ernx/yZ+AzYuZxCb0vdSAAAAAElFTkSuQmCC
         """
 
     private static let trayLight2xBase64 = """
-        iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdp
-        AAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAJKADAAQAAAABAAAAJAAAAAAqDuP8AAAEg0lE
-        QVRYCe2WaaiVVRSGr2kWIQnNI96KjAYqKTCzssgiG9SipD8VQZZJEQqmSRD5o0AqkmaLbCBLc0hLEpssArVowH4U
-        lKTk1KBZRGTz89hasP34Oufccy9C0AvPXXvtYZ21x+92dPyvnl2BUYSbB9/CXzVYPx9GQ1vq1eKoEfR7DA6P/pux
-        b8IH4WsGwXA4SAetg7Hwmk5PainBcjVM4hTYA86FMQX6fcF2++WYlyn3iPYlyvtg4PUwFA6AZ2E75A+W1vrZcCCc
-        AZvA9pVgvG7pPUYb7NWIMjP8MoFG5Ydi3NsxbkX4bZn7iyD9Kb8SfpmAZ0R/ctitNX1epM6VyclNp9xlHccIf+hn
-        GACLw89k3gl/athhWLd2IeQPZ1/tC9AJv4L+sfCv6l3TMo26U8Eb4uCJUKoTZyB4TnaH78HV8YbNgbPhLjgT1Amw
-        Gtz6kbAbLIGW9Rs9v4ne5TY8Qp0z9C3yCfgC3NpVcCjYdnHYm7G3R9n6jLeFsvFbllfXADPAFbKcTKHsAb0XToz6
-        C7D3QR/wJj4Aa8BkXb2NkOOvoWy7/jlQK5ev1PnhvIW9omyI8jbsYPBA/wRunVv6O9wD4+BBOAoug+mQupLC8nCc
-        SEvyADoDVc7uB3zPgA/h1+CKzIZPIOVjaWJed98ft6kfGE82gLLsWWtJmVDeCAd/BcvgYzgZrOsEPxWWh8DTcDpc
-        DdbdFPYZbDmxjNtyQs9HoJfCGvwj8NxYVl+CZ0y9AQvgbvgU1CL4Dh4Hx5Rk3C4nRJwdS2wwE7oULF8EV4HfKnUI
-        HA/7gO1TQS2HzZA307a2tixXiPE7JaRv0JmwFxwMVeU2eWD7woToMAnrVXe851Db7RUiRodf/T+hP4yHWVCVnwp/
-        sHpDnYD9bRNv6HnQVN4cB6g8jG6ZugRsuwEGRfk0bCnfnhlgv6fA75gaCya5P9wJtstz0FCNEvKqr4VNEcHD/HmU
-        qyZvm4d7BHi2TGAlHAGeObffOs9jP6hVo4QccCMYZDgMjrIvdZ0GUrkK7H8ruKqu9jY4EpSPqu0mV6tmCbklv8Ai
-        MNBtYfND6oGfBq5m6mEK9nWV1LvwGfiS+3jaJrVyT7NxY5TzDOUAt8p/TRbDfPDmrAVlQt4oz0mpR3GM6yPqdnk5
-        9NfDE7AdalWX0IeVnpPxDXYHOMPDwvfcqHFg+546Ic+RdSvCnxW+37yGKhPaQE+DVBPaO+qdre3KVVu9o/TPH6/1
-        dXAS+L2zX+J/FH/AEmiquoSqW2YQg5vQjzpoGFjXWwc9CQvBrc1E0m6JuqHYpqpLqLpCE4licD8Zc6KcP3Y9vjoL
-        /PJbvy5s9tHOhVpV/x+q7VSpHB3+69gxUC69h9WVc2Kuln1zFb0kvSATo9hcdStU3bIM6DnxY6s8E9avCWv5QlB5
-        hrxRyqRd2Vr1qdQ6g6q8ys46lW+Ogf1h2y6HCeCK+0b5FJiwbY5vW3UrlCvSXdvlFbqFaRwTU3G2+WH0WXf/29UA
-        Bl4L+4Fx3YWjYTz4iu+kcotcgV2t8vd39W//R3/vb81su70jb+upAAAAAElFTkSuQmCC
+        iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAABGdBTUEAALGPC/xhBQAAACBjSFJNAAB6JgAAgIQA
+        APoAAACA6AAAdTAAAOpgAAA6mAAAF3CculE8AAAARGVYSWZNTQAqAAAACAABh2kABAAAAAEAAAAaAAAAAAADoAEA
+        AwAAAAEAAQAAoAIABAAAAAEAAAAkoAMABAAAAAEAAAAkAAAAACoO4/wAAAHJaVRYdFhNTDpjb20uYWRvYmUueG1w
+        AAAAAAA8eDp4bXBtZXRhIHhtbG5zOng9ImFkb2JlOm5zOm1ldGEvIiB4OnhtcHRrPSJYTVAgQ29yZSA2LjAuMCI+
+        CiAgIDxyZGY6UkRGIHhtbG5zOnJkZj0iaHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5z
+        IyI+CiAgICAgIDxyZGY6RGVzY3JpcHRpb24gcmRmOmFib3V0PSIiCiAgICAgICAgICAgIHhtbG5zOmV4aWY9Imh0
+        dHA6Ly9ucy5hZG9iZS5jb20vZXhpZi8xLjAvIj4KICAgICAgICAgPGV4aWY6Q29sb3JTcGFjZT4xPC9leGlmOkNv
+        bG9yU3BhY2U+CiAgICAgICAgIDxleGlmOlBpeGVsWERpbWVuc2lvbj4zNjwvZXhpZjpQaXhlbFhEaW1lbnNpb24+
+        CiAgICAgICAgIDxleGlmOlBpeGVsWURpbWVuc2lvbj4zNjwvZXhpZjpQaXhlbFlEaW1lbnNpb24+CiAgICAgIDwv
+        cmRmOkRlc2NyaXB0aW9uPgogICA8L3JkZjpSREY+CjwveDp4bXBtZXRhPgp5RB5TAAAEi0lEQVRYCe2WaYiVZRTH
+        tVIjIqE9C7Qio4VKiswspUXRSjIh60v1JbehCIWyJIj6UCBt0q7RtOCUlmuJEVYalVpQUR8SSnJwbdEsIrL99xvP
+        mZ473pm5d5r5EPSH3z3POc/znve8z/K+t1ev/9VzMzCe1IvgW/irCsZfgSuhZvWueeQ/A0fRnAcDI7QDuwo+Dl9z
+        NlwMR+ugzTAFVup0p14lWc7GW7S9cV+4BCYW6PcD+x2X17xOu1t0GFnWgYm3wwVwFDTBHsgbltb4C3AkDIctYP+H
+        YL5/pbVcbbI1keWx8MsCOmrPjetcMsd9EH6XzOwiiU/2cvhlAbsiNjNsc5UxrxHrD/lwD9OuW6dwhTf+FQbBS1AW
+        kk+7hLhLMTL6Z4V9J2xesxx/IPwc8VOxFdqvwtvXuTlCDdiL4JpiyL3RXoE9B94D98oGOB3cXyOg1DicsTAtgpm/
+        HNNh+zd6d8aIb7D5pHfSNpn+FWGPxa4Hl+JLeAp8BznmibC2XV5lPvPXLGfEBI/ADdHW3wZ9wJtuBPs9QQfAgzAG
+        HHcGPABr4HYwlkyiPSd8XxGt6mjJTKxWw7U2QrOxE+BEeBSmwv3wO8yAwfATNMNQ2A1tdTWBtyM4um1ne/4COnwi
+        tRXy6Q6m7XT7PvL4W0g/SH1Gowmcsa/BF+ZK+AEyxzbaSt+DUpOyIE9Ymej58G8Kez32fHgOhkVsCHZQtM/CfgJv
+        wOaImS/z1l3Q0iJJFjaP2HewDNTncB8shjdBuUe+amntfSD3k9+7zJF5X4wxnZqcIQeWS+aJ2QGrQc0Cb3IonAYD
+        QPkNuw4uB/uvgizIfMp43QW5/l7oEb0V1HToC2PAPpevrY4hcBDMBceoLhc0ios9KSaSRvAGpTwp9vkpaSvHN0B/
+        +BPyK9+lguaTwBvJ3XAEePNJoPyePQv2u0/6QKnzcOwbAlOiPQ6rsqDylDXt7dr31+PsupvMaXZPHA/rwJh7ZSy4
+        mfU9XdX0BUE3t9oOm8BXgKqroFxrX27qBNgNJvFpbwMLWQ+DoZp8UztmKFwa7WnYVF0FmUh86U2ADfAuKGfHvsd1
+        Qj71PeDGVReCY+4Iuwz7C5RLWldBe7j4adgCJnYzumzDwn8SW8r95cnLgjbR9kQuguXgX4xcOpotqlbQ/Oxsz/qN
+        sqDGGLA2fPdP6kAajpkaAfeT/nHgDN8V/kxsqY9wHFdu6k4LMsEK+AP8Epsg8Tt1JtwIvhZSn9LI2XBszuohOSBs
+        FrQ1fMfWVNBwBjp4Z9gsSOtSLIFnQO0PxkfqoB8hC2oJFD+5ZHUXZI6FUBZiuzlifuFHgJoM5bgF+H5CjM2AUp3O
+        UEf/h/ImvcmYa+7Tjwdnxal2Jtz8KZd6IqyKgGO7TT5p3ixPnntIXQZZ8MZou+eUH9Pys9MSjJ9Ol8x3ST3yiDsr
+        38No8OSdC+6Jh8C+XWBfzr6xlNe3lSvQqnoL8u39fuvVlQ1fjF2RM92q9gpqYMRJYPXT4XBQjeDG7qoGcOFk8ANt
+        XnUy3AJzdCqmy0CoouoM9rBtr5Yevu1/Lf3fq5qjciyGbDAAAAAASUVORK5CYII=
         """
 
-    /// Multi-representation 18x18 pt white-ink archway tray icon for dark menu bars and Dark mode.
-    public static var trayDarkImage: NSImage {
-        makeTrayImage(
-            oneXBase64: trayDark1xBase64,
-            twoXBase64: trayDark2xBase64
-        )
+    private final class ImmutableImageBox: @unchecked Sendable {
+        let image: NSImage
+        init(_ image: NSImage) { self.image = image }
     }
 
+    private static let trayDarkBox = ImmutableImageBox(
+        makeTrayImage(oneXBase64: trayDark1xBase64, twoXBase64: trayDark2xBase64)
+    )
+
+    private static let trayLightBox = ImmutableImageBox(
+        makeTrayImage(oneXBase64: trayLight1xBase64, twoXBase64: trayLight2xBase64)
+    )
+
+    /// Multi-representation 18x18 pt white-ink archway tray icon for dark menu bars and Dark mode.
+    public static var trayDarkImage: NSImage { trayDarkBox.image }
+
     /// Multi-representation 18x18 pt black-ink shaded archway tray icon for light menu bars.
-    public static var trayLightImage: NSImage {
-        makeTrayImage(
-            oneXBase64: trayLight1xBase64,
-            twoXBase64: trayLight2xBase64
-        )
-    }
+    public static var trayLightImage: NSImage { trayLightBox.image }
 
     /// Resolves whether the tray icon should render the white-ink dark artwork. When AppKit passes
     /// a live `NSAppearance` inside a drawing handler, matching it keeps the icon legible against

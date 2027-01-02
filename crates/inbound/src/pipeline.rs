@@ -2,6 +2,7 @@
 //! TCP/QUIC sniffing, two-phase rule evaluation, `block-quic` / UDP fallback enforcement, dial
 //! orchestration, and cancellable bidirectional relaying (V001).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
@@ -38,6 +39,10 @@ const TCP_RELAY_LARGE_BUF_BYTES: usize = 64 * 1024;
 /// Cumulative bytes transferred on a half-duplex direction before a full stack read promotes that
 /// direction to [`TCP_RELAY_LARGE_BUF_BYTES`] (`8 KiB`, V001).
 const TCP_RELAY_PROMOTE_THRESHOLD_BYTES: usize = 8 * 1024;
+
+/// Per-read idle timeout applied to the surviving half of a TCP relay after the opposite direction
+/// has closed cleanly, preventing unresponsive `CLOSE_WAIT` peers from pinning active flows (V001).
+pub(crate) const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum host entries retained inside [`AdaptiveQuicDetector`].
 const ADAPTIVE_QUIC_MAX_ENTRIES: usize = 1024;
@@ -195,7 +200,8 @@ pub(crate) const fn step_adaptive_quic_tcp(
 #[derive(Debug, Default)]
 struct AdaptiveQuicTable {
     epoch: Option<Instant>,
-    entries: HashMap<String, AdaptiveQuicPhase>,
+    domain_entries: HashMap<String, AdaptiveQuicPhase>,
+    ip_entries: HashMap<IpAddr, AdaptiveQuicPhase>,
 }
 
 impl AdaptiveQuicTable {
@@ -204,21 +210,135 @@ impl AdaptiveQuicTable {
         u64::try_from(now.saturating_duration_since(epoch).as_nanos()).unwrap_or(u64::MAX)
     }
 
-    fn enforce_cap(&mut self, key: &str, now_ns: u64) {
-        if self.entries.contains_key(key) || self.entries.len() < ADAPTIVE_QUIC_MAX_ENTRIES {
+    fn total_len(&self) -> usize {
+        self.domain_entries.len() + self.ip_entries.len()
+    }
+
+    fn enforce_cap(&mut self, now_ns: u64) {
+        if self.total_len() < ADAPTIVE_QUIC_MAX_ENTRIES {
             return;
         }
-        self.entries
+        self.domain_entries
             .retain(|_, st| now_ns.saturating_sub(st.last_activity_ns()) < ADAPTIVE_QUIC_TTL_NS);
-        if self.entries.len() >= ADAPTIVE_QUIC_MAX_ENTRIES
-            && let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, st)| st.last_activity_ns())
-                .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&oldest_key);
+        self.ip_entries
+            .retain(|_, st| now_ns.saturating_sub(st.last_activity_ns()) < ADAPTIVE_QUIC_TTL_NS);
+        if self.total_len() < ADAPTIVE_QUIC_MAX_ENTRIES {
+            return;
         }
+        let oldest_domain = self
+            .domain_entries
+            .iter()
+            .min_by_key(|(_, st)| st.last_activity_ns())
+            .map(|(k, st)| (k.clone(), st.last_activity_ns()));
+        let oldest_ip = self
+            .ip_entries
+            .iter()
+            .min_by_key(|(_, st)| st.last_activity_ns())
+            .map(|(&k, st)| (k, st.last_activity_ns()));
+        match (oldest_domain, oldest_ip) {
+            (Some((dk, dt)), Some((ik, it))) => {
+                if dt <= it {
+                    self.domain_entries.remove(&dk);
+                } else {
+                    self.ip_entries.remove(&ik);
+                }
+            }
+            (Some((dk, _)), None) => {
+                self.domain_entries.remove(&dk);
+            }
+            (None, Some((ik, _))) => {
+                self.ip_entries.remove(&ik);
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn record_tcp_domain(
+        &mut self,
+        domain_lower: &str,
+        dst_port: u16,
+        effective_mode: BlockQuicMode,
+        now: Instant,
+    ) {
+        let now_ns = self.timestamp_ns(now);
+        let prev = self
+            .domain_entries
+            .get(domain_lower)
+            .copied()
+            .unwrap_or(AdaptiveQuicPhase::Empty);
+        let next = step_adaptive_quic_tcp(prev, dst_port, effective_mode, now_ns);
+        if next == prev || next == AdaptiveQuicPhase::Empty {
+            return;
+        }
+        if let Some(slot) = self.domain_entries.get_mut(domain_lower) {
+            *slot = next;
+            return;
+        }
+        self.enforce_cap(now_ns);
+        self.domain_entries.insert(domain_lower.to_owned(), next);
+    }
+
+    fn record_tcp_ip(
+        &mut self,
+        ip: IpAddr,
+        dst_port: u16,
+        effective_mode: BlockQuicMode,
+        now: Instant,
+    ) {
+        let now_ns = self.timestamp_ns(now);
+        let prev = self
+            .ip_entries
+            .get(&ip)
+            .copied()
+            .unwrap_or(AdaptiveQuicPhase::Empty);
+        let next = step_adaptive_quic_tcp(prev, dst_port, effective_mode, now_ns);
+        if next == prev || next == AdaptiveQuicPhase::Empty {
+            return;
+        }
+        if let Some(slot) = self.ip_entries.get_mut(&ip) {
+            *slot = next;
+            return;
+        }
+        self.enforce_cap(now_ns);
+        self.ip_entries.insert(ip, next);
+    }
+
+    fn should_block_quic_domain(&mut self, domain_lower: &str, now: Instant) -> bool {
+        let now_ns = self.timestamp_ns(now);
+        let prev = self
+            .domain_entries
+            .get(domain_lower)
+            .copied()
+            .unwrap_or(AdaptiveQuicPhase::Empty);
+        let (next, blocked) = step_adaptive_quic_packet(prev, now_ns);
+        if next != prev {
+            if let Some(slot) = self.domain_entries.get_mut(domain_lower) {
+                *slot = next;
+            } else {
+                self.enforce_cap(now_ns);
+                self.domain_entries.insert(domain_lower.to_owned(), next);
+            }
+        }
+        blocked
+    }
+
+    fn should_block_quic_ip(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let now_ns = self.timestamp_ns(now);
+        let prev = self
+            .ip_entries
+            .get(&ip)
+            .copied()
+            .unwrap_or(AdaptiveQuicPhase::Empty);
+        let (next, blocked) = step_adaptive_quic_packet(prev, now_ns);
+        if next != prev {
+            if let Some(slot) = self.ip_entries.get_mut(&ip) {
+                *slot = next;
+            } else {
+                self.enforce_cap(now_ns);
+                self.ip_entries.insert(ip, next);
+            }
+        }
+        blocked
     }
 }
 
@@ -267,18 +387,34 @@ impl AdaptiveQuicDetector {
             .table
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now_ns = table.timestamp_ns(now);
-        let prev = table
-            .entries
-            .get(host_key)
-            .copied()
-            .unwrap_or(AdaptiveQuicPhase::Empty);
-        let next = step_adaptive_quic_tcp(prev, dst_port, effective_mode, now_ns);
-        if next == prev || next == AdaptiveQuicPhase::Empty {
-            return;
+        if let Ok(ip) = host_key.parse::<IpAddr>() {
+            table.record_tcp_ip(ip, dst_port, effective_mode, now);
+        } else {
+            let norm = normalize_host_cow(host_key);
+            table.record_tcp_domain(&norm, dst_port, effective_mode, now);
         }
-        table.enforce_cap(host_key, now_ns);
-        table.entries.insert(host_key.to_owned(), next);
+    }
+
+    /// Records a proxied TCP connection to `host` without allocating a temporary key string on
+    /// lookups or updates (V001).
+    pub fn record_tcp_target(
+        &self,
+        host: &TargetHost,
+        dst_port: u16,
+        effective_mode: BlockQuicMode,
+    ) {
+        let now = Instant::now();
+        let mut table = self
+            .table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match host {
+            TargetHost::Ip(ip) => table.record_tcp_ip(*ip, dst_port, effective_mode, now),
+            TargetHost::Domain(name) => {
+                let norm = normalize_host_cow(name);
+                table.record_tcp_domain(&norm, dst_port, effective_mode, now);
+            }
+        }
     }
 
     /// Evaluates whether a proxied QUIC Initial packet to `host_key` should be blocked right now.
@@ -294,18 +430,30 @@ impl AdaptiveQuicDetector {
             .table
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let now_ns = table.timestamp_ns(now);
-        let prev = table
-            .entries
-            .get(host_key)
-            .copied()
-            .unwrap_or(AdaptiveQuicPhase::Empty);
-        let (next, blocked) = step_adaptive_quic_packet(prev, now_ns);
-        if next != prev {
-            table.enforce_cap(host_key, now_ns);
-            table.entries.insert(host_key.to_owned(), next);
+        if let Ok(ip) = host_key.parse::<IpAddr>() {
+            table.should_block_quic_ip(ip, now)
+        } else {
+            let norm = normalize_host_cow(host_key);
+            table.should_block_quic_domain(&norm, now)
         }
-        blocked
+    }
+
+    /// Evaluates whether a proxied QUIC Initial packet to `host` should be blocked without
+    /// allocating a temporary key string on lookups or updates (V001).
+    #[must_use]
+    pub fn should_block_quic_target(&self, host: &TargetHost) -> bool {
+        let now = Instant::now();
+        let mut table = self
+            .table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match host {
+            TargetHost::Ip(ip) => table.should_block_quic_ip(*ip, now),
+            TargetHost::Domain(name) => {
+                let norm = normalize_host_cow(name);
+                table.should_block_quic_domain(&norm, now)
+            }
+        }
     }
 }
 
@@ -375,16 +523,117 @@ pub struct LocalHostOverrides {
     pub ipv6: bool,
 }
 
-impl LocalHostOverrides {
-    /// Rewrites `target` if its host is a domain matching a configured `[Host]` IP or alias entry,
-    /// following up to 8 alias hops safely without cycles.
-    #[must_use]
-    pub fn rewrite_target(&self, target: &TargetAddr) -> TargetAddr {
+/// Normalizes a hostname by trimming whitespace and trailing dots and lowercasing ASCII without
+/// allocating when already normalized.
+fn normalize_host_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+/// Pre-normalized `[Host]` match pattern compiled once at configuration load time so per-flow
+/// matching performs zero string lowercasing or `format!` allocations (V001).
+#[derive(Debug, Clone)]
+enum CompiledHostPattern {
+    Any,
+    Exact(String),
+    Suffix(String),
+    Wildcard(String),
+    SuffixWildcard { exact_pat: String, sub_pat: String },
+}
+
+impl CompiledHostPattern {
+    fn compile(pattern: &str) -> Option<Self> {
+        let trimmed = pattern.trim();
+        if trimmed == "*" {
+            return Some(Self::Any);
+        }
+        let norm = trimmed.trim_end_matches('.').to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        if let Some(suffix) = norm.strip_prefix("+.").or_else(|| norm.strip_prefix('.')) {
+            if suffix.contains(['*', '?']) {
+                Some(Self::SuffixWildcard {
+                    exact_pat: suffix.to_owned(),
+                    sub_pat: format!("*.{suffix}"),
+                })
+            } else {
+                Some(Self::Suffix(suffix.to_owned()))
+            }
+        } else if norm.contains(['*', '?']) {
+            Some(Self::Wildcard(norm))
+        } else {
+            Some(Self::Exact(norm))
+        }
+    }
+
+    fn matches(&self, domain_lower: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(exact) => domain_lower == exact,
+            Self::Suffix(suffix) => {
+                domain_lower == suffix
+                    || (domain_lower.len() > suffix.len()
+                        && domain_lower.ends_with(suffix.as_str())
+                        && domain_lower.as_bytes()[domain_lower.len() - suffix.len() - 1] == b'.')
+            }
+            Self::Wildcard(pat) => velum_core_types::domain_matches_wildcard(domain_lower, pat),
+            Self::SuffixWildcard { exact_pat, sub_pat } => {
+                velum_core_types::domain_matches_wildcard(domain_lower, exact_pat)
+                    || velum_core_types::domain_matches_wildcard(domain_lower, sub_pat)
+            }
+        }
+    }
+}
+
+/// Pre-normalized `[Host]` overrides compiled once on [`InboundRouter`] attach/reload so hot-path
+/// flow routing performs zero per-entry pattern allocations (V001).
+#[derive(Debug, Clone)]
+struct CompiledLocalHostOverrides {
+    entries: Vec<(CompiledHostPattern, ProxyHostTarget)>,
+    ipv6: bool,
+}
+
+impl CompiledLocalHostOverrides {
+    fn from_overrides(raw: &LocalHostOverrides) -> Self {
+        let mut entries = Vec::with_capacity(raw.entries.len());
+        for (pattern, target) in &raw.entries {
+            let Some(compiled_pat) = CompiledHostPattern::compile(pattern) else {
+                continue;
+            };
+            let normalized_target = match target {
+                ProxyHostTarget::Ips(ips) => ProxyHostTarget::Ips(ips.clone()),
+                ProxyHostTarget::Alias(alias) => {
+                    ProxyHostTarget::Alias(alias.trim().trim_end_matches('.').to_ascii_lowercase())
+                }
+            };
+            entries.push((compiled_pat, normalized_target));
+        }
+        Self {
+            entries,
+            ipv6: raw.ipv6,
+        }
+    }
+
+    fn find_match(&self, domain_lower: &str) -> Option<&ProxyHostTarget> {
+        for (pattern, target) in &self.entries {
+            if pattern.matches(domain_lower) {
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    fn rewrite_target(&self, target: &TargetAddr) -> TargetAddr {
         let TargetHost::Domain(orig) = &target.host else {
             return target.clone();
         };
-        let mut current = orig.trim().trim_end_matches('.').to_ascii_lowercase();
-        let mut visited = vec![current.clone()];
+        let mut current = normalize_host_cow(orig);
+        let mut visited: Option<Vec<String>> = None;
         let mut rewritten = false;
 
         for _ in 0..8 {
@@ -398,58 +647,35 @@ impl LocalHostOverrides {
                     }
                     break;
                 }
-                ProxyHostTarget::Alias(next_raw) => {
-                    let next = next_raw.trim().trim_end_matches('.').to_ascii_lowercase();
-                    if next.is_empty() || visited.iter().any(|s| s == &next) {
+                ProxyHostTarget::Alias(next) => {
+                    if next.is_empty() {
                         break;
                     }
-                    visited.push(next.clone());
-                    current = next;
+                    let seen = visited.get_or_insert_with(|| vec![current.as_ref().to_owned()]);
+                    if seen.iter().any(|s| s == next) {
+                        break;
+                    }
+                    seen.push(next.clone());
+                    current = Cow::Borrowed(next.as_str());
                     rewritten = true;
                 }
             }
         }
 
         if rewritten {
-            TargetAddr::from_domain(current, target.port)
+            TargetAddr::from_domain(current.into_owned(), target.port)
         } else {
             target.clone()
         }
     }
-
-    fn find_match(&self, domain_lower: &str) -> Option<&ProxyHostTarget> {
-        for (pattern, target) in &self.entries {
-            if host_pattern_matches(pattern, domain_lower) {
-                return Some(target);
-            }
-        }
-        None
-    }
 }
 
-fn host_pattern_matches(pattern: &str, domain_lower: &str) -> bool {
-    let trimmed = pattern.trim();
-    if trimmed == "*" {
-        return true;
-    }
-    let norm = trimmed.trim_end_matches('.').to_ascii_lowercase();
-    if norm.is_empty() {
-        return false;
-    }
-    if let Some(suffix) = norm.strip_prefix("+.").or_else(|| norm.strip_prefix('.')) {
-        if suffix.contains(['*', '?']) {
-            velum_core_types::domain_matches_wildcard(domain_lower, suffix)
-                || velum_core_types::domain_matches_wildcard(domain_lower, &format!("*.{suffix}"))
-        } else {
-            domain_lower == suffix
-                || (domain_lower.len() > suffix.len()
-                    && domain_lower.ends_with(suffix)
-                    && domain_lower.as_bytes()[domain_lower.len() - suffix.len() - 1] == b'.')
-        }
-    } else if norm.contains(['*', '?']) {
-        velum_core_types::domain_matches_wildcard(domain_lower, &norm)
-    } else {
-        domain_lower == norm
+impl LocalHostOverrides {
+    /// Rewrites `target` if its host is a domain matching a configured `[Host]` IP or alias entry,
+    /// following up to 8 alias hops safely without cycles.
+    #[must_use]
+    pub fn rewrite_target(&self, target: &TargetAddr) -> TargetAddr {
+        CompiledLocalHostOverrides::from_overrides(self).rewrite_target(target)
     }
 }
 
@@ -534,7 +760,7 @@ pub struct EstablishedUdpFlow {
 #[derive(Debug, Clone)]
 struct DynamicRouterConfig {
     config: RouterConfig,
-    local_host_overrides: Option<Arc<LocalHostOverrides>>,
+    local_host_overrides: Option<Arc<CompiledLocalHostOverrides>>,
     per_policy_block_quic: Arc<HashMap<String, BlockQuicMode>>,
     direct_policy_names: Arc<HashSet<String>>,
 }
@@ -640,9 +866,13 @@ impl InboundRouter {
         per_policy_block_quic: Arc<HashMap<String, BlockQuicMode>>,
         direct_policy_names: Arc<HashSet<String>>,
     ) {
+        let compiled_overrides = local_host_overrides
+            .as_deref()
+            .map(CompiledLocalHostOverrides::from_overrides)
+            .map(Arc::new);
         self.dynamic.store(Arc::new(DynamicRouterConfig {
             config,
-            local_host_overrides,
+            local_host_overrides: compiled_overrides,
             per_policy_block_quic,
             direct_policy_names,
         }));
@@ -659,7 +889,10 @@ impl InboundRouter {
     #[must_use]
     pub fn with_local_host_overrides(self, overrides: Option<Arc<LocalHostOverrides>>) -> Self {
         let mut next = (**self.dynamic.load()).clone();
-        next.local_host_overrides = overrides;
+        next.local_host_overrides = overrides
+            .as_deref()
+            .map(CompiledLocalHostOverrides::from_overrides)
+            .map(Arc::new);
         self.dynamic.store(Arc::new(next));
         self
     }
@@ -813,9 +1046,11 @@ impl InboundRouter {
         // TCP fallback within 1 second without churning state on `DIRECT` or non-443 traffic.
         if !is_direct {
             let effective_mode = effective_block_quic_mode(&dyn_cfg, &chain);
-            let tcp_host_key = target_host_key(&meta.target.host);
-            self.adaptive_quic
-                .record_tcp_scoped(&tcp_host_key, meta.target.port, effective_mode);
+            self.adaptive_quic.record_tcp_target(
+                &meta.target.host,
+                meta.target.port,
+                effective_mode,
+            );
         }
 
         let dial_target = if !is_direct && let Some(overrides) = &dyn_cfg.local_host_overrides {
@@ -951,8 +1186,8 @@ impl InboundRouter {
                     if is_direct_resolved {
                         false
                     } else {
-                        let key = target_host_key(&meta.target.host);
-                        self.adaptive_quic.should_block_quic(&key)
+                        self.adaptive_quic
+                            .should_block_quic_target(&meta.target.host)
                     }
                 }
             };
@@ -1164,13 +1399,37 @@ pub fn is_peer_allowed(peer_addr: SocketAddr, allow_wifi_access: bool) -> bool {
 }
 
 /// Copies bytes bidirectionally between `client` and `outbound` with atomic byte accounting,
-/// clean TCP half-close propagation, and instant cancellation on `cancel_rx` or `shutdown_rx`.
+/// immediate error short-circuiting, bounded half-close idle timeout (`60 s`), and instant
+/// cancellation on `cancel_rx` or `shutdown_rx` (V001).
 pub async fn relay_bidirectional<C, O>(
+    client: C,
+    outbound: O,
+    handle: &FlowHandle,
+    cancel_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+    O: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    relay_bidirectional_with_half_close_timeout(
+        client,
+        outbound,
+        handle,
+        cancel_rx,
+        shutdown_rx,
+        HALF_CLOSE_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+pub(crate) async fn relay_bidirectional_with_half_close_timeout<C, O>(
     client: C,
     outbound: O,
     handle: &FlowHandle,
     mut cancel_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    half_close_timeout: Duration,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1182,65 +1441,44 @@ where
 
     let (mut client_r, mut client_w) = tokio::io::split(client);
     let (mut outbound_r, mut outbound_w) = tokio::io::split(outbound);
+    let (c2o_done_tx, mut c2o_done_rx) = watch::channel(false);
+    let (o2c_done_tx, mut o2c_done_rx) = watch::channel(false);
 
     let c2o = async {
-        // Start with a 2 KiB stack buffer so idle or short connections incur zero heap buffer
-        // cost, promoting lazily to 64 KiB once sustained bulk streaming is observed (V001).
-        let mut stack_buf = [0u8; TCP_RELAY_STACK_BUF_BYTES];
-        let mut heap_buf: Option<Box<[u8]>> = None;
-        let mut moved: usize = 0;
-        loop {
-            let buf: &mut [u8] = match heap_buf.as_deref_mut() {
-                Some(large) => large,
-                None => &mut stack_buf,
-            };
-            let n = client_r.read(buf).await?;
-            if n == 0 {
-                let _ = outbound_w.shutdown().await;
-                return Ok::<(), io::Error>(());
-            }
-            outbound_w.write_all(&buf[..n]).await?;
-            handle.add_tx(u64::try_from(n).unwrap_or(u64::MAX));
-            moved = moved.saturating_add(n);
-            if heap_buf.is_none()
-                && n == TCP_RELAY_STACK_BUF_BYTES
-                && moved >= TCP_RELAY_PROMOTE_THRESHOLD_BYTES
-            {
-                heap_buf = Some(vec![0u8; TCP_RELAY_LARGE_BUF_BYTES].into_boxed_slice());
-            }
+        let res = copy_tcp_half(
+            &mut client_r,
+            &mut outbound_w,
+            handle,
+            true,
+            &mut o2c_done_rx,
+            half_close_timeout,
+        )
+        .await;
+        if res.is_ok() {
+            let _ = c2o_done_tx.send(true);
         }
+        res
     };
 
     let o2c = async {
-        let mut stack_buf = [0u8; TCP_RELAY_STACK_BUF_BYTES];
-        let mut heap_buf: Option<Box<[u8]>> = None;
-        let mut moved: usize = 0;
-        loop {
-            let buf: &mut [u8] = match heap_buf.as_deref_mut() {
-                Some(large) => large,
-                None => &mut stack_buf,
-            };
-            let n = outbound_r.read(buf).await?;
-            if n == 0 {
-                let _ = client_w.shutdown().await;
-                return Ok::<(), io::Error>(());
-            }
-            client_w.write_all(&buf[..n]).await?;
-            handle.add_rx(u64::try_from(n).unwrap_or(u64::MAX));
-            moved = moved.saturating_add(n);
-            if heap_buf.is_none()
-                && n == TCP_RELAY_STACK_BUF_BYTES
-                && moved >= TCP_RELAY_PROMOTE_THRESHOLD_BYTES
-            {
-                heap_buf = Some(vec![0u8; TCP_RELAY_LARGE_BUF_BYTES].into_boxed_slice());
-            }
+        let res = copy_tcp_half(
+            &mut outbound_r,
+            &mut client_w,
+            handle,
+            false,
+            &mut c2o_done_rx,
+            half_close_timeout,
+        )
+        .await;
+        if res.is_ok() {
+            let _ = o2c_done_tx.send(true);
         }
+        res
     };
 
-    let relay = async {
-        let (r1, r2) = tokio::join!(c2o, o2c);
-        r1.and(r2)
-    };
+    // Short-circuit immediately when either direction errors so the opposite idle reader cannot
+    // pin `FlowHandle` as a zombie active flow (V001).
+    let relay = async { tokio::try_join!(c2o, o2c).map(|((), ())| ()) };
 
     tokio::select! {
         res = relay => res,
@@ -1251,6 +1489,76 @@ where
         () = wait_flag(&mut shutdown_rx) => {
             tracing::debug!(flow_id = handle.flow_id(), "relay cancelled by daemon shutdown");
             Ok(())
+        }
+    }
+}
+
+async fn copy_tcp_half<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    handle: &FlowHandle,
+    is_tx: bool,
+    peer_closed_rx: &mut watch::Receiver<bool>,
+    half_close_timeout: Duration,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    // Start with a 2 KiB stack buffer so idle or short connections incur zero heap buffer cost,
+    // promoting lazily to 64 KiB once sustained bulk streaming is observed (V001).
+    let mut stack_buf = [0u8; TCP_RELAY_STACK_BUF_BYTES];
+    let mut heap_buf: Option<Box<[u8]>> = None;
+    let mut moved: usize = 0;
+    loop {
+        let buf: &mut [u8] = match heap_buf.as_deref_mut() {
+            Some(large) => large,
+            None => &mut stack_buf,
+        };
+        let n = if *peer_closed_rx.borrow() {
+            match tokio::time::timeout(half_close_timeout, reader.read(buf)).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    let _ = writer.shutdown().await;
+                    return Ok(());
+                }
+            }
+        } else {
+            let read_fut = reader.read(buf);
+            tokio::pin!(read_fut);
+            tokio::select! {
+                res = &mut read_fut => res?,
+                () = wait_flag(peer_closed_rx) => {
+                    // Opposite direction reached clean EOF while this read was pending; bound the
+                    // remaining read with `half_close_timeout` so an idle `CLOSE_WAIT` peer closes
+                    // cleanly while active half-open streaming keeps resetting the timer (V001).
+                    match tokio::time::timeout(half_close_timeout, &mut read_fut).await {
+                        Ok(res) => res?,
+                        Err(_) => {
+                            let _ = writer.shutdown().await;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        };
+        if n == 0 {
+            let _ = writer.shutdown().await;
+            return Ok(());
+        }
+        writer.write_all(&buf[..n]).await?;
+        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        if is_tx {
+            handle.add_tx(n_u64);
+        } else {
+            handle.add_rx(n_u64);
+        }
+        moved = moved.saturating_add(n);
+        if heap_buf.is_none()
+            && n == TCP_RELAY_STACK_BUF_BYTES
+            && moved >= TCP_RELAY_PROMOTE_THRESHOLD_BYTES
+        {
+            heap_buf = Some(vec![0u8; TCP_RELAY_LARGE_BUF_BYTES].into_boxed_slice());
         }
     }
 }
@@ -1301,13 +1609,6 @@ fn effective_block_quic_mode(dyn_cfg: &DynamicRouterConfig, chain: &[String]) ->
         }
     }
     BlockQuicMode::Adaptive
-}
-
-fn target_host_key(host: &TargetHost) -> String {
-    match host {
-        TargetHost::Domain(name) => name.trim().trim_end_matches('.').to_ascii_lowercase(),
-        TargetHost::Ip(ip) => ip.to_string(),
-    }
 }
 
 fn is_simple_hostname_target(host: &TargetHost) -> bool {

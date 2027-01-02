@@ -2998,3 +2998,181 @@ fn flow_traffic_sink_active_flushes_and_close_have_zero_double_counting() {
     assert_eq!(recorded[2].process_path.as_deref(), Some("/usr/bin/curl"));
     assert!(!recorded[2].is_direct);
 }
+
+#[tokio::test]
+async fn relay_bidirectional_short_circuits_immediately_on_error_while_peer_idle() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct ResettingReadStream;
+
+    impl AsyncRead for ResettingReadStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "simulated peer RST",
+            )))
+        }
+    }
+
+    impl AsyncWrite for ResettingReadStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let tracker = Arc::new(FlowTracker::new());
+    let (handle, cancel_rx) = tracker.register_flow(FlowInit {
+        protocol: TransportProtocol::Tcp,
+        inbound: InboundSource::Socks5,
+        src_addr: None,
+        process_pid: None,
+        process_name: None,
+        process_path: None,
+        target: TargetAddr::from_domain("rst.example.com", 443),
+        domain_source: Some(DomainSource::ProxyLiteral),
+        rule_action: "DIRECT".to_owned(),
+        rule_summary: Arc::from("FINAL,DIRECT"),
+        rule_index: 0,
+        rule_line: 1,
+        rule_set_name: None,
+        rule_set_line: None,
+        eval_micros: 1,
+        outbound_chain: vec!["DIRECT".to_owned()],
+        handshake_ms: Some(1),
+        is_direct: true,
+    });
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    // Keep `_peer_hold` alive so `outbound` stays open and never delivers EOF.
+    let (outbound, _peer_hold) = tokio::io::duplex(1024);
+
+    let res = tokio::time::timeout(
+        Duration::from_millis(500),
+        crate::relay_bidirectional(
+            ResettingReadStream,
+            outbound,
+            &handle,
+            cancel_rx,
+            shutdown_rx,
+        ),
+    )
+    .await
+    .expect("relay must short-circuit immediately instead of hanging on idle peer");
+    let err = res.expect_err("expected ConnectionReset error");
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    drop(handle);
+    assert!(tracker.snapshot_flows(false).is_empty());
+}
+
+#[tokio::test]
+async fn relay_bidirectional_bounds_idle_half_close_and_allows_active_streaming() {
+    let tracker = Arc::new(FlowTracker::new());
+    let make_flow = || {
+        tracker.register_flow(FlowInit {
+            protocol: TransportProtocol::Tcp,
+            inbound: InboundSource::Socks5,
+            src_addr: None,
+            process_pid: None,
+            process_name: None,
+            process_path: None,
+            target: TargetAddr::from_domain("halfclose.example.com", 443),
+            domain_source: Some(DomainSource::ProxyLiteral),
+            rule_action: "DIRECT".to_owned(),
+            rule_summary: Arc::from("FINAL,DIRECT"),
+            rule_index: 0,
+            rule_line: 1,
+            rule_set_name: None,
+            rule_set_line: None,
+            eval_micros: 1,
+            outbound_chain: vec!["DIRECT".to_owned()],
+            handshake_ms: Some(1),
+            is_direct: true,
+        })
+    };
+
+    // 1. Active download after client FIN keeps resetting the per-read half-close timer.
+    let (handle, cancel_rx) = make_flow();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (mut client_peer, client_relay) = tokio::io::duplex(1024);
+    let (mut outbound_peer, outbound_relay) = tokio::io::duplex(1024);
+
+    let relay_task = tokio::spawn(async move {
+        crate::pipeline::relay_bidirectional_with_half_close_timeout(
+            client_relay,
+            outbound_relay,
+            &handle,
+            cancel_rx,
+            shutdown_rx,
+            Duration::from_millis(120),
+        )
+        .await
+    });
+
+    // Client sends FIN immediately, then reads streamed outbound chunks over > 120 ms total.
+    client_peer.shutdown().await.expect("client FIN");
+    let writer = tokio::spawn(async move {
+        for chunk in [
+            b"part1-".as_slice(),
+            b"part2-".as_slice(),
+            b"part3".as_slice(),
+        ] {
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            outbound_peer
+                .write_all(chunk)
+                .await
+                .expect("outbound write");
+        }
+        outbound_peer.shutdown().await.expect("outbound FIN");
+    });
+
+    let mut received = Vec::new();
+    client_peer
+        .read_to_end(&mut received)
+        .await
+        .expect("read streamed response");
+    writer.await.expect("writer join");
+    relay_task
+        .await
+        .expect("relay join")
+        .expect("active half-open stream succeeds");
+    assert_eq!(received, b"part1-part2-part3");
+
+    // 2. Unresponsive CLOSE_WAIT peer closes cleanly once the half-close idle timeout elapses.
+    let (handle2, cancel_rx2) = make_flow();
+    let (_shutdown_tx2, shutdown_rx2) = watch::channel(false);
+    let (mut client_peer2, client_relay2) = tokio::io::duplex(1024);
+    let (_outbound_hold2, outbound_relay2) = tokio::io::duplex(1024);
+    client_peer2.shutdown().await.expect("client2 FIN");
+
+    let res = tokio::time::timeout(
+        Duration::from_millis(600),
+        crate::pipeline::relay_bidirectional_with_half_close_timeout(
+            client_relay2,
+            outbound_relay2,
+            &handle2,
+            cancel_rx2,
+            shutdown_rx2,
+            Duration::from_millis(80),
+        ),
+    )
+    .await
+    .expect("idle half-open relay must terminate after timeout");
+    res.expect("idle half-close timeout returns Ok(())");
+}

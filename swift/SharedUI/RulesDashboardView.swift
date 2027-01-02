@@ -168,6 +168,7 @@ public struct RulesDashboardView: View {
                     }
                     .popover(isPresented: $showSimulatorPopover, arrowEdge: .bottom) {
                         simulatorPopoverContent
+                            .velumPresentationAppearance()
                     }
                 }
 
@@ -207,10 +208,18 @@ public struct RulesDashboardView: View {
         }
         #endif
         .task {
-            await store.refreshCompiledProfile()
-            await store.refreshRuleStats(reset: false)
-            await store.refreshExternalResources(name: nil, fetchRemote: false)
-            await store.refreshTempRules()
+            if store.compiledProfile == nil {
+                await store.refreshCompiledProfile()
+            }
+            if store.ruleStats.isEmpty {
+                await store.refreshRuleStats(reset: false, silent: true)
+            }
+            if store.externalResources.isEmpty {
+                await store.refreshExternalResources(name: nil, fetchRemote: false)
+            }
+            if store.tempRules.isEmpty {
+                await store.refreshTempRules()
+            }
         }
         .onChange(of: navigation?.searchFocusGeneration ?? 0) { _, _ in
             isSearchFocused = true
@@ -219,6 +228,7 @@ public struct RulesDashboardView: View {
             RuleEditorSheet(store: store, seed: seed) {
                 localRuleSeed = nil
             }
+            .velumPresentationAppearance()
         }
     }
 
@@ -649,11 +659,14 @@ public struct RulesDashboardView: View {
             #if os(macOS)
             Table(rows) {
                 TableColumn("Name") { res in
-                    Text(res.name)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help("\(res.name)\n\(res.urlRedacted)")
+                    VelumTruncatingText(
+                        res.name,
+                        tooltip: "\(res.name)\n\(res.urlRedacted)",
+                        truncationMode: .middle,
+                        monospaced: false,
+                        fontSize: 11.5,
+                        fontWeight: .medium
+                    )
                 }
                 .width(min: 140, ideal: 210)
 
@@ -740,7 +753,7 @@ public struct RulesDashboardView: View {
                 Button("Prepend") {
                     prependTempRule()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(newTempRuleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }

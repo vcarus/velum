@@ -412,6 +412,7 @@ async fn handle_network_change_notifies_dns_and_chained_masque_carrier_safely() 
         registry: Arc::clone(&prev_snap.registry),
         outbound_registry: Arc::new(outbound_registry),
         planned: prev_snap.planned.clone(),
+        proxy_meta: prev_snap.proxy_meta.clone(),
     }));
 
     let ev = NetworkChangeEvent {
@@ -1862,6 +1863,316 @@ async fn module_content_read_save_desc_unescape_and_rollback() {
         panic!("expected DryRunRule");
     };
     assert_eq!(dry_v2.action, "REJECT");
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn nested_group_latency_propagates_transitively_and_separates_tcp_udp_failures() {
+    let (state, root) = make_test_daemon_state("nested-rtt").await;
+    let conf = "[General]\n\
+        dns-server = 223.5.5.5\n\
+        [Proxy]\n\
+        LeafNode = direct\n\
+        BackupNode = direct\n\
+        [Proxy Group]\n\
+        SMART = smart, LeafNode, BackupNode\n\
+        Private = select, SMART, BackupNode\n\
+        Proxy = select, Private, DIRECT\n\
+        [Rule]\n\
+        FINAL,Proxy\n";
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path, conf.to_owned())
+        .await
+        .expect("apply profile");
+
+    // Seed TCP RTT on `LeafNode` plus a failed UDP probe to verify TCP RTT survives UDP failure
+    // and propagates transitively through `SMART -> Private -> Proxy`.
+    {
+        let mut tel = state.telemetry.write().unwrap_or_else(|p| p.into_inner());
+        tel.proxy_tcp_rtt.insert("LeafNode".to_owned(), 37);
+        tel.proxy_udp_probe_failed.insert("LeafNode".to_owned());
+    }
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let ControlResponse::Policies(policies) = handler.handle(ControlRequest::ListPolicies).await
+    else {
+        panic!("expected Policies response");
+    };
+
+    let leaf_card = policies
+        .proxies
+        .iter()
+        .find(|p| p.name == "LeafNode")
+        .expect("LeafNode card");
+    assert_eq!(leaf_card.tcp_rtt_ms, Some(37));
+    assert_eq!(leaf_card.udp_rtt_ms, None);
+    assert!(!leaf_card.last_probe_failed);
+
+    let proxy_group = policies
+        .groups
+        .iter()
+        .find(|g| g.name == "Proxy")
+        .expect("Proxy group");
+    let private_member = proxy_group
+        .members
+        .iter()
+        .find(|m| m.name == "Private")
+        .expect("Private member");
+    assert_eq!(private_member.tcp_rtt_ms, Some(37));
+    assert!(!private_member.last_probe_failed);
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn doctor_stays_healthy_when_unselected_select_member_fails() {
+    let (state, root) = make_test_daemon_state("doctor-select-standby").await;
+    let conf = "[General]\n\
+        dns-server = 223.5.5.5\n\
+        [Proxy]\n\
+        ActiveNode = direct\n\
+        StandbyNode = direct\n\
+        [Proxy Group]\n\
+        Proxy = select, ActiveNode, StandbyNode\n\
+        [Rule]\n\
+        FINAL,Proxy\n";
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path, conf.to_owned())
+        .await
+        .expect("apply profile");
+
+    // Mark unselected `StandbyNode` as failed while selected `ActiveNode` remains untested.
+    {
+        let mut tel = state.telemetry.write().unwrap_or_else(|p| p.into_inner());
+        tel.proxy_tcp_probe_failed.insert("StandbyNode".to_owned());
+    }
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let ControlResponse::Doctor(report) = handler.handle(ControlRequest::Doctor).await else {
+        panic!("expected Doctor response");
+    };
+    assert_eq!(report.overall_status, DoctorOverallStatus::Healthy);
+    assert_eq!(report.policy_groups[0].alive_count, 1);
+
+    // Failing the actively selected member must degrade Doctor.
+    {
+        let mut tel = state.telemetry.write().unwrap_or_else(|p| p.into_inner());
+        tel.proxy_tcp_probe_failed.insert("ActiveNode".to_owned());
+    }
+    let ControlResponse::Doctor(degraded) = handler.handle(ControlRequest::Doctor).await else {
+        panic!("expected Doctor response");
+    };
+    assert_eq!(degraded.overall_status, DoctorOverallStatus::Degraded);
+    assert!(
+        degraded
+            .checks
+            .iter()
+            .any(|c| c.id == "policy_groups" && c.status == DoctorCheckStatus::Warn)
+    );
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn control_query_fake_ip_orders_categories_and_correlates_fake_ip() {
+    use velum_dns_fakeip::{
+        CLASS_IN, DnsEngine, DnsEngineConfig, DnsMessage, DnsRdata, DnsRecord, DnsUpstream,
+        DnsUpstreamError, RecordType, ResponseCode,
+    };
+
+    struct StaticMockUpstream {
+        label: String,
+        answer_v4: std::net::Ipv4Addr,
+    }
+
+    impl DnsUpstream for StaticMockUpstream {
+        fn exchange<'a>(
+            &'a self,
+            wire_query: &'a [u8],
+        ) -> velum_core_types::BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
+            let answer_v4 = self.answer_v4;
+            Box::pin(async move {
+                let query = DnsMessage::parse(wire_query)
+                    .map_err(|err| DnsUpstreamError::Protocol(err.to_string()))?;
+                let answer = DnsRecord {
+                    name: query.questions[0].name.clone(),
+                    rtype: RecordType::A,
+                    rclass: CLASS_IN,
+                    ttl: 300,
+                    rdata: DnsRdata::A(answer_v4),
+                };
+                DnsMessage::build_response_for(&query, ResponseCode::NoError, vec![answer])
+                    .encode()
+                    .map_err(|err| DnsUpstreamError::Protocol(err.to_string()))
+            })
+        }
+
+        fn server_label(&self) -> String {
+            self.label.clone()
+        }
+    }
+
+    let (state, root) = make_test_daemon_state("query_fake_ip_order").await;
+    let conf = "[General]\n\
+        dns-server = 192.0.2.53\n\
+        [Host]\n\
+        static.example.com = 198.51.100.5\n\
+        [Rule]\n\
+        FINAL,DIRECT\n";
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path, conf.to_owned())
+        .await
+        .expect("apply profile");
+
+    let custom_engine = Arc::new(DnsEngine::new(DnsEngineConfig {
+        ipv6: false,
+        ipv6_vif: false,
+        tier1_upstream: Some(Arc::new(StaticMockUpstream {
+            label: "quic://192.0.2.53".to_owned(),
+            answer_v4: std::net::Ipv4Addr::new(203, 0, 113, 42),
+        })),
+        ..DnsEngineConfig::default()
+    }));
+    // Populate one domain in both Fake-IP pool and upstream cache, plus one Fake-IP-only domain.
+    let shared_pair = custom_engine.pool().allocate("shared.example.com");
+    let _ = custom_engine
+        .resolve_ips("shared.example.com", velum_core_types::DnsTier::DirectTier1)
+        .await
+        .expect("resolve shared");
+    let pure_pair = custom_engine.pool().allocate("pure-fake.example.com");
+    state.dns_resolver.swap(custom_engine);
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let ControlResponse::FakeIpEntries { entries } = handler
+        .handle(ControlRequest::QueryFakeIp {
+            query: None,
+            limit: 50,
+        })
+        .await
+    else {
+        panic!("expected FakeIpEntries response");
+    };
+
+    assert_eq!(entries.len(), 3, "shared domain must not be duplicated");
+    assert_eq!(entries[0].kind, "Real-IP Cache");
+    assert_eq!(entries[0].domain, "shared.example.com");
+    assert_eq!(entries[0].server, "quic://192.0.2.53");
+    assert_eq!(entries[0].resolved_result.as_deref(), Some("203.0.113.42"));
+    assert_eq!(
+        entries[0].fake_ip.as_deref(),
+        Some(shared_pair.v4.to_string().as_str())
+    );
+
+    assert_eq!(entries[1].kind, "Static [Host]");
+    assert_eq!(entries[1].domain, "static.example.com");
+    assert_eq!(entries[1].server, "Profile [Host]");
+    assert_eq!(entries[1].resolved_result.as_deref(), Some("198.51.100.5"));
+
+    assert_eq!(entries[2].kind, "Fake-IP");
+    assert_eq!(entries[2].domain, "pure-fake.example.com");
+    assert_eq!(entries[2].server, "");
+    assert_eq!(entries[2].resolved_result, None);
+    assert_eq!(
+        entries[2].fake_ip.as_deref(),
+        Some(pure_pair.v4.to_string().as_str())
+    );
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn control_doctor_dns_wording_and_unselected_standby_select_group_stays_healthy() {
+    let (state, root) = make_test_daemon_state("doctor_standby_group").await;
+    let conf = "[General]\n\
+        dns-server = 192.0.2.53\n\
+        [Proxy]\n\
+        GoodNode = direct\n\
+        BadSharedNode = direct\n\
+        BackupNode = direct\n\
+        [Proxy Group]\n\
+        Main = select, GoodNode, StandbyGroup\n\
+        StandbyGroup = select, BadSharedNode, BackupNode\n\
+        UnreferencedGroup = select, BadSharedNode, BackupNode\n\
+        [Rule]\n\
+        FINAL,Main\n";
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path, conf.to_owned())
+        .await
+        .expect("apply profile");
+
+    // Mark `BadSharedNode` as failed; neither `StandbyGroup` nor `UnreferencedGroup` is reachable
+    // because `Main` currently selects `GoodNode`.
+    {
+        let mut tel = state.telemetry.write().unwrap_or_else(|p| p.into_inner());
+        tel.proxy_tcp_probe_failed
+            .insert("BadSharedNode".to_owned());
+    }
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let ControlResponse::Doctor(report) = handler.handle(ControlRequest::Doctor).await else {
+        panic!("expected Doctor response");
+    };
+    assert_eq!(report.overall_status, DoctorOverallStatus::Healthy);
+    let dns_check = report
+        .checks
+        .iter()
+        .find(|c| c.id == "dns")
+        .expect("dns check present");
+    assert!(
+        dns_check.summary.contains("Encrypted DNS (Direct)")
+            && dns_check
+                .summary
+                .contains("Remote Rule DNS not configured (optional)"),
+        "unexpected dns check wording: {}",
+        dns_check.summary
+    );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.id == "policy_groups" && c.status == DoctorCheckStatus::Pass),
+        "unselected standby groups must not trigger policy_groups warning"
+    );
+
+    // Switching `Main` to `StandbyGroup` makes `StandbyGroup` reachable with its selected member
+    // (`BadSharedNode`) failed while `BackupNode` is still alive.
+    let _ = handler
+        .handle(ControlRequest::SelectGroupMember {
+            group: "Main".to_owned(),
+            member: "StandbyGroup".to_owned(),
+        })
+        .await;
+    let ControlResponse::Doctor(degraded) = handler.handle(ControlRequest::Doctor).await else {
+        panic!("expected Doctor response");
+    };
+    assert_eq!(degraded.overall_status, DoctorOverallStatus::Degraded);
+    let pg_check = degraded
+        .checks
+        .iter()
+        .find(|c| c.id == "policy_groups")
+        .expect("policy_groups check present");
+    assert_eq!(pg_check.status, DoctorCheckStatus::Warn);
+    assert!(
+        pg_check
+            .summary
+            .contains("active group(s) have failed selected member: Main, StandbyGroup")
+            && !pg_check.summary.contains("UnreferencedGroup"),
+        "unexpected policy_groups warning: {}",
+        pg_check.summary
+    );
 
     state.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);

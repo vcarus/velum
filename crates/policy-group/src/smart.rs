@@ -17,6 +17,10 @@ use crate::{GroupError, ProbeTarget, probe_tcp_http, probe_udp_dns_domain};
 /// Maximum backoff ceiling between consecutive failed background half-open recovery probes (`5 m`).
 const MAX_RECOVERY_PROBE_BACKOFF: Duration = Duration::from_secs(300);
 
+/// Upper bound on per-attempt TCP dial timeout for unprobed candidates (`ewma_rtt_ms.is_none()`)
+/// so cold-start failover across unreachable nodes does not stall `N * 4 s`.
+const UNPROBED_DIAL_TIMEOUT_CAP: Duration = Duration::from_millis(1500);
+
 /// Lower bound for a `policy-priority` scoring multiplier.
 const MIN_PRIORITY_MULTIPLIER: f64 = 0.05;
 
@@ -233,6 +237,15 @@ impl MemberTelemetry {
         };
         self.ewma_rtt_ms = Some(updated);
         self.last_rtt_ms = Some(u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX));
+        self.consecutive_failures = 0;
+        self.cooldown_until = None;
+        self.reprobe_failures = 0;
+        self.total_successes = self.total_successes.saturating_add(1);
+    }
+
+    fn record_udp_dial_success(&mut self) {
+        // UDP socket/flow open is local (< 0.05 ms, zero network RTT); clear failures and count
+        // success without decaying `ewma_rtt_ms` toward 0 ms.
         self.consecutive_failures = 0;
         self.cooldown_until = None;
         self.reprobe_failures = 0;
@@ -670,7 +683,47 @@ impl SmartGroup {
             state.last_dialed = Some(chosen_arc);
             (prev, ewma_ms)
         };
+        self.append_decision_record(
+            member_name,
+            previous_incumbent,
+            chosen_ewma_ms,
+            target,
+            attempt_idx,
+        );
+    }
 
+    fn record_udp_dial_success(&self, member_name: &str, target: &TargetAddr, attempt_idx: usize) {
+        let (previous_incumbent, chosen_ewma_ms) = {
+            let mut state = self.lock_state();
+            let prev = state.last_dialed.clone();
+            let ewma_ms = if let Some(entry) = state.telemetry.get_mut(member_name) {
+                entry.record_udp_dial_success();
+                entry.ewma_rtt_ms.and_then(f64_ms_to_u64)
+            } else {
+                None
+            };
+            let chosen_arc: Arc<str> = Arc::from(member_name);
+            state.incumbent = Some(Arc::clone(&chosen_arc));
+            state.last_dialed = Some(chosen_arc);
+            (prev, ewma_ms)
+        };
+        self.append_decision_record(
+            member_name,
+            previous_incumbent,
+            chosen_ewma_ms,
+            target,
+            attempt_idx,
+        );
+    }
+
+    fn append_decision_record(
+        &self,
+        member_name: &str,
+        previous_incumbent: Option<Arc<str>>,
+        chosen_ewma_ms: Option<u64>,
+        target: &TargetAddr,
+        attempt_idx: usize,
+    ) {
         let prev_avoided = previous_incumbent.as_deref().is_some_and(|prev| {
             prev != member_name
                 && self
@@ -712,6 +765,21 @@ impl SmartGroup {
             log.pop_front();
         }
         log.push_back(record);
+    }
+
+    fn tcp_attempt_timeout(&self, member_name: &str) -> Duration {
+        let unprobed = self
+            .lock_state()
+            .telemetry
+            .get(member_name)
+            .is_none_or(|t| t.ewma_rtt_ms.is_none());
+        if unprobed {
+            self.config
+                .per_attempt_dial_timeout
+                .min(UNPROBED_DIAL_TIMEOUT_CAP)
+        } else {
+            self.config.per_attempt_dial_timeout
+        }
     }
 
     #[cfg(test)]
@@ -867,20 +935,19 @@ impl OutboundDialer for SmartGroup {
 
             for (attempt_idx, member) in candidates.into_iter().enumerate() {
                 let start = Instant::now();
-                let dial_outcome = match tokio::time::timeout(
-                    self.config.per_attempt_dial_timeout,
-                    member.dial_tcp(target, early),
-                )
-                .await
-                {
-                    Ok(res) => res,
-                    Err(_) => Err(DialError::PreConnect(format!(
-                        "smart group '{}' dial via '{}' timed out after {} ms",
-                        self.name,
-                        member.name(),
-                        self.config.per_attempt_dial_timeout.as_millis()
-                    ))),
-                };
+                let attempt_timeout = self.tcp_attempt_timeout(member.name());
+                let dial_outcome =
+                    match tokio::time::timeout(attempt_timeout, member.dial_tcp(target, early))
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(DialError::PreConnect(format!(
+                            "smart group '{}' dial via '{}' timed out after {} ms",
+                            self.name,
+                            member.name(),
+                            attempt_timeout.as_millis()
+                        ))),
+                    };
                 match dial_outcome {
                     Ok(stream) => {
                         self.record_dial_success(
@@ -936,7 +1003,6 @@ impl OutboundDialer for SmartGroup {
             let mut last_err = None;
 
             for (attempt_idx, member) in candidates.into_iter().enumerate() {
-                let start = Instant::now();
                 let dial_outcome = match tokio::time::timeout(
                     self.config.per_attempt_dial_timeout,
                     member.dial_udp(target),
@@ -953,12 +1019,7 @@ impl OutboundDialer for SmartGroup {
                 };
                 match dial_outcome {
                     Ok(datagram) => {
-                        self.record_dial_success(
-                            member.name(),
-                            start.elapsed(),
-                            target,
-                            attempt_idx,
-                        );
+                        self.record_udp_dial_success(member.name(), target, attempt_idx);
                         return Ok(datagram);
                     }
                     Err(err) if err.is_failover_safe() => {

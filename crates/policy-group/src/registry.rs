@@ -5,9 +5,14 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::debug;
 use velum_core_types::{OutboundDialer, TargetAddr};
+
+/// Maximum number of concurrent member probes spawned by [`PolicyRegistry::probe_group`] so
+/// large groups do not self-congest local sockets.
+const MAX_CONCURRENT_GROUP_PROBES: usize = 16;
 
 use crate::{
     GroupError, GroupKind, MAX_SMART_DECISION_LOG, SelectGroup, SmartConfig, SmartDecisionRecord,
@@ -536,10 +541,13 @@ impl PolicyRegistry {
             _ => return Err(GroupError::UnknownPolicy(group_name.to_owned())),
         };
 
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_GROUP_PROBES));
         let mut join_set = JoinSet::new();
         for (idx, dialer) in dialers.into_iter().enumerate() {
             let probe_target = target.clone();
+            let semaphore = Arc::clone(&semaphore);
             join_set.spawn(async move {
+                let _permit = semaphore.acquire_owned().await.ok();
                 let member_name: Arc<str> = Arc::from(dialer.name());
                 let res = match &probe_target {
                     ProbeTarget::TcpHttp { url } => {
@@ -610,6 +618,21 @@ impl PolicyRegistry {
             group: Arc::from(group_name),
             results: indexed.into_iter().map(|(_, outcome)| outcome).collect(),
         })
+    }
+
+    /// Returns the configured TCP HTTP/HTTPS probe URL for `group`, if specified.
+    #[must_use]
+    pub fn group_test_url(&self, group: &str) -> Option<&str> {
+        self.group_meta.get(group)?.test_url.as_deref()
+    }
+
+    /// Returns the configured UDP DNS probe target and optional query domain for `group`, if
+    /// specified.
+    #[must_use]
+    pub fn group_test_udp(&self, group: &str) -> Option<(&TargetAddr, Option<&str>)> {
+        let meta = self.group_meta.get(group)?;
+        let target = meta.test_udp.as_ref()?;
+        Some((target, meta.test_udp_domain.as_deref()))
     }
 
     /// Returns the default configured [`ProbeTarget`] for `group_name`, if either `test_url` or

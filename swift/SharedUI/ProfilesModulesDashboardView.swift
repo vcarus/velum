@@ -85,29 +85,60 @@ public struct ProfilesDashboardView: View {
         }
         #if os(macOS)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .accessibilityHidden(true)
+            }
+
             ToolbarItemGroup(placement: .primaryAction) {
-                VelumToolbarSecondaryButton(title: "New Profile...", systemImage: "plus") {
-                    newProfileName = suggestedProfileName()
-                    showCreateSheet = true
+                Menu {
+                    Button("New Blank Profile...") {
+                        store.dismissError()
+                        newProfileName = suggestedProfileName()
+                        showCreateSheet = true
+                    }
+                    Button("Import Surge Profile...") {
+                        store.dismissError()
+                        showImportWizard = true
+                    }
+                    Button("Install from URL...") {
+                        store.dismissError()
+                        remoteProfileUrl = ""
+                        remoteProfileName = ""
+                        activateInstalledProfile = true
+                        showInstallUrlSheet = true
+                    }
+                    Divider()
+                    Button("Clean Surge Directives") {
+                        runSanitize(name: nil)
+                    }
+                    .disabled(store.isBusy)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Add / Import")
+                            .font(.system(size: 12, weight: .medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(Color.primary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(0.07))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                    )
                 }
-
-                VelumToolbarSecondaryButton(title: "Import Surge...") {
-                    showImportWizard = true
-                }
-
-                VelumToolbarSecondaryButton(title: "From URL...") {
-                    remoteProfileUrl = ""
-                    remoteProfileName = ""
-                    activateInstalledProfile = true
-                    showInstallUrlSheet = true
-                }
-
-                VelumToolbarSecondaryButton(
-                    title: "Clean Surge Items",
-                    isDisabled: store.isBusy
-                ) {
-                    runSanitize(name: nil)
-                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Create, Import, or Clean Profiles")
 
                 VelumToolbarSecondaryButton(
                     title: "Revert",
@@ -127,20 +158,33 @@ public struct ProfilesDashboardView: View {
         }
         #endif
         .task {
-            await store.refreshDaemonSettings()
-            await store.refreshProfiles()
-            await store.refreshDetachedConfigs()
-            await store.refreshCompiledProfile()
-            await store.refreshRawProfile(force: !store.rawProfileDirty)
+            if store.daemonSettings == nil {
+                await store.refreshDaemonSettings()
+            }
+            if store.profiles.isEmpty {
+                await store.refreshProfiles()
+            }
+            if store.detachedConfigs.isEmpty {
+                await store.refreshDetachedConfigs(silent: true)
+            }
+            if store.compiledProfile == nil {
+                await store.refreshCompiledProfile()
+            }
+            if store.rawProfileText.isEmpty && !store.rawProfileDirty {
+                await store.refreshRawProfile(force: false)
+            }
         }
         .sheet(isPresented: $showImportWizard) {
             SurgeImportWizardSheet(store: store, isPresented: $showImportWizard)
+                .velumPresentationAppearance()
         }
         .sheet(isPresented: $showCreateSheet) {
             createProfileSheet
+                .velumPresentationAppearance()
         }
         .sheet(isPresented: $showInstallUrlSheet) {
             installFromUrlSheet
+                .velumPresentationAppearance()
         }
         .alert("Unsaved Changes in \(currentFilenameLabel)", isPresented: $showUnsavedSwitchAlert) {
             Button("Save & Switch") {
@@ -237,10 +281,14 @@ public struct ProfilesDashboardView: View {
                 .frame(width: 7, height: 7)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(profile.name)
-                    .font(.system(size: 12.5, weight: isEditingActive ? .semibold : .medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                VelumTruncatingText(
+                    profile.name,
+                    tooltip: "\(profile.name).conf (\(profile.proxyCount) proxies, \(profile.ruleCount) rules)",
+                    truncationMode: .middle,
+                    monospaced: false,
+                    fontSize: 12.5,
+                    fontWeight: isEditingActive ? .semibold : .medium
+                )
                 Text("\(profile.proxyCount) proxies \u{00B7} \(profile.ruleCount) rules")
                     .font(.system(size: 10.5).monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -300,10 +348,14 @@ public struct ProfilesDashboardView: View {
                 .foregroundStyle(item.referencedByActive ? Color.accentColor : Color.secondary)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(item.filename)
-                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular).monospaced())
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                VelumTruncatingText(
+                    item.filename,
+                    tooltip: item.filename,
+                    truncationMode: .middle,
+                    monospaced: true,
+                    fontSize: 12,
+                    fontWeight: isSelected ? .semibold : .regular
+                )
                 HStack(spacing: 5) {
                     Text(VelumFormatters.bytes(item.sizeBytes))
                         .font(.system(size: 10).monospacedDigit())
@@ -353,21 +405,45 @@ public struct ProfilesDashboardView: View {
 
     private var profileFolderFooter: some View {
         let profileDir = store.daemonSettings?.profileDir ?? ""
+        let resolvedDisplayPath = profileDir.isEmpty
+            ? "/Library/Application Support/Velum"
+            : (profileDir as NSString).abbreviatingWithTildeInPath
         let autoReload = store.daemonSettings?.autoReloadProfile ?? true
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "folder")
-                    .font(.caption)
+                Text("Profile Folder")
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Text(profileDir.isEmpty ? "Default folder" : (profileDir as NSString).lastPathComponent)
-                    .font(.caption.monospaced())
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(profileDir)
                 Spacer()
                 #if os(macOS)
-                Button("Change...") {
+                if !profileDir.isEmpty {
+                    Button {
+                        VelumPlatformBridge.revealFileInFinder?(profileDir)
+                    } label: {
+                        Image(systemName: "arrow.up.forward.square")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Reveal Profile Folder in Finder")
+                }
+                #endif
+            }
+
+            let fullProfileDir = profileDir.isEmpty ? "/Library/Application Support/Velum" : profileDir
+            VelumTruncatingText(
+                resolvedDisplayPath,
+                tooltip: fullProfileDir,
+                truncationMode: .middle,
+                monospaced: true,
+                fontSize: 11,
+                isSecondary: true
+            )
+
+            HStack(spacing: 8) {
+                #if os(macOS)
+                Button("Choose Folder...") {
                     chooseProfileFolder()
                 }
                 .buttonStyle(.bordered)
@@ -375,26 +451,28 @@ public struct ProfilesDashboardView: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .disabled(store.isBusy)
                 #endif
-            }
 
-            Toggle(
-                "Auto-Reload",
-                isOn: Binding(
-                    get: { autoReload },
-                    set: { next in
-                        Task {
-                            _ = await store.updateDaemonSettings(
-                                DaemonSettingsPatch(autoReloadProfile: next)
-                            )
+                Spacer(minLength: 4)
+
+                Toggle(
+                    "Auto-Reload",
+                    isOn: Binding(
+                        get: { autoReload },
+                        set: { next in
+                            Task {
+                                _ = await store.updateDaemonSettings(
+                                    DaemonSettingsPatch(autoReloadProfile: next)
+                                )
+                            }
                         }
-                    }
+                    )
                 )
-            )
-            #if os(macOS)
-            .toggleStyle(.checkbox)
-            #endif
-            .controlSize(.small)
-            .disabled(store.isBusy)
+                #if os(macOS)
+                .toggleStyle(.checkbox)
+                #endif
+                .controlSize(.small)
+                .disabled(store.isBusy)
+            }
         }
         .padding(10)
     }
@@ -403,16 +481,23 @@ public struct ProfilesDashboardView: View {
 
     private var rightCodeEditorPane: some View {
         let warnings = store.compiledProfile?.warnings ?? []
+        let editorFullPath: String = {
+            if let dir = store.daemonSettings?.profileDir, !dir.isEmpty {
+                return (dir as NSString).appendingPathComponent(currentFilenameLabel)
+            }
+            return currentFilenameLabel
+        }()
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text(currentFilenameLabel)
-                    .font(.subheadline.monospaced().weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    #if !os(tvOS)
-                    .help(currentFilenameLabel)
-                    #endif
+                VelumTruncatingText(
+                    currentFilenameLabel,
+                    tooltip: editorFullPath,
+                    truncationMode: .middle,
+                    monospaced: true,
+                    fontSize: 13,
+                    fontWeight: .semibold
+                )
                 if isCurrentEditorDirty {
                     CapabilityChip("Unsaved", tint: .orange)
                 }
@@ -666,12 +751,14 @@ public struct ProfilesDashboardView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("New Profile")
                 .font(.headline)
+            SheetErrorBanner(store: store)
             TextField("Profile Name", text: $newProfileName)
                 .velumRoundedTextField()
             HStack {
                 Spacer()
                 Button("Cancel") { showCreateSheet = false }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("Create") {
                     let trimmed = newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
@@ -691,12 +778,14 @@ public struct ProfilesDashboardView: View {
         #if os(macOS)
         .frame(minWidth: 340)
         #endif
+        .onAppear { store.dismissError() }
     }
 
     private var installFromUrlSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Install Profile from URL")
                 .font(.headline)
+            SheetErrorBanner(store: store)
             TextField("https://example.com/profile.conf", text: $remoteProfileUrl)
                 .velumRoundedTextField()
                 .font(.caption.monospaced())
@@ -707,6 +796,7 @@ public struct ProfilesDashboardView: View {
                 Spacer()
                 Button("Cancel") { showInstallUrlSheet = false }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("Install") {
                     let url = remoteProfileUrl.trimmingCharacters(in: .whitespacesAndNewlines)
                     let nameTrim = remoteProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -731,6 +821,7 @@ public struct ProfilesDashboardView: View {
         #if os(macOS)
         .frame(minWidth: 440)
         #endif
+        .onAppear { store.dismissError() }
     }
 
     private func suggestedProfileName() -> String {
@@ -833,6 +924,8 @@ public struct ModulesAndHostsDashboardView: View {
     @State private var isLoadingModuleSource: Bool = false
     @State private var moduleSourceSavedNotice: Bool = false
     @State private var updatingModuleTarget: String? = nil
+    @State private var pendingModuleSelectionId: String? = nil
+    @State private var showUnsavedModuleSwitchAlert: Bool = false
 
     // Local [Host] state
     @State private var showAddHostSheet: Bool = false
@@ -909,12 +1002,12 @@ public struct ModulesAndHostsDashboardView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                if subSection == .modules {
+                if subSection == .modules && hasRemoteModules {
                     VelumToolbarSecondaryButton(
                         title: updatingModuleTarget == "__all__" ? "Updating..." : "Update All",
                         systemImage: "arrow.clockwise",
                         helpText: "Refresh all remote HTTP(S) modules (also auto-checked every 12h)",
-                        isDisabled: store.isBusy || updatingModuleTarget != nil || !hasRemoteModules
+                        isDisabled: store.isBusy || updatingModuleTarget != nil
                     ) {
                         triggerRemoteModuleRefresh(id: nil)
                     }
@@ -934,17 +1027,37 @@ public struct ModulesAndHostsDashboardView: View {
         }
         #endif
         .task {
-            await store.refreshModules()
-            await store.refreshCompiledProfile()
+            if store.modules.isEmpty {
+                await store.refreshModules()
+            }
+            if store.compiledProfile == nil {
+                await store.refreshCompiledProfile()
+            }
             if selectedModuleId == nil {
                 selectedModuleId = store.modules.first?.id
             }
         }
         .sheet(isPresented: $showInstallModuleSheet) {
             InstallSgModuleSheet(store: store, isPresented: $showInstallModuleSheet)
+                .velumPresentationAppearance()
         }
         .sheet(isPresented: $showAddHostSheet) {
             hostEditorSheet
+                .velumPresentationAppearance()
+        }
+        .alert("Unsaved Changes in Module Source", isPresented: $showUnsavedModuleSwitchAlert) {
+            Button("Discard Changes", role: .destructive) {
+                moduleSourceDraft = moduleSourceOriginal
+                if let next = pendingModuleSelectionId {
+                    selectedModuleId = next
+                }
+                pendingModuleSelectionId = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingModuleSelectionId = nil
+            }
+        } message: {
+            Text("Discard your unsaved .sgmodule edits before switching to another module?")
         }
     }
 
@@ -1080,13 +1193,42 @@ public struct ModulesAndHostsDashboardView: View {
         }
     }
 
+    private var moduleSelectionBinding: Binding<String?> {
+        Binding(
+            get: { selectedModuleId },
+            set: { next in
+                guard next != selectedModuleId else { return }
+                if let loadedId = loadedModuleSourceId,
+                   loadedId == selectedModule?.id,
+                   moduleSourceDraft != moduleSourceOriginal
+                {
+                    pendingModuleSelectionId = next
+                    showUnsavedModuleSwitchAlert = true
+                } else {
+                    selectedModuleId = next
+                }
+            }
+        )
+    }
+
     private var moduleListPane: some View {
-        List(store.modules, selection: $selectedModuleId) { mod in
+        List(store.modules, selection: moduleSelectionBinding) { mod in
             let isSelected = selectedModule?.id == mod.id
             let info = Self.describeOverlay(for: mod)
             let subtitleWithTime: String = {
                 guard let ts = mod.updatedUnixSecs else { return info.listSubtitle }
                 return "\(info.listSubtitle) \u{00B7} \(VelumFormatters.unixSeconds(ts))"
+            }()
+            let rowTooltip: String = {
+                var lines = [
+                    "\(mod.name) (\(mod.id))",
+                    info.overlaySummary,
+                ]
+                if let url = mod.urlRedacted, !url.isEmpty {
+                    lines.append("Source: \(url)")
+                }
+                lines.append("Updated: \(VelumFormatters.unixSeconds(mod.updatedUnixSecs))")
+                return lines.joined(separator: "\n")
             }()
             HStack(spacing: 8) {
                 Toggle(
@@ -1104,9 +1246,14 @@ public struct ModulesAndHostsDashboardView: View {
                 .disabled(store.isBusy)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(mod.name)
-                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                        .lineLimit(1)
+                    VelumTruncatingText(
+                        mod.name,
+                        tooltip: rowTooltip,
+                        truncationMode: .tail,
+                        monospaced: false,
+                        fontSize: 12.5,
+                        fontWeight: isSelected ? .semibold : .regular
+                    )
                     Text(subtitleWithTime)
                         .font(.caption2)
                         .foregroundStyle(info.isUnsupportedWarning ? Color.orange : Color.secondary)
@@ -1117,9 +1264,7 @@ public struct ModulesAndHostsDashboardView: View {
             .padding(.vertical, 2)
             .tag(mod.id)
             #if !os(tvOS)
-            .help(
-                "\(mod.name) (\(mod.id))\n\(info.overlaySummary)\nUpdated: \(VelumFormatters.unixSeconds(mod.updatedUnixSecs))"
-            )
+            .help(rowTooltip)
             #endif
         }
         #if os(macOS)
@@ -1195,7 +1340,20 @@ public struct ModulesAndHostsDashboardView: View {
                         detailRow("Effect", value: info.overlaySummary)
                         detailRow("Updated", value: updatedSummary)
                         if let url = mod.urlRedacted, !url.isEmpty {
-                            detailRow("Source", value: url)
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text("Source")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 115, alignment: .leading)
+                                VelumTruncatingText(
+                                    url,
+                                    tooltip: url,
+                                    truncationMode: .middle,
+                                    monospaced: true,
+                                    fontSize: 11.5
+                                )
+                                Spacer(minLength: 0)
+                            }
                         }
                     }
                     .velumPane()
@@ -1269,14 +1427,14 @@ public struct ModulesAndHostsDashboardView: View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 VelumSectionEyebrow("Module Source (.sgmodule)")
-                Text("\(mod.id).sgmodule")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    #if !os(tvOS)
-                    .help("\(mod.id).sgmodule")
-                    #endif
+                VelumTruncatingText(
+                    "\(mod.id).sgmodule",
+                    tooltip: "\(mod.id).sgmodule",
+                    truncationMode: .middle,
+                    monospaced: true,
+                    fontSize: 11.5,
+                    isSecondary: true
+                )
                 if isEdited {
                     CapabilityChip("Edited", tint: .orange)
                 } else if moduleSourceSavedNotice && loadedModuleSourceId == mod.id {
@@ -1295,7 +1453,7 @@ public struct ModulesAndHostsDashboardView: View {
                 Button("Save & Apply") {
                     saveModuleSource(for: mod.id)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.mini)
                 .fixedSize(horizontal: true, vertical: false)
                 .disabled(store.isBusy || isLoadingModuleSource || loadedModuleSourceId != mod.id)
@@ -1370,7 +1528,7 @@ public struct ModulesAndHostsDashboardView: View {
                         _ = await store.setModuleArguments(id: mod.id, arguments: payload)
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.mini)
                 .fixedSize(horizontal: true, vertical: false)
                 .disabled(store.isBusy)
@@ -1492,17 +1650,23 @@ public struct ModulesAndHostsDashboardView: View {
                     VStack(spacing: 0) {
                         ForEach(Array(hosts.enumerated()), id: \.element.id) { idx, entry in
                             HStack(spacing: 12) {
-                                Text(entry.host)
-                                    .font(.system(size: 12.5, weight: .medium).monospaced())
-                                    .frame(minWidth: 200, alignment: .leading)
-                                Text(entry.value.surgeText)
-                                    .font(.system(size: 12.5).monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    #if !os(tvOS)
-                                    .help("\(entry.host) = \(entry.value.surgeText)")
-                                    #endif
+                                VelumTruncatingText(
+                                    entry.host,
+                                    tooltip: "\(entry.host) = \(entry.value.surgeText)",
+                                    truncationMode: .middle,
+                                    monospaced: true,
+                                    fontSize: 12.5,
+                                    fontWeight: .medium
+                                )
+                                .frame(minWidth: 200, maxWidth: 320, alignment: .leading)
+                                VelumTruncatingText(
+                                    entry.value.surgeText,
+                                    tooltip: "\(entry.host) = \(entry.value.surgeText)",
+                                    truncationMode: .middle,
+                                    monospaced: true,
+                                    fontSize: 12.5,
+                                    isSecondary: true
+                                )
                                 Spacer()
                                 Button("Edit") {
                                     editingOriginalHost = entry.host
@@ -1552,6 +1716,7 @@ public struct ModulesAndHostsDashboardView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(editingOriginalHost == nil ? "Add [Host] Mapping" : "Edit [Host] Mapping")
                 .font(.headline)
+            SheetErrorBanner(store: store)
             TextField("Host pattern (e.g. *.lan or router.local)", text: $newHostPattern)
                 .velumRoundedTextField()
                 .font(.caption.monospaced())
@@ -1562,6 +1727,7 @@ public struct ModulesAndHostsDashboardView: View {
                 Spacer()
                 Button("Cancel") { showAddHostSheet = false }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("Save") {
                     saveHostMapping()
                 }
@@ -1577,6 +1743,7 @@ public struct ModulesAndHostsDashboardView: View {
         #if os(macOS)
         .frame(minWidth: 420)
         #endif
+        .onAppear { store.dismissError() }
     }
 
     private func saveHostMapping() {

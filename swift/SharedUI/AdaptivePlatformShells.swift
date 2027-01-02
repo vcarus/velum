@@ -64,6 +64,7 @@ public struct VelumIOSRootView: View {
             RuleEditorSheet(store: store, seed: seed) {
                 navigation.pendingRuleSeed = nil
             }
+            .velumPresentationAppearance()
         }
     }
 }
@@ -108,12 +109,12 @@ public struct VelumTvOSRootView: View {
             }
             Spacer()
             Button {
-                let next = !(store.overview?.enhancedModeEnabled ?? false)
+                let next = !store.isEnhancedModeEnabled
                 Task { await store.setEnhancedMode(next) }
             } label: {
                 Label(
-                    (store.overview?.enhancedModeEnabled ?? false) ? "Disconnect Tunnel" : "Connect Tunnel",
-                    systemImage: (store.overview?.enhancedModeEnabled ?? false) ? "stop.circle.fill" : "play.circle.fill"
+                    store.isEnhancedModeEnabled ? "Disconnect Tunnel" : "Connect Tunnel",
+                    systemImage: store.isEnhancedModeEnabled ? "stop.circle.fill" : "play.circle.fill"
                 )
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)

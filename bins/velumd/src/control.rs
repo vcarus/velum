@@ -2,7 +2,7 @@
 //! `velumctl` and `Velum.app`, plus a `tracing` layer feeding [`velum_control::RedactedLogBuffer`]
 //! (V001).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -40,8 +40,8 @@ use crate::dns_builder::run_dns_probe;
 use crate::engine::{
     BUILTIN_DEFAULT_PROFILE, CaptiveBypassError, DEFAULT_PROBE_HTTP_URL, DEFAULT_PROBE_UDP_TARGET,
     DaemonState, atomic_write_private_file, materialize_default_profile_if_needed,
-    parse_udp_probe_spec, pick_tier2_dns_policy, validate_profile_text_with_modules,
-    validated_default_utun_mtu,
+    parse_udp_probe_spec, pick_tier2_dns_policy, proxy_chips, proxy_kind_str, proxy_underlying,
+    validate_profile_text_with_modules, validated_default_utun_mtu,
 };
 use crate::modules::{
     ModuleRecord, build_module_views, derive_module_id, is_safe_module_id, load_module_registry,
@@ -55,6 +55,13 @@ use crate::tun_bridge::EnhancedModeError;
 /// Default Fake-TLS cover domain used when regenerating an `ee` secret without an explicit
 /// `--cover-domain` override.
 const DEFAULT_MTPROTO_COVER_DOMAIN: &str = "www.cloudflare.com";
+
+/// Resolved `(tcp_rtt_ms, udp_rtt_ms, ewma_score_ms, in_cooldown, last_probe_failed)` tuple
+/// propagated transitively across nested `[Proxy Group]` cards.
+type ResolvedGroupTelemetry = (Option<u64>, Option<u64>, Option<u64>, bool, bool);
+
+/// Per-poll memoized `(country, asn, as_org)` GeoIP lookup entry.
+type GeoAsnMemo = (Option<String>, Option<u32>, Option<String>);
 
 /// Control RPC request handler backed by [`DaemonState`].
 pub(crate) struct DaemonControlHandler {
@@ -402,7 +409,14 @@ impl DaemonControlHandler {
             .clone_overview_fields();
         let (active_tcp_flows, active_udp_flows) = self.state.flow_tracker.active_counts();
         let totals = self.state.flow_tracker.totals();
-        let (upload_bps, download_bps, sparkline_up_bps, sparkline_down_bps) = {
+        let (
+            upload_bps,
+            download_bps,
+            sparkline_up_bps,
+            sparkline_down_bps,
+            sparkline_sample_seq,
+            sparkline_latest_unix_secs,
+        ) = {
             let sp = self
                 .state
                 .sparkline
@@ -413,6 +427,8 @@ impl DaemonControlHandler {
                 sp.download_bps,
                 sp.up_samples.iter().copied().collect(),
                 sp.down_samples.iter().copied().collect(),
+                sp.sample_seq,
+                sp.latest_unix_secs,
             )
         };
         let primary_interface = self.state.iface_monitor.current().map(|iface| iface.name);
@@ -435,6 +451,8 @@ impl DaemonControlHandler {
             download_bps,
             sparkline_up_bps,
             sparkline_down_bps,
+            sparkline_sample_seq,
+            sparkline_latest_unix_secs,
             active_tcp_flows,
             active_udp_flows,
             traffic_totals: TrafficTotals {
@@ -485,6 +503,8 @@ impl DaemonControlHandler {
             resources_missing,
             required_resources_missing,
             enabled_modules,
+            mut root_policies,
+            rule_resources,
         ) = {
             let guard = self
                 .state
@@ -522,6 +542,14 @@ impl DaemonControlHandler {
             }
             let res_missing = res_total.saturating_sub(res_cached);
             let mods = guard.module_reports.len();
+            let roots: Vec<String> = guard
+                .profile
+                .rules
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|r| r.policy.clone())
+                .collect();
+            let resources = Arc::clone(&guard.rule_resources);
             (
                 g.ipv6,
                 g.ipv6_vif,
@@ -533,8 +561,89 @@ impl DaemonControlHandler {
                 res_missing,
                 req_missing,
                 mods,
+                roots,
+                resources,
             )
         };
+        match overview.outbound_mode {
+            OutboundMode::Direct => {
+                root_policies.clear();
+            }
+            OutboundMode::Global => {
+                root_policies.clear();
+                if let Some(ref global_policy) = overview.global_policy {
+                    root_policies.push(global_policy.clone());
+                }
+            }
+            OutboundMode::Rule => {
+                let temp_rules = self
+                    .state
+                    .temp_rules
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                for line in temp_rules.iter() {
+                    if let Ok(velum_rule_engine::ParsedRuleLine::Rule { rule, .. }) =
+                        velum_rule_engine::parse_rule_line(line, 1, &rule_resources)
+                        && let RuleAction::Policy(policy_name) = rule.action
+                    {
+                        root_policies.push(policy_name);
+                    }
+                }
+            }
+        }
+
+        // Compute active reachable policy groups for the active outbound mode so unselected
+        // standby `select` groups never trigger false warnings.
+        let group_by_name: HashMap<&str, &ProxyGroupCard> = policies
+            .groups
+            .iter()
+            .map(|g| (g.name.as_str(), g))
+            .collect();
+        let mut reachable_groups: HashSet<String> = HashSet::new();
+        let had_rule_roots = !root_policies.is_empty();
+        let mut bfs_queue: Vec<String> = Vec::new();
+        for policy_name in root_policies {
+            if group_by_name.contains_key(policy_name.as_str())
+                && reachable_groups.insert(policy_name.clone())
+            {
+                bfs_queue.push(policy_name);
+            }
+        }
+        while let Some(cur) = bfs_queue.pop() {
+            if let Some(grp) = group_by_name.get(cur.as_str()) {
+                match grp.kind {
+                    ProxyGroupKind::Select => {
+                        if let Some(ref sel) = grp.selected
+                            && group_by_name.contains_key(sel.as_str())
+                            && reachable_groups.insert(sel.clone())
+                        {
+                            bfs_queue.push(sel.clone());
+                        }
+                    }
+                    ProxyGroupKind::Smart => {
+                        for m in &grp.members {
+                            if group_by_name.contains_key(m.name.as_str())
+                                && reachable_groups.insert(m.name.clone())
+                            {
+                                bfs_queue.push(m.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if overview.outbound_mode == OutboundMode::Rule
+            && !had_rule_roots
+            && reachable_groups.is_empty()
+            && !policies.groups.is_empty()
+        {
+            for grp in &policies.groups {
+                if !grp.hidden {
+                    reachable_groups.insert(grp.name.clone());
+                }
+            }
+        }
+
         let dns_engine = self.state.dns_resolver.load();
         let fake_ip_allocated = Some(dns_engine.pool().len());
         let fake_ip_capacity = Some(dns_engine.pool().capacity());
@@ -542,36 +651,57 @@ impl DaemonControlHandler {
         let network_generation = self.state.iface_monitor.generation();
         let lockdown_str = format_lockdown_state(overview.lockdown_state);
 
-        let mut dead_tested_groups: Vec<String> = Vec::new();
+        let mut failed_selected_groups: Vec<String> = Vec::new();
+        let mut zero_alive_groups: Vec<String> = Vec::new();
         let mut policy_groups = Vec::with_capacity(policies.groups.len());
         for grp in &policies.groups {
+            let is_failed = |m: &GroupMemberStatus| m.in_cooldown || m.last_probe_failed;
+            let is_tested = |m: &GroupMemberStatus| {
+                m.tcp_rtt_ms.is_some()
+                    || m.udp_rtt_ms.is_some()
+                    || m.ewma_score_ms.is_some()
+                    || is_failed(m)
+                    || is_builtin_policy_name(&m.name)
+            };
             let any_probed = grp.members.iter().any(|m| {
                 m.tcp_rtt_ms.is_some()
                     || m.udp_rtt_ms.is_some()
                     || m.ewma_score_ms.is_some()
-                    || m.in_cooldown
-                    || m.last_probe_failed
+                    || is_failed(m)
             });
-            let alive_count = if any_probed {
-                grp.members
-                    .iter()
-                    .filter(|m| {
-                        !m.in_cooldown
-                            && !m.last_probe_failed
-                            && (m.tcp_rtt_ms.is_some()
-                                || m.udp_rtt_ms.is_some()
-                                || m.ewma_score_ms.is_some()
-                                || is_builtin_policy_name(&m.name))
-                    })
-                    .count()
-            } else {
-                grp.members
-                    .iter()
-                    .filter(|m| !m.in_cooldown && !m.last_probe_failed)
-                    .count()
-            };
-            if any_probed && alive_count == 0 && !grp.members.is_empty() {
-                dead_tested_groups.push(grp.name.clone());
+            // Never count untested standby members as dead; only explicitly failed or in-cooldown
+            // members are excluded from `alive_count`.
+            let alive_count = grp.members.iter().filter(|m| !is_failed(m)).count();
+            let all_tested = !grp.members.is_empty() && grp.members.iter().all(is_tested);
+            let selected_failed = grp
+                .selected
+                .as_deref()
+                .and_then(|sel| grp.members.iter().find(|m| m.name == sel))
+                .is_some_and(is_failed);
+            let tested_alive_count = grp
+                .members
+                .iter()
+                .filter(|m| {
+                    !is_failed(m)
+                        && (m.tcp_rtt_ms.is_some()
+                            || m.udp_rtt_ms.is_some()
+                            || m.ewma_score_ms.is_some()
+                            || is_builtin_policy_name(&m.name))
+                })
+                .count();
+            if reachable_groups.contains(&grp.name) && !grp.members.is_empty() {
+                let is_zero_alive = match grp.kind {
+                    ProxyGroupKind::Select => all_tested && alive_count == 0,
+                    ProxyGroupKind::Smart => {
+                        (all_tested && alive_count == 0)
+                            || (any_probed && selected_failed && tested_alive_count == 0)
+                    }
+                };
+                if is_zero_alive {
+                    zero_alive_groups.push(grp.name.clone());
+                } else if grp.kind == ProxyGroupKind::Select && selected_failed && alive_count > 0 {
+                    failed_selected_groups.push(grp.name.clone());
+                }
             }
             let selected_latency = grp.selected.as_deref().and_then(|sel| {
                 grp.members
@@ -711,42 +841,56 @@ impl DaemonControlHandler {
                 DoctorCheck {
                     id: "dns".to_owned(),
                     status: DoctorCheckStatus::Warn,
-                    summary: "no Tier-1 DNS servers configured while Enhanced Mode is active"
-                        .to_owned(),
+                    summary:
+                        "no Encrypted DNS (Direct) servers configured while Enhanced Mode is active"
+                            .to_owned(),
                 }
             } else {
                 DoctorCheck {
                     id: "dns".to_owned(),
                     status: DoctorCheckStatus::Pass,
                     summary: format!(
-                        "{} Tier-1 server(s); Tier-2 {}",
+                        "{} Encrypted DNS (Direct) server(s); Remote Rule DNS {}",
                         tier1_dns_servers.len(),
                         if tier2_dns_configured {
                             "configured"
                         } else {
-                            "not configured"
+                            "not configured (optional)"
                         }
                     ),
                 }
             },
         );
-        checks.push(if !dead_tested_groups.is_empty() {
-            DoctorCheck {
-                id: "policy_groups".to_owned(),
-                status: DoctorCheckStatus::Warn,
-                summary: format!(
-                    "{} group(s) have 0 alive tested members: {}",
-                    dead_tested_groups.len(),
-                    dead_tested_groups.join(", ")
-                ),
-            }
-        } else {
-            DoctorCheck {
-                id: "policy_groups".to_owned(),
-                status: DoctorCheckStatus::Pass,
-                summary: format!("{} policy group(s) healthy", policy_groups.len()),
-            }
-        });
+        checks.push(
+            if !failed_selected_groups.is_empty() || !zero_alive_groups.is_empty() {
+                let mut parts = Vec::new();
+                if !failed_selected_groups.is_empty() {
+                    parts.push(format!(
+                        "{} active group(s) have failed selected member: {}",
+                        failed_selected_groups.len(),
+                        failed_selected_groups.join(", ")
+                    ));
+                }
+                if !zero_alive_groups.is_empty() {
+                    parts.push(format!(
+                        "{} active group(s) have 0 alive tested members: {}",
+                        zero_alive_groups.len(),
+                        zero_alive_groups.join(", ")
+                    ));
+                }
+                DoctorCheck {
+                    id: "policy_groups".to_owned(),
+                    status: DoctorCheckStatus::Warn,
+                    summary: parts.join("; "),
+                }
+            } else {
+                DoctorCheck {
+                    id: "policy_groups".to_owned(),
+                    status: DoctorCheckStatus::Pass,
+                    summary: format!("{} policy group(s) healthy", policy_groups.len()),
+                }
+            },
+        );
         checks.push(if required_resources_missing > 0 {
             DoctorCheck {
                 id: "external_resources".to_owned(),
@@ -922,34 +1066,21 @@ impl DaemonControlHandler {
 
     fn build_policies(&self) -> PoliciesSnapshot {
         let policy_snap = self.state.policy_lookup.load();
-        let profile = self
-            .state
-            .active_profile
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .profile
-            .clone();
+        let profile = Arc::clone(
+            &self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .profile,
+        );
         let tel = self
             .state
             .telemetry
             .read()
             .unwrap_or_else(|p| p.into_inner());
 
-        let proxy_meta: BTreeMap<String, (Vec<String>, Option<String>)> = profile
-            .proxies
-            .iter()
-            .map(|p| {
-                (
-                    p.name.clone(),
-                    (
-                        proxy_chips(&p.config),
-                        proxy_underlying(&p.config).map(str::to_owned),
-                    ),
-                )
-            })
-            .collect();
-
-        let groups = policy_snap
+        let mut groups: Vec<ProxyGroupCard> = policy_snap
             .registry
             .all_group_snapshots()
             .into_iter()
@@ -959,24 +1090,27 @@ impl DaemonControlHandler {
                     .into_iter()
                     .map(|m| {
                         let name = m.name.to_string();
-                        let (chips, underlying) = proxy_meta
+                        let (chips, underlying) = policy_snap
+                            .proxy_meta
                             .get(&name)
-                            .cloned()
+                            .map(|(_, c, up)| (c.clone(), up.clone()))
                             .unwrap_or_else(|| (Vec::new(), None));
-                        let failed = tel.proxy_probe_failed.contains(&name);
-                        // Evict stale pre-failure RTTs from snapshot projection so failed members
-                        // render `Failed` badges consistently across menu re-opens (V008).
-                        let tcp_rtt = if failed || m.in_cooldown {
+                        let tcp_failed = tel.proxy_tcp_probe_failed.contains(&name);
+                        let udp_failed = tel.proxy_udp_probe_failed.contains(&name);
+                        // Separate TCP and UDP probe failures so a failed UDP probe on a TCP-only
+                        // proxy never hides its valid TCP RTT, and prefer fresh single-policy TCP
+                        // telemetry over stale group `m.last_rtt_ms` (V008).
+                        let tcp_rtt = if tcp_failed || m.in_cooldown {
                             None
                         } else {
-                            m.last_rtt_ms
-                                .or_else(|| tel.proxy_tcp_rtt.get(&name).copied())
+                            tel.proxy_tcp_rtt.get(&name).copied().or(m.last_rtt_ms)
                         };
-                        let udp_rtt = if failed || m.in_cooldown {
+                        let udp_rtt = if udp_failed || m.in_cooldown {
                             None
                         } else {
                             tel.proxy_udp_rtt.get(&name).copied()
                         };
+                        let failed = tcp_failed || (udp_failed && tcp_rtt.is_none());
                         let ewma = m.ewma_rtt_ms.and_then(f64_ms_to_u64);
                         GroupMemberStatus {
                             name,
@@ -1008,6 +1142,43 @@ impl DaemonControlHandler {
             })
             .collect();
 
+        // Bounded transitive resolution pass (cycle-guarded up to depth 16 following
+        // `sub_group.selected`) so nested group members inherit the resolved leaf member's
+        // latency and failure status when their own values are unset.
+        let group_idx: HashMap<String, usize> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.name.clone(), i))
+            .collect();
+        let resolved_by_group: HashMap<String, ResolvedGroupTelemetry> = groups
+            .iter()
+            .filter_map(|g| {
+                resolve_nested_group_telemetry(&g.name, &groups, &group_idx)
+                    .map(|vals| (g.name.clone(), vals))
+            })
+            .collect();
+        for grp in &mut groups {
+            for m in &mut grp.members {
+                if let Some(&(tcp, udp, ewma, cooldown, failed)) = resolved_by_group.get(&m.name) {
+                    if m.tcp_rtt_ms.is_none() {
+                        m.tcp_rtt_ms = tcp;
+                    }
+                    if m.udp_rtt_ms.is_none() {
+                        m.udp_rtt_ms = udp;
+                    }
+                    if m.ewma_score_ms.is_none() {
+                        m.ewma_score_ms = ewma;
+                    }
+                    if !m.in_cooldown {
+                        m.in_cooldown = cooldown;
+                    }
+                    if !m.last_probe_failed {
+                        m.last_probe_failed = failed;
+                    }
+                }
+            }
+        }
+
         let proxies = profile
             .proxies
             .iter()
@@ -1019,23 +1190,38 @@ impl DaemonControlHandler {
                     .unwrap_or_else(|| {
                         !matches!(p.config, ProxyConfig::BuiltIn(BuiltInPolicy::Reject))
                     });
-                let failed = tel.proxy_probe_failed.contains(&p.name);
+                let tcp_failed = tel.proxy_tcp_probe_failed.contains(&p.name);
+                let udp_failed = tel.proxy_udp_probe_failed.contains(&p.name);
+                let tcp_rtt_ms = if tcp_failed {
+                    None
+                } else {
+                    tel.proxy_tcp_rtt.get(&p.name).copied()
+                };
+                let udp_rtt_ms = if udp_failed {
+                    None
+                } else {
+                    tel.proxy_udp_rtt.get(&p.name).copied()
+                };
+                let failed = tcp_failed || (udp_failed && tcp_rtt_ms.is_none());
+                let (kind, protocol_chips, underlying_proxy) = policy_snap
+                    .proxy_meta
+                    .get(&p.name)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        (
+                            proxy_kind_str(&p.config).to_owned(),
+                            proxy_chips(&p.config),
+                            proxy_underlying(&p.config).map(str::to_owned),
+                        )
+                    });
                 PolicyCard {
                     name: p.name.clone(),
-                    kind: proxy_kind_str(&p.config).to_owned(),
-                    protocol_chips: proxy_chips(&p.config),
-                    underlying_proxy: proxy_underlying(&p.config).map(str::to_owned),
+                    kind,
+                    protocol_chips,
+                    underlying_proxy,
                     supports_udp,
-                    tcp_rtt_ms: if failed {
-                        None
-                    } else {
-                        tel.proxy_tcp_rtt.get(&p.name).copied()
-                    },
-                    udp_rtt_ms: if failed {
-                        None
-                    } else {
-                        tel.proxy_udp_rtt.get(&p.name).copied()
-                    },
+                    tcp_rtt_ms,
+                    udp_rtt_ms,
                     last_probe_failed: failed,
                     avoided: policy_snap.registry.is_policy_avoided(&p.name),
                 }
@@ -1109,7 +1295,7 @@ impl DaemonControlHandler {
                             .write()
                             .unwrap_or_else(|p| p.into_inner());
                         tel.proxy_udp_rtt.insert(policy.to_owned(), ms);
-                        tel.proxy_probe_failed.remove(policy);
+                        tel.proxy_udp_probe_failed.remove(policy);
                     }
                     LatencyProbeResult {
                         policy: policy.to_owned(),
@@ -1126,7 +1312,7 @@ impl DaemonControlHandler {
                             .write()
                             .unwrap_or_else(|p| p.into_inner());
                         tel.proxy_udp_rtt.remove(policy);
-                        tel.proxy_probe_failed.insert(policy.to_owned());
+                        tel.proxy_udp_probe_failed.insert(policy.to_owned());
                     }
                     LatencyProbeResult {
                         policy: policy.to_owned(),
@@ -1147,7 +1333,7 @@ impl DaemonControlHandler {
                             .write()
                             .unwrap_or_else(|p| p.into_inner());
                         tel.proxy_tcp_rtt.insert(policy.to_owned(), ms);
-                        tel.proxy_probe_failed.remove(policy);
+                        tel.proxy_tcp_probe_failed.remove(policy);
                     }
                     LatencyProbeResult {
                         policy: policy.to_owned(),
@@ -1164,7 +1350,7 @@ impl DaemonControlHandler {
                             .write()
                             .unwrap_or_else(|p| p.into_inner());
                         tel.proxy_tcp_rtt.remove(policy);
-                        tel.proxy_probe_failed.insert(policy.to_owned());
+                        tel.proxy_tcp_probe_failed.insert(policy.to_owned());
                     }
                     LatencyProbeResult {
                         policy: policy.to_owned(),
@@ -1208,17 +1394,17 @@ impl DaemonControlHandler {
                         {
                             if udp {
                                 tel.proxy_udp_rtt.insert(name.clone(), ms);
+                                tel.proxy_udp_probe_failed.remove(&name);
                             } else {
                                 tel.proxy_tcp_rtt.insert(name.clone(), ms);
+                                tel.proxy_tcp_probe_failed.remove(&name);
                             }
-                            tel.proxy_probe_failed.remove(&name);
+                        } else if udp {
+                            tel.proxy_udp_rtt.remove(&name);
+                            tel.proxy_udp_probe_failed.insert(name.clone());
                         } else {
-                            if udp {
-                                tel.proxy_udp_rtt.remove(&name);
-                            } else {
-                                tel.proxy_tcp_rtt.remove(&name);
-                            }
-                            tel.proxy_probe_failed.insert(name.clone());
+                            tel.proxy_tcp_rtt.remove(&name);
+                            tel.proxy_tcp_probe_failed.insert(name.clone());
                         }
                         LatencyProbeResult {
                             policy: name,
@@ -1273,6 +1459,7 @@ impl DaemonControlHandler {
             .query
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase());
+        let mut geo_cache: HashMap<IpAddr, GeoAsnMemo> = HashMap::new();
         raw.into_iter()
             .filter(|snap| {
                 if let Some(ref pol) = filter.policy
@@ -1306,7 +1493,7 @@ impl DaemonControlHandler {
                 }
                 true
             })
-            .map(|flow| flow_to_connection_snapshot(flow, geo_asn.as_ref()))
+            .map(|flow| flow_to_connection_snapshot(flow, geo_asn.as_ref(), &mut geo_cache))
             .collect()
     }
 
@@ -1699,7 +1886,8 @@ impl DaemonControlHandler {
                         .unwrap_or_else(|p| p.into_inner());
                     tel.proxy_tcp_rtt.clear();
                     tel.proxy_udp_rtt.clear();
-                    tel.proxy_probe_failed.clear();
+                    tel.proxy_tcp_probe_failed.clear();
+                    tel.proxy_udp_probe_failed.clear();
                 }
                 self.persist_active_profile_name(name);
                 ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled))
@@ -3353,18 +3541,235 @@ impl DaemonControlHandler {
 
     fn handle_query_fake_ip(&self, query: Option<&str>, limit: usize) -> ControlResponse {
         let cap = if limit == 0 { 100 } else { limit.min(1000) };
-        let entries = self
+        let q_lower = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let matches_query = |domain: &str,
+                             ip: &str,
+                             source: &str,
+                             server: &str,
+                             resolved_result: Option<&str>,
+                             fake_ip: Option<&str>|
+         -> bool {
+            let Some(ref needle) = q_lower else {
+                return true;
+            };
+            domain.to_ascii_lowercase().contains(needle)
+                || ip.to_ascii_lowercase().contains(needle)
+                || source.to_ascii_lowercase().contains(needle)
+                || server.to_ascii_lowercase().contains(needle)
+                || resolved_result.is_some_and(|r| r.to_ascii_lowercase().contains(needle))
+                || fake_ip.is_some_and(|f| f.to_ascii_lowercase().contains(needle))
+        };
+
+        let resolver = self.state.dns_resolver.load();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut push_unique = |out: &mut Vec<FakeIpEntry>, item: FakeIpEntry| {
+            let key = format!(
+                "{}|{}|{}|{}|{}",
+                item.kind, item.source, item.record_type, item.domain, item.ip
+            );
+            if seen_ids.insert(key) {
+                out.push(item);
+            }
+        };
+
+        // 1. Real-IP upstream cache rows (ordered first), correlated with any Fake-IP allocation.
+        let mut cache_rows = Vec::new();
+        for cached in resolver.snapshot_upstream_cache() {
+            let ip_joined = cached
+                .ips
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if ip_joined.is_empty() {
+                continue;
+            }
+            let correlated_fake = resolver
+                .pool()
+                .peek_by_domain(&cached.domain)
+                .map(|p| p.v4.to_string());
+            let source = match cached.tier {
+                DnsTier::DirectTier1 => "Encrypted DNS (Direct)",
+                DnsTier::RuleTier2 => "Remote Rule DNS",
+            };
+            let record_type = match cached.qtype {
+                velum_dns_fakeip::RecordType::A => "A",
+                velum_dns_fakeip::RecordType::Aaaa => "AAAA",
+                _ => "DNS",
+            };
+            if matches_query(
+                &cached.domain,
+                &ip_joined,
+                source,
+                &cached.server,
+                Some(&ip_joined),
+                correlated_fake.as_deref(),
+            ) {
+                push_unique(
+                    &mut cache_rows,
+                    FakeIpEntry {
+                        ip: ip_joined.clone(),
+                        domain: cached.domain,
+                        kind: "Real-IP Cache".to_owned(),
+                        record_type: record_type.to_owned(),
+                        source: source.to_owned(),
+                        ttl_secs: Some(cached.ttl_secs),
+                        server: cached.server,
+                        resolved_result: Some(ip_joined),
+                        fake_ip: correlated_fake,
+                    },
+                );
+                if cache_rows.len() >= cap {
+                    break;
+                }
+            }
+        }
+
+        // 2. Static `[Host]` rows (ordered second, ahead of pure Fake-IP pool entries).
+        let mut host_rows = Vec::new();
+        let hosts = self
             .state
-            .dns_resolver
-            .load()
-            .pool()
-            .search_entries(query, cap)
-            .into_iter()
-            .map(|(ip, domain)| FakeIpEntry {
-                ip: ip.to_string(),
-                domain,
-            })
-            .collect();
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .hosts
+            .clone();
+        for host_entry in hosts {
+            let target_desc = match host_entry.value {
+                velum_config_surge::HostValue::Ips(ips) => ips
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                velum_config_surge::HostValue::DnsServer(srv) => format!("server:{srv}"),
+                velum_config_surge::HostValue::System => "server:system".to_owned(),
+                velum_config_surge::HostValue::Alias(alias) => alias,
+            };
+            let norm_host = velum_dns_fakeip::normalize_domain_name(&host_entry.host);
+            let is_wildcard = norm_host.contains(['*', '?'])
+                || norm_host.starts_with("+.")
+                || norm_host.starts_with('.');
+            let correlated_fake = if norm_host.is_empty() || is_wildcard {
+                None
+            } else {
+                resolver
+                    .pool()
+                    .peek_by_domain(&norm_host)
+                    .map(|p| p.v4.to_string())
+            };
+            let server = "Profile [Host]";
+            if matches_query(
+                &host_entry.host,
+                &target_desc,
+                "Local [Host]",
+                server,
+                Some(&target_desc),
+                correlated_fake.as_deref(),
+            ) {
+                push_unique(
+                    &mut host_rows,
+                    FakeIpEntry {
+                        ip: target_desc.clone(),
+                        domain: host_entry.host,
+                        kind: "Static [Host]".to_owned(),
+                        record_type: "HOST".to_owned(),
+                        source: "Local [Host]".to_owned(),
+                        ttl_secs: None,
+                        server: server.to_owned(),
+                        resolved_result: Some(target_desc),
+                        fake_ip: correlated_fake,
+                    },
+                );
+                if host_rows.len() >= cap {
+                    break;
+                }
+            }
+        }
+
+        // 3. Pure Fake-IP pool rows (ordered third). Pass `query` down into `search_entries`
+        // (unless the query matches the `"Fake-IP Pool"` source label itself) so deep-pool
+        // entries older than `cap` are still found, and only suppress domains actually emitted in
+        // `cache_rows` / `host_rows` below.
+        let pool_query = match q_lower.as_deref() {
+            Some(q) if "fake-ip pool".contains(q) => None,
+            _ => query,
+        };
+        let raw_pool_hits = resolver.pool().search_entries(
+            pool_query,
+            cap.saturating_add(cache_rows.len())
+                .saturating_add(host_rows.len()),
+        );
+
+        let base = (cap / 3).max(1);
+        let max_fake_possible = raw_pool_hits.len().min(cap);
+        let mut take_c = cache_rows.len().min(base).min(cap);
+        let mut take_h = host_rows.len().min(base).min(cap.saturating_sub(take_c));
+        let reserved_f = max_fake_possible
+            .min(base)
+            .min(cap.saturating_sub(take_c.saturating_add(take_h)));
+        let mut rem_for_ch = cap.saturating_sub(take_c + take_h + reserved_f);
+        let add_c = cache_rows.len().saturating_sub(take_c).min(rem_for_ch);
+        take_c += add_c;
+        rem_for_ch -= add_c;
+        let add_h = host_rows.len().saturating_sub(take_h).min(rem_for_ch);
+        take_h += add_h;
+
+        cache_rows.truncate(take_c);
+        host_rows.truncate(take_h);
+
+        let mut emitted_real_domains: HashSet<String> =
+            HashSet::with_capacity(cache_rows.len() + host_rows.len());
+        for row in &cache_rows {
+            emitted_real_domains.insert(row.domain.clone());
+        }
+        for row in &host_rows {
+            let norm = velum_dns_fakeip::normalize_domain_name(&row.domain);
+            let is_wildcard =
+                norm.contains(['*', '?']) || norm.starts_with("+.") || norm.starts_with('.');
+            if !norm.is_empty() && !is_wildcard {
+                emitted_real_domains.insert(norm);
+            }
+        }
+
+        let fake_budget = cap.saturating_sub(cache_rows.len() + host_rows.len());
+        let mut fake_rows = Vec::with_capacity(fake_budget.min(raw_pool_hits.len()));
+        if fake_budget > 0 {
+            for (ip, domain) in raw_pool_hits {
+                if emitted_real_domains.contains(&domain) {
+                    continue;
+                }
+                let ip_str = ip.to_string();
+                if matches_query(&domain, &ip_str, "Fake-IP Pool", "", None, Some(&ip_str)) {
+                    push_unique(
+                        &mut fake_rows,
+                        FakeIpEntry {
+                            ip: ip_str.clone(),
+                            domain,
+                            kind: "Fake-IP".to_owned(),
+                            record_type: "A".to_owned(),
+                            source: "Fake-IP Pool".to_owned(),
+                            ttl_secs: None,
+                            server: String::new(),
+                            resolved_result: None,
+                            fake_ip: Some(ip_str),
+                        },
+                    );
+                    if fake_rows.len() >= fake_budget {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut entries = Vec::with_capacity(cache_rows.len() + host_rows.len() + fake_rows.len());
+        entries.extend(cache_rows);
+        entries.extend(host_rows);
+        entries.extend(fake_rows);
+
         ControlResponse::FakeIpEntries { entries }
     }
 
@@ -3888,6 +4293,7 @@ fn backup_profile_prev(profile_path: &Path) -> Result<(), String> {
 fn flow_to_connection_snapshot(
     flow: FlowSnapshot,
     geo_asn: &dyn GeoAsnLookup,
+    geo_cache: &mut HashMap<IpAddr, GeoAsnMemo>,
 ) -> ConnectionSnapshot {
     let target_ip = match flow.target.host {
         TargetHost::Ip(ip) => Some(ip),
@@ -3899,12 +4305,19 @@ fn flow_to_connection_snapshot(
         .filter(|ip| !velum_dns_fakeip::is_fake_ip(*ip))
         .map(canonicalize_ip);
     let (dst_ip, dst_country, dst_asn, dst_as_org) = match resolved_ip {
-        Some(ip) => (
-            Some(ip.to_string()),
-            geo_asn.lookup_country(ip),
-            geo_asn.lookup_asn(ip),
-            geo_asn.lookup_asn_org(ip),
-        ),
+        Some(ip) => {
+            let (country, asn, as_org) = geo_cache
+                .entry(ip)
+                .or_insert_with(|| {
+                    (
+                        geo_asn.lookup_country(ip),
+                        geo_asn.lookup_asn(ip),
+                        geo_asn.lookup_asn_org(ip),
+                    )
+                })
+                .clone();
+            (Some(ip.to_string()), country, asn, as_org)
+        }
         None => (None, None, None, None),
     };
 
@@ -4034,81 +4447,43 @@ fn parse_stun_server_target(raw: &str) -> Result<TargetAddr, String> {
     ))
 }
 
+/// Walks nested `[Proxy Group]` selections up to depth 16 (cycle-guarded) to resolve the leaf
+/// member's `(tcp_rtt_ms, udp_rtt_ms, ewma_score_ms, in_cooldown, last_probe_failed)` telemetry.
+fn resolve_nested_group_telemetry(
+    start_group: &str,
+    groups: &[ProxyGroupCard],
+    group_idx: &HashMap<String, usize>,
+) -> Option<ResolvedGroupTelemetry> {
+    let mut cur_name = start_group;
+    let mut visited: HashSet<&str> = HashSet::new();
+    for _ in 0..16 {
+        if !visited.insert(cur_name) {
+            return None;
+        }
+        let &idx = group_idx.get(cur_name)?;
+        let grp = &groups[idx];
+        let sel_name = grp.selected.as_deref()?;
+        let sel_member = grp.members.iter().find(|m| m.name == sel_name)?;
+        if group_idx.contains_key(sel_name) {
+            cur_name = sel_name;
+        } else {
+            return Some((
+                sel_member.tcp_rtt_ms,
+                sel_member.udp_rtt_ms,
+                sel_member.ewma_score_ms,
+                sel_member.in_cooldown,
+                sel_member.last_probe_failed,
+            ));
+        }
+    }
+    None
+}
+
 fn format_target_host(host: &TargetHost) -> String {
     match host {
         TargetHost::Ip(ip) => ip.to_string(),
         TargetHost::Domain(domain) => domain.to_string(),
     }
-}
-
-fn proxy_kind_str(cfg: &ProxyConfig) -> &'static str {
-    match cfg {
-        ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => "direct",
-        ProxyConfig::BuiltIn(BuiltInPolicy::Reject) => "reject",
-        ProxyConfig::BuiltIn(BuiltInPolicy::RejectTinygif) => "reject-tinygif",
-        ProxyConfig::BuiltIn(BuiltInPolicy::RejectDrop) => "reject-drop",
-        ProxyConfig::Bauta(_) => "bauta",
-        ProxyConfig::Masque(_) => "masque",
-        ProxyConfig::Shadowsocks(_) => "ss",
-    }
-}
-
-fn proxy_underlying(cfg: &ProxyConfig) -> Option<&str> {
-    match cfg {
-        ProxyConfig::BuiltIn(_) => None,
-        ProxyConfig::Bauta(b) => b.underlying_proxy.as_deref(),
-        ProxyConfig::Masque(m) => m.underlying_proxy.as_deref(),
-        ProxyConfig::Shadowsocks(s) => s.underlying_proxy.as_deref(),
-    }
-}
-
-fn proxy_chips(cfg: &ProxyConfig) -> Vec<String> {
-    let mut chips = Vec::new();
-    match cfg {
-        ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => chips.push("DIRECT".to_owned()),
-        ProxyConfig::BuiltIn(_) => chips.push("REJECT".to_owned()),
-        ProxyConfig::Bauta(b) => {
-            chips.push("bauta".to_owned());
-            if b.fec {
-                chips.push("FEC".to_owned());
-            }
-            if b.ech_config.is_some() {
-                chips.push("ECH".to_owned());
-            }
-            if let Some(alg) = b.ml_dsa_algorithm {
-                chips.push(alg.as_str().to_ascii_uppercase());
-            } else if b.ml_dsa_cert_fingerprint_sha256.is_some() {
-                chips.push("ML-DSA".to_owned());
-            }
-            if b.obfuscation_key.is_some() {
-                chips.push("OBFS".to_owned());
-            }
-        }
-        ProxyConfig::Masque(m) => {
-            chips.push("masque".to_owned());
-            if m.server_cert_fingerprint_sha256.is_some()
-                || m.ml_dsa_cert_fingerprint_sha256.is_some()
-            {
-                chips.push("PINNED".to_owned());
-            }
-        }
-        ProxyConfig::Shadowsocks(s) => {
-            if matches!(
-                s.cipher,
-                velum_config_surge::ShadowsocksCipher::Blake3_2022Aes128Gcm
-                    | velum_config_surge::ShadowsocksCipher::Blake3_2022Aes256Gcm
-                    | velum_config_surge::ShadowsocksCipher::Blake3_2022ChaCha20Poly1305
-            ) {
-                chips.push("SS-2022".to_owned());
-            } else {
-                chips.push("SS".to_owned());
-            }
-            if s.udp_relay {
-                chips.push("UDP".to_owned());
-            }
-        }
-    }
-    chips
 }
 
 fn f64_ms_to_u64(val: f64) -> Option<u64> {

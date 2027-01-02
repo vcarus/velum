@@ -1092,7 +1092,7 @@ enum TlsReadState {
     },
     Payload {
         record_type: u8,
-        buf: Vec<u8>,
+        payload_len: usize,
         filled: usize,
     },
 }
@@ -1102,7 +1102,10 @@ enum TlsReadState {
 pub struct FakeTlsRecordStream<S> {
     inner: S,
     read_state: TlsReadState,
-    read_buf: Vec<u8>,
+    /// Persistent receive scratch buffer reused across Fake-TLS records so steady-state reads
+    /// avoid per-record heap allocations (V001).
+    rx_scratch: Vec<u8>,
+    read_len: usize,
     read_pos: usize,
     write_buf: Vec<u8>,
     write_pos: usize,
@@ -1120,7 +1123,8 @@ impl<S> FakeTlsRecordStream<S> {
                 buf: [0u8; 5],
                 filled: 0,
             },
-            read_buf: Vec::new(),
+            rx_scratch: Vec::new(),
+            read_len: 0,
             read_pos: 0,
             write_buf: Vec::new(),
             write_pos: 0,
@@ -1171,13 +1175,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for FakeTlsRecordStream<S> {
         }
         let this = self.get_mut();
         loop {
-            if this.read_pos < this.read_buf.len() {
-                let avail = this.read_buf.len() - this.read_pos;
+            if this.read_pos < this.read_len {
+                let avail = this.read_len - this.read_pos;
                 let to_copy = avail.min(out.remaining());
-                out.put_slice(&this.read_buf[this.read_pos..this.read_pos + to_copy]);
+                out.put_slice(&this.rx_scratch[this.read_pos..this.read_pos + to_copy]);
                 this.read_pos += to_copy;
-                if this.read_pos == this.read_buf.len() {
-                    this.read_buf.clear();
+                if this.read_pos == this.read_len {
+                    this.read_len = 0;
                     this.read_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -1240,9 +1244,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for FakeTlsRecordStream<S> {
                                         )));
                                     }
                                 }
+                                this.rx_scratch.clear();
+                                this.rx_scratch.resize(payload_len, 0);
                                 this.read_state = TlsReadState::Payload {
                                     record_type,
-                                    buf: vec![0u8; payload_len],
+                                    payload_len,
                                     filled: 0,
                                 };
                             }
@@ -1251,12 +1257,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for FakeTlsRecordStream<S> {
                 }
                 TlsReadState::Payload {
                     record_type,
-                    buf,
+                    payload_len,
                     filled,
                 } => {
-                    let remaining = buf.len() - *filled;
+                    let remaining = *payload_len - *filled;
                     if remaining > 0 {
-                        let mut rbuf = ReadBuf::new(&mut buf[*filled..]);
+                        let mut rbuf = ReadBuf::new(&mut this.rx_scratch[*filled..*payload_len]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -1269,7 +1275,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for FakeTlsRecordStream<S> {
                                     )));
                                 }
                                 *filled += n;
-                                if *filled < buf.len() {
+                                if *filled < *payload_len {
                                     continue;
                                 }
                             }
@@ -1277,14 +1283,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for FakeTlsRecordStream<S> {
                     }
 
                     let finished_type = *record_type;
-                    let finished_payload = std::mem::take(buf);
+                    let finished_len = *payload_len;
                     this.read_state = TlsReadState::Header {
                         buf: [0u8; 5],
                         filled: 0,
                     };
                     // Transparently drop ChangeCipherSpec (0x14) records and surface ApplicationData (0x17).
-                    if finished_type == 0x17 && !finished_payload.is_empty() {
-                        this.read_buf = finished_payload;
+                    if finished_type == 0x17 && finished_len > 0 {
+                        this.read_len = finished_len;
                         this.read_pos = 0;
                     }
                 }
@@ -1319,8 +1325,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FakeTlsRecordStream<S> {
         this.write_buf.extend_from_slice(&buf[..chunk_len]);
         this.write_pos = 0;
 
-        // Best-effort immediate write; any remaining bytes flush on the next poll_write/poll_flush.
-        let _ = this.poll_drain_write(cx);
+        // Best-effort immediate write; propagate inner write errors immediately while leaving
+        // `Poll::Pending` bytes buffered for the next `poll_write` or `poll_flush` (V001).
+        if let Poll::Ready(Err(err)) = this.poll_drain_write(cx) {
+            return Poll::Ready(Err(err));
+        }
         Poll::Ready(Ok(chunk_len))
     }
 
@@ -1552,12 +1561,45 @@ where
     let mut cancel_rx = established.cancel_rx;
     let mut shutdown_rx = router.subscribe_shutdown();
 
+    let (c2o_done_tx, mut c2o_done_rx) = watch::channel(false);
+    let (o2c_done_tx, mut o2c_done_rx) = watch::channel(false);
+    let half_close_timeout = crate::pipeline::HALF_CLOSE_IDLE_TIMEOUT;
+
     let c2o = async {
         let mut buf = vec![0u8; MTPROTO_RELAY_BUF_BYTES];
         loop {
-            let n = client_r.read(&mut buf).await?;
+            let n = if *o2c_done_rx.borrow() {
+                match tokio::time::timeout(half_close_timeout, client_r.read(&mut buf)).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        let _ = out_w.shutdown().await;
+                        let _ = c2o_done_tx.send(true);
+                        return Ok::<(), MtProtoError>(());
+                    }
+                }
+            } else {
+                let read_fut = client_r.read(&mut buf);
+                tokio::pin!(read_fut);
+                tokio::select! {
+                    res = &mut read_fut => res?,
+                    () = wait_flag(&mut o2c_done_rx) => {
+                        // Outbound reached clean EOF while client read was pending; bound the
+                        // remaining read with `HALF_CLOSE_IDLE_TIMEOUT` so a dead `CLOSE_WAIT`
+                        // peer cannot pin `FlowHandle` forever (V001).
+                        match tokio::time::timeout(half_close_timeout, &mut read_fut).await {
+                            Ok(res) => res?,
+                            Err(_) => {
+                                let _ = out_w.shutdown().await;
+                                let _ = c2o_done_tx.send(true);
+                                return Ok::<(), MtProtoError>(());
+                            }
+                        }
+                    }
+                }
+            };
             if n == 0 {
                 let _ = out_w.shutdown().await;
+                let _ = c2o_done_tx.send(true);
                 return Ok::<(), MtProtoError>(());
             }
             client_dec.apply_in_place(&mut buf[..n])?;
@@ -1571,9 +1613,38 @@ where
     let o2c = async {
         let mut buf = vec![0u8; MTPROTO_RELAY_BUF_BYTES];
         loop {
-            let n = out_r.read(&mut buf).await?;
+            let n = if *c2o_done_rx.borrow() {
+                match tokio::time::timeout(half_close_timeout, out_r.read(&mut buf)).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        let _ = client_w.shutdown().await;
+                        let _ = o2c_done_tx.send(true);
+                        return Ok::<(), MtProtoError>(());
+                    }
+                }
+            } else {
+                let read_fut = out_r.read(&mut buf);
+                tokio::pin!(read_fut);
+                tokio::select! {
+                    res = &mut read_fut => res?,
+                    () = wait_flag(&mut c2o_done_rx) => {
+                        // Client reached clean EOF while outbound read was pending; bound the
+                        // remaining read with `HALF_CLOSE_IDLE_TIMEOUT` so a dead `CLOSE_WAIT`
+                        // peer cannot pin `FlowHandle` forever (V001).
+                        match tokio::time::timeout(half_close_timeout, &mut read_fut).await {
+                            Ok(res) => res?,
+                            Err(_) => {
+                                let _ = client_w.shutdown().await;
+                                let _ = o2c_done_tx.send(true);
+                                return Ok::<(), MtProtoError>(());
+                            }
+                        }
+                    }
+                }
+            };
             if n == 0 {
                 let _ = client_w.shutdown().await;
+                let _ = o2c_done_tx.send(true);
                 return Ok::<(), MtProtoError>(());
             }
             out_dec.apply_in_place(&mut buf[..n])?;
@@ -1584,10 +1655,9 @@ where
         }
     };
 
-    let relay = async {
-        let (r1, r2) = tokio::join!(c2o, o2c);
-        r1.and(r2)
-    };
+    // Short-circuit immediately when either direction errors so the opposite idle reader cannot
+    // pin `FlowHandle` as a zombie active flow (V001).
+    let relay = async { tokio::try_join!(c2o, o2c).map(|((), ())| ()) };
 
     tokio::select! {
         res = relay => res,

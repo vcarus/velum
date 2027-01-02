@@ -286,15 +286,15 @@ impl DaemonState {
     /// closing the persistent `HelperEngineClient` so `velum-helper` transitions to `Disarmed`
     /// (V001).
     pub(crate) async fn disable_enhanced_mode(&self) -> Result<()> {
-        let session = {
+        // Hold `enhanced_session` across `stop_enhanced_session` so concurrent roaming or system
+        // proxy tasks cannot open a second `helper-engine.sock` connection and supersede teardown.
+        let result = {
             let mut guard = self.enhanced_session.lock().await;
-            guard.take()
-        };
-
-        let result = if let Some(active) = session {
-            stop_enhanced_session(active, &self.helper_engine_socket, true).await
-        } else {
-            Ok(())
+            if let Some(active) = guard.take() {
+                stop_enhanced_session(active, &self.helper_engine_socket, true).await
+            } else {
+                Ok(())
+            }
         };
 
         let sys_proxy = {
@@ -377,6 +377,8 @@ impl DaemonState {
             }
         }
 
+        // Hold `enhanced_session` across both reused and standalone `helper-engine.sock` sessions
+        // so concurrent roaming or teardown calls never supersede each other.
         let mut enhanced_guard = self.enhanced_session.lock().await;
         let res = if let Some(session) = enhanced_guard.as_mut() {
             if enabled {
@@ -392,7 +394,6 @@ impl DaemonState {
                 session.helper_client.clear_system_proxy().await
             }
         } else {
-            drop(enhanced_guard);
             let mut client = HelperEngineClient::connect(&self.helper_engine_socket)
                 .await
                 .map_err(|err| {
@@ -412,6 +413,7 @@ impl DaemonState {
                 client.clear_system_proxy().await
             }
         };
+        drop(enhanced_guard);
 
         res.map_err(|err| EnhancedModeError::Internal(err.to_string()))?;
         let enhanced = {
@@ -468,8 +470,8 @@ impl DaemonState {
             };
             return Ok(());
         }
-        drop(enhanced_guard);
-
+        // Hold `enhanced_session` across standalone `helper-engine.sock` operations as well so
+        // concurrent roaming or Enhanced Mode toggles never supersede the helper connection.
         let mut client = HelperEngineClient::connect(&self.helper_engine_socket)
             .await
             .map_err(|err| {
@@ -482,6 +484,8 @@ impl DaemonState {
                 .arm_pf(true, include_local, ipv6_vif, None)
                 .await
                 .map_err(|err| EnhancedModeError::Internal(err.to_string()))?;
+            drop(client);
+            drop(enhanced_guard);
             let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
             tel.pf_anchor_active = true;
             tel.lockdown_state = LockdownState::LockdownHold;
@@ -499,6 +503,8 @@ impl DaemonState {
                 .disarm_pf()
                 .await
                 .map_err(|err| EnhancedModeError::Internal(err.to_string()))?;
+            drop(client);
+            drop(enhanced_guard);
             let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
             tel.pf_anchor_active = false;
             tel.lockdown_state = LockdownState::Disarmed;
@@ -523,7 +529,6 @@ impl DaemonState {
                 .captive_portal_bypass(duration_secs)
                 .await
         } else {
-            drop(enhanced_guard);
             let mut client = HelperEngineClient::connect(&self.helper_engine_socket)
                 .await
                 .map_err(|err| {
@@ -534,6 +539,7 @@ impl DaemonState {
                 })?;
             client.captive_portal_bypass(duration_secs).await
         };
+        drop(enhanced_guard);
 
         match res {
             Ok((mode, pf_anchor_loaded)) => {

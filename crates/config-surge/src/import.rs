@@ -135,11 +135,34 @@ const SUPPORTED_GROUP_OPTIONS: &[&str] = &[
     "tolerance",
 ];
 
-/// Surge-only L7 HTTP-engine `[General]` keys skipped with a note when merging `.sgmodule` files.
-const SKIPPED_SGMODULE_GENERAL_KEYS: &[&str] = &[
+/// Surge-only `[General]` keys that have no Velum equivalent and are skipped silently (with an
+/// informational module note) when merging or overlaying `.sgmodule` files so third-party modules
+/// do not emit spurious `UnknownGeneralKey` or `IgnoredGeneralKey` warnings on clean profiles
+/// (`V001`, `V011`).
+pub(crate) const SURGE_IGNORED_GENERAL_KEYS: &[&str] = &[
     "always-raw-tcp-keywords",
     "always-raw-tcp-hosts",
     "force-http-engine-hosts",
+    "compatibility-mode",
+    "wifi-assist",
+    "all-hybrid",
+    "udp-priority",
+    "show-error-page-for-reject",
+    "include-apns",
+    "include-cellular-services",
+    "dns-follow-outbound-mode",
+    "http-api",
+    "http-api-tls",
+    "http-api-web-dashboard",
+    "http-api-mcp",
+    "allow-hotspot-access",
+    "external-controller-access",
+    "replica",
+    "tls-provider",
+    "network-framework",
+    "hide-vpn-icon",
+    "tun-included-routes",
+    "use-default-policy-if-wifi-not-primary",
 ];
 
 /// Supported `[Rule]` head keywords accepted when merging `.sgmodule` rules into a Velum profile.
@@ -748,7 +771,8 @@ pub fn sanitize_profile_document(
     }
 
     // 5b. `[Proxy Group]` pass 2: strip unsupported options, prune dead members and removed
-    //     `include-other-group` entries, and append `DIRECT` if the group would otherwise be empty.
+    //     `include-other-group` entries, and append `REJECT` (fail-closed, V001) if the group
+    //     would otherwise be empty.
     for section in &mut doc.sections {
         if !section.name.eq_ignore_ascii_case("Proxy Group") {
             continue;
@@ -827,7 +851,9 @@ pub fn sanitize_profile_document(
                 && !has_include_other_group
                 && !has_include_all_proxies
             {
-                out_members.push("DIRECT".to_owned());
+                // Fail closed to `REJECT` when pruning unsupported proxies empties a group,
+                // matching `compile.rs` and preventing silent traffic leaks to `DIRECT` (V001).
+                out_members.push("REJECT".to_owned());
             }
 
             let mut parts = Vec::with_capacity(1 + out_members.len() + out_options.len());
@@ -1414,7 +1440,7 @@ fn expand_includes_inner(
         }
 
         if let Some(include_list) = parse_include_directive(trimmed) {
-            let current_sec_snapshot = active_section.clone();
+            let saved_section = active_section.clone();
             for item in include_list {
                 *total_includes += 1;
                 if *total_includes > MAX_TOTAL_INCLUDES {
@@ -1454,13 +1480,27 @@ fn expand_includes_inner(
                     child_base,
                     canonical_root,
                     active_section,
-                    current_sec_snapshot.as_deref(),
+                    saved_section.as_deref(),
                     depth + 1,
                     total_includes,
                     stack,
                     out,
                 )?;
                 stack.remove(&canonical);
+                // Restore the enclosing section header when an included `.dconf` switched sections
+                // so subsequent lines in the parent or later `#!include` siblings never bleed into
+                // the child's trailing section (V011).
+                let same_section = match (active_section.as_deref(), saved_section.as_deref()) {
+                    (Some(cur), Some(saved)) => cur.eq_ignore_ascii_case(saved),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same_section {
+                    if let Some(sec) = &saved_section {
+                        push_expanded_line(out, &format!("[{sec}]"))?;
+                    }
+                    *active_section = saved_section.clone();
+                }
             }
             continue;
         }
@@ -1732,6 +1772,7 @@ fn merge_sgmodule_into_doc(
                 }
             }
         } else if section.name.eq_ignore_ascii_case("Rule") {
+            let mut pending_rules = Vec::new();
             for raw in &section.lines {
                 if !is_rule_entry_line(&raw.text) {
                     continue;
@@ -1768,9 +1809,12 @@ fn merge_sgmodule_into_doc(
                     continue;
                 }
                 if existing_rules.insert(trimmed.to_ascii_lowercase()) {
-                    doc.insert_rule_line(rule_insert_idx, trimmed);
-                    rule_insert_idx += 1;
+                    pending_rules.push(trimmed.to_owned());
                 }
+            }
+            if !pending_rules.is_empty() {
+                doc.insert_rule_lines(rule_insert_idx, &pending_rules);
+                rule_insert_idx += pending_rules.len();
             }
         } else {
             report.notes.push(format!(
@@ -1797,9 +1841,9 @@ fn merge_sgmodule_general(
             continue;
         };
         let key_lower = kv.key.to_ascii_lowercase();
-        if SKIPPED_SGMODULE_GENERAL_KEYS.contains(&key_lower.as_str()) {
+        if SURGE_IGNORED_GENERAL_KEYS.contains(&key_lower.as_str()) {
             report.notes.push(format!(
-                "module '{label}': skipped Surge HTTP-engine [General] key '{}'",
+                "module '{label}': skipped Surge-only [General] key '{}'",
                 kv.key
             ));
             continue;

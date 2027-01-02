@@ -95,10 +95,21 @@ impl DnsUpstream for FallbackDnsUpstream {
         wire_query: &'a [u8],
     ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
         Box::pin(async move {
+            self.exchange_with_server(wire_query)
+                .await
+                .map(|(resp, _)| resp)
+        })
+    }
+
+    fn exchange_with_server<'a>(
+        &'a self,
+        wire_query: &'a [u8],
+    ) -> BoxFuture<'a, Result<(Vec<u8>, String), DnsUpstreamError>> {
+        Box::pin(async move {
             let mut last_err = DnsUpstreamError::Config("no DNS upstreams configured".into());
             for upstream in &self.upstreams {
-                match upstream.exchange(wire_query).await {
-                    Ok(resp) => return Ok(resp),
+                match upstream.exchange_with_server(wire_query).await {
+                    Ok(res) => return Ok(res),
                     Err(err) => {
                         debug!(error = %err, "DNS upstream attempt failed; trying fallback");
                         last_err = err;
@@ -157,6 +168,7 @@ impl BootstrappedDoqUpstream {
         let binder = make_dns_udp_binder(ip, Arc::clone(&self.iface_resolver));
         let client = Arc::new(
             DoqClient::new_direct(SocketAddr::new(ip, self.port), self.host.clone())?
+                .with_display_label(format_doq_label(&self.host, self.port))
                 .with_udp_binder(binder),
         );
         *guard = Some(Arc::clone(&client));
@@ -227,6 +239,10 @@ impl DnsUpstream for BootstrappedDoqUpstream {
         })
     }
 
+    fn server_label(&self) -> String {
+        format_doq_label(&self.host, self.port)
+    }
+
     fn notify_network_changed<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             // Reset the lazily bootstrapped DoQ client so the next query re-resolves and re-binds
@@ -294,6 +310,10 @@ impl DnsUpstream for ProxiedUdpDnsUpstream {
                 .map_err(|err| DnsUpstreamError::Protocol(err.to_string()))?;
             Ok(resp)
         })
+    }
+
+    fn server_label(&self) -> String {
+        format!("udp://{}", self.target)
     }
 }
 
@@ -367,9 +387,11 @@ impl SystemDnsUpstream {
         }
     }
 
-    fn resolv_conf_upstreams(&self) -> Option<Arc<dyn DnsUpstream>> {
-        let text = std::fs::read_to_string("/etc/resolv.conf").ok()?;
-        let mut entries = Vec::new();
+    fn resolv_conf_upstreams(&self) -> Vec<(IpAddr, Arc<dyn DnsUpstream>)> {
+        let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") else {
+            return Vec::new();
+        };
+        let mut upstreams = Vec::new();
         for line in text.lines() {
             let body = line.split(['#', ';']).next().unwrap_or("").trim();
             if let Some(rest) = body.strip_prefix("nameserver")
@@ -380,11 +402,22 @@ impl SystemDnsUpstream {
                     && !is_fake_ip(ip)
                     && !ip.is_loopback()
                 {
-                    entries.push(ip.to_string());
+                    if !self.ipv6 && ip.is_ipv6() {
+                        continue;
+                    }
+                    let addr = SocketAddr::new(ip, DEFAULT_PLAIN_DNS_PORT);
+                    let udp_binder = make_dns_udp_binder(ip, Arc::clone(&self.iface_resolver));
+                    let tcp_binder = make_dns_tcp_binder(ip, Arc::clone(&self.iface_resolver));
+                    let upstream: Arc<dyn DnsUpstream> = Arc::new(
+                        PlainDnsUpstream::new(addr)
+                            .with_udp_binder(udp_binder)
+                            .with_tcp_binder(tcp_binder),
+                    );
+                    upstreams.push((ip, upstream));
                 }
             }
         }
-        build_plain_dns_upstreams(&entries, self.ipv6, &self.iface_resolver)
+        upstreams
     }
 }
 
@@ -394,18 +427,29 @@ impl DnsUpstream for SystemDnsUpstream {
         wire_query: &'a [u8],
     ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
         Box::pin(async move {
+            self.exchange_with_server(wire_query)
+                .await
+                .map(|(resp, _)| resp)
+        })
+    }
+
+    fn exchange_with_server<'a>(
+        &'a self,
+        wire_query: &'a [u8],
+    ) -> BoxFuture<'a, Result<(Vec<u8>, String), DnsUpstreamError>> {
+        Box::pin(async move {
             let mut last_err = None;
-            if let Some(upstream) = self.resolv_conf_upstreams() {
+            for (ns_ip, upstream) in self.resolv_conf_upstreams() {
                 match upstream.exchange(wire_query).await {
-                    Ok(resp) => return Ok(resp),
+                    Ok(resp) => return Ok((resp, format!("system ({ns_ip})"))),
                     Err(err) => {
-                        debug!(error = %err, "resolv.conf system DNS attempt failed; trying bootstrap");
+                        debug!(error = %err, nameserver = %ns_ip, "resolv.conf system DNS attempt failed; trying next");
                         last_err = Some(err);
                     }
                 }
             }
             if let Some(bootstrap) = &self.plain_bootstrap {
-                return bootstrap.exchange(wire_query).await;
+                return bootstrap.exchange_with_server(wire_query).await;
             }
             Err(last_err.unwrap_or_else(|| {
                 DnsUpstreamError::Config(
@@ -630,8 +674,11 @@ fn build_tier1_upstream(
                         continue;
                     }
                     let binder = make_dns_udp_binder(ip, Arc::clone(iface_resolver));
+                    let label = format_doq_label(&ip.to_string(), port);
                     match DoqClient::new_direct(SocketAddr::new(ip, port), ip.to_string()) {
-                        Ok(client) => upstreams.push(Arc::new(client.with_udp_binder(binder))),
+                        Ok(client) => upstreams.push(Arc::new(
+                            client.with_display_label(label).with_udp_binder(binder),
+                        )),
                         Err(err) => {
                             warn!(server = %trimmed, error = %err, "failed to configure direct DoQ server");
                         }
@@ -672,8 +719,9 @@ fn build_tier2_upstream(
                 } else {
                     TargetAddr::from_domain(host.clone(), port)
                 };
+                let label = format_doq_label(&host, port);
                 match DoqClient::new_proxied(Arc::clone(&dialer), target, host) {
-                    Ok(client) => upstreams.push(Arc::new(client)),
+                    Ok(client) => upstreams.push(Arc::new(client.with_display_label(label))),
                     Err(err) => {
                         warn!(server = %trimmed, error = %err, "failed to configure proxied Tier-2 DoQ server");
                     }
@@ -797,6 +845,16 @@ fn parse_record_type(raw: &str) -> RecordType {
     }
 }
 
+fn format_doq_label(host: &str, port: u16) -> String {
+    if port == DEFAULT_DOQ_PORT {
+        format!("quic://{host}")
+    } else if host.contains(':') && !host.starts_with('[') {
+        format!("quic://[{host}]:{port}")
+    } else {
+        format!("quic://{host}:{port}")
+    }
+}
+
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
     if head.eq_ignore_ascii_case(prefix) {
@@ -876,5 +934,58 @@ fd00:198:18::5 fake6.example.com
                 "2001:db8::10".parse::<IpAddr>().expect("v6"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn fallback_dns_upstream_exchange_with_server_reports_answering_child() {
+        struct FailingUpstream;
+        impl DnsUpstream for FailingUpstream {
+            fn exchange<'a>(
+                &'a self,
+                _wire_query: &'a [u8],
+            ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
+                Box::pin(async { Err(DnsUpstreamError::Timeout) })
+            }
+
+            fn server_label(&self) -> String {
+                "quic://primary.example".to_owned()
+            }
+        }
+
+        struct AnsweringUpstream {
+            label: &'static str,
+        }
+        impl DnsUpstream for AnsweringUpstream {
+            fn exchange<'a>(
+                &'a self,
+                wire_query: &'a [u8],
+            ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
+                let bytes = wire_query.to_vec();
+                Box::pin(async move { Ok(bytes) })
+            }
+
+            fn server_label(&self) -> String {
+                self.label.to_owned()
+            }
+        }
+
+        let chain = FallbackDnsUpstream::from_vec(vec![
+            Arc::new(FailingUpstream),
+            Arc::new(AnsweringUpstream {
+                label: "quic://backup.example:8853",
+            }),
+        ])
+        .expect("non-empty fallback chain");
+
+        let query = DnsMessage::build_query(0x1234, "failover.example.com", RecordType::A)
+            .expect("query")
+            .encode()
+            .expect("encode");
+        let (resp, server) = chain
+            .exchange_with_server(&query)
+            .await
+            .expect("fallback succeeds");
+        assert_eq!(resp, query);
+        assert_eq!(server, "quic://backup.example:8853");
     }
 }

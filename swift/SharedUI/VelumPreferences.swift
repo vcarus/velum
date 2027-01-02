@@ -87,6 +87,8 @@ public final class VelumPreferences {
     private static let proxyWarnRttKey = "velum.latency.proxyWarnMs"
 
     private let defaults: UserDefaults
+    private var systemIsDark: Bool
+    @ObservationIgnored private var systemThemeObserver: NSObjectProtocol?
 
     public var themeMode: VelumThemeMode {
         didSet {
@@ -183,6 +185,7 @@ public final class VelumPreferences {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.systemIsDark = Self.detectSystemIsDark()
         let rawTheme = defaults.string(forKey: Self.themeKey) ?? VelumThemeMode.auto.rawValue
         self.themeMode = VelumThemeMode(rawValue: rawTheme) ?? .auto
 
@@ -236,6 +239,37 @@ public final class VelumPreferences {
             ? min(max(UInt64(storedWarn), warnFloor), 5_000)
             : max(Self.defaultProxyWarnRttMs, warnFloor)
         self.proxyWarnRttMs = warnValue
+
+        #if os(macOS)
+        self.systemThemeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.systemIsDark = Self.detectSystemIsDark()
+                if self.themeMode == .auto {
+                    self.applyAppearance()
+                }
+            }
+        }
+        #endif
+    }
+
+    private static func detectSystemIsDark() -> Bool {
+        #if os(macOS)
+        if let app = NSApp {
+            let match = app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+            return match == .darkAqua
+        }
+        if let style = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") {
+            return style.caseInsensitiveCompare("Dark") == .orderedSame
+        }
+        return false
+        #else
+        return false
+        #endif
     }
 
     public func resetLatencyThresholdsToDefaults() {
@@ -243,11 +277,23 @@ public final class VelumPreferences {
         proxyWarnRttMs = Self.defaultProxyWarnRttMs
     }
 
-    /// SwiftUI `ColorScheme` override for content windows (`main`, `dashboard`, `settings`) so
-    /// `NSHostingController` windows update immediately and open without a Light-to-Dark flash
-    /// (`V011`).
+    /// SwiftUI `ColorScheme` override for content windows (`nil` for `.auto`).
     public var preferredColorScheme: ColorScheme? {
         themeMode.preferredColorScheme
+    }
+
+    /// Concrete non-nil `ColorScheme` resolved for all 3 theme modes (`.light`, `.dark`, `.auto`)
+    /// so transitioning `.light -> .auto` on macOS SwiftUI `NSHostingController` always resets
+    /// SwiftUI content in lockstep with AppKit window chrome (`V011`).
+    public var effectiveColorScheme: ColorScheme {
+        switch themeMode {
+        case .light:
+            return .light
+        case .dark:
+            return .dark
+        case .auto:
+            return systemIsDark ? .dark : .light
+        }
     }
 
     /// Applies the persisted light, dark, or system theme strictly to standard app content windows
@@ -257,6 +303,7 @@ public final class VelumPreferences {
         #if os(macOS)
         guard let app = NSApp else { return }
         app.appearance = nil
+        systemIsDark = Self.detectSystemIsDark()
         for window in app.windows where Self.isStandardContentWindow(window) {
             applyToWindow(window)
         }
@@ -265,14 +312,7 @@ public final class VelumPreferences {
 
     #if os(macOS)
     public func resolvedWindowAppearance() -> NSAppearance? {
-        switch themeMode {
-        case .auto:
-            return nil
-        case .light:
-            return NSAppearance(named: .aqua)
-        case .dark:
-            return NSAppearance(named: .darkAqua)
-        }
+        NSAppearance(named: effectiveColorScheme == .dark ? .darkAqua : .aqua)
     }
 
     public func applyToWindow(_ window: NSWindow) {

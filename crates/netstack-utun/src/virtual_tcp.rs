@@ -258,8 +258,8 @@ impl VirtualTcpStack {
                     guard.flows.remove(&victim);
                 }
                 if guard.flows.len() >= self.config.max_tcp_flows {
-                    // Evict oldest TIME_WAIT entry first, falling back to oldest SynReceived
-                    // before rejecting at capacity.
+                    // Evict oldest TIME_WAIT entry first, falling back to oldest SynReceived, then
+                    // oldest FinWait2 before rejecting at capacity.
                     let victim = guard
                         .flows
                         .iter()
@@ -273,9 +273,19 @@ impl VirtualTcpStack {
                                 .filter(|(_, p)| p.state == TcpState::SynReceived)
                                 .min_by_key(|(_, p)| p.generation)
                                 .map(|(k, _)| *k)
+                        })
+                        .or_else(|| {
+                            guard
+                                .flows
+                                .iter()
+                                .filter(|(_, p)| p.state == TcpState::FinWait2)
+                                .min_by_key(|(_, p)| p.time_wait_deadline)
+                                .map(|(k, _)| *k)
                         });
                     if let Some(v) = victim {
-                        guard.flows.remove(&v);
+                        if let Some(mut removed) = guard.flows.remove(&v) {
+                            removed.collect_wakers(&mut wakers);
+                        }
                     } else {
                         drop(guard);
                         Self::emit_syn_reject_rst(key, hdr.seq, &mut out);
@@ -304,6 +314,9 @@ impl VirtualTcpStack {
                 );
                 guard.flows.insert(key, pcb);
                 drop(guard);
+                for w in wakers {
+                    w.wake();
+                }
                 self.timer_notify.notify_one();
                 self.send_packets(out);
                 return;

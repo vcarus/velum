@@ -2,6 +2,9 @@ import Foundation
 #if canImport(SwiftUI)
 import SwiftUI
 #endif
+#if os(macOS)
+import AppKit
+#endif
 
 // MARK: - 0. Apple HIG Spatial Grid & Menu Geometry Tokens (V011)
 
@@ -259,6 +262,43 @@ public enum MonotoneWaveformMath {
         }
         return maxBps
     }
+
+    /// Computes the exact Unix timestamp in seconds for sample `index` out of `count` samples
+    /// ending at `latestUnixSecs`.
+    public static func sampleUnixSecs(
+        index: Int,
+        count: Int,
+        latestUnixSecs: UInt64
+    ) -> UInt64 {
+        let secsAgo = UInt64(max(count - 1 - index, 0))
+        return latestUnixSecs >= secsAgo ? (latestUnixSecs - secsAgo) : 0
+    }
+
+    /// Computes the monotonic sequence number for sample `index` out of `count` samples ending at
+    /// `latestSampleSeq`.
+    public static func sampleSeq(
+        index: Int,
+        count: Int,
+        latestSampleSeq: UInt64
+    ) -> UInt64 {
+        let offset = UInt64(max(count - 1 - index, 0))
+        return latestSampleSeq >= offset ? (latestSampleSeq - offset) : 0
+    }
+
+    /// Resolves the current array index of `pinnedSeq` inside a sliding window of `count` samples
+    /// ending at `latestSampleSeq`, returning `nil` once the pinned sample scrolls past the left
+    /// edge (`index < 0`) or is out of bounds.
+    public static func pinnedIndex(
+        pinnedSeq: UInt64,
+        latestSampleSeq: UInt64,
+        count: Int
+    ) -> Int? {
+        guard count > 0, latestSampleSeq >= pinnedSeq else { return nil }
+        let delta = latestSampleSeq - pinnedSeq
+        guard delta < UInt64(count) else { return nil }
+        let idx = (count - 1) - Int(delta)
+        return (0..<count).contains(idx) ? idx : nil
+    }
 }
 
 // MARK: - 3. Shared Compiled Rule Row Model for Cross-Platform & AppKit Tables
@@ -440,6 +480,8 @@ public enum VelumPlatformBridge {
     public static var rulesTableBuilder:
         ((VelumStore, VelumNavigationState, [CompiledRuleTableRow]) -> AnyView)?
     public static var logsTableBuilder: ((VelumStore, [LogEntry]) -> AnyView)?
+    public static var dnsTableBuilder:
+        (([FakeIpEntry], @escaping @MainActor (RuleCreationSeed) -> Void) -> AnyView)?
     public static var rawConfEditorBuilder: ((VelumStore, VelumNavigationState) -> AnyView)?
     public static var detachedConfEditorBuilder:
         ((Binding<String>, @escaping @MainActor () -> Void) -> AnyView)?
@@ -604,7 +646,25 @@ public struct VelumWellModifier: ViewModifier {
     }
 }
 
+/// Propagates the user's window-scoped Light/Dark/System theme override onto presented SwiftUI
+/// `.sheet` and `.popover` content without touching `NSApp.appearance` (`V011`).
+public struct VelumPresentationAppearanceModifier: ViewModifier {
+    @State private var preferences = VelumPreferences.shared
+
+    public init() {}
+
+    public func body(content: Content) -> some View {
+        content
+            .preferredColorScheme(preferences.effectiveColorScheme)
+            .environment(\.colorScheme, preferences.effectiveColorScheme)
+    }
+}
+
 extension View {
+    public func velumPresentationAppearance() -> some View {
+        modifier(VelumPresentationAppearanceModifier())
+    }
+
     public func velumCanvasBackground() -> some View {
         modifier(VelumCanvasBackgroundModifier())
     }
@@ -627,6 +687,164 @@ extension View {
         #endif
     }
 }
+
+/// Cross-platform truncating label backed by an AppKit `NSTextField` on macOS so `NSToolTip`
+/// rects are always registered for long paths, URLs, and single-line identifiers (`V011`).
+public struct VelumTruncatingText: View {
+    public let text: String
+    public let tooltip: String
+    public let truncationMode: Text.TruncationMode
+    public let monospaced: Bool
+    public let fontSize: CGFloat
+    public let fontWeight: Font.Weight
+    public let isSecondary: Bool
+    public let maxLines: Int
+
+    public init(
+        _ text: String,
+        tooltip: String? = nil,
+        truncationMode: Text.TruncationMode = .middle,
+        monospaced: Bool = true,
+        fontSize: CGFloat = 11.5,
+        fontWeight: Font.Weight = .regular,
+        isSecondary: Bool = false,
+        maxLines: Int = 1
+    ) {
+        self.text = text
+        self.tooltip = tooltip ?? text
+        self.truncationMode = truncationMode
+        self.monospaced = monospaced
+        self.fontSize = fontSize
+        self.fontWeight = fontWeight
+        self.isSecondary = isSecondary
+        self.maxLines = max(maxLines, 1)
+    }
+
+    public var body: some View {
+        #if os(macOS)
+        MacTruncatingTextField(
+            text: text,
+            tooltip: tooltip,
+            truncationMode: truncationMode,
+            monospaced: monospaced,
+            fontSize: fontSize,
+            fontWeight: fontWeight,
+            isSecondary: isSecondary,
+            maxLines: maxLines
+        )
+        #else
+        Text(text)
+            .font(
+                monospaced
+                    ? .system(size: fontSize, weight: fontWeight, design: .monospaced)
+                    : .system(size: fontSize, weight: fontWeight)
+            )
+            .foregroundStyle(isSecondary ? .secondary : .primary)
+            .lineLimit(maxLines)
+            .truncationMode(truncationMode)
+        #endif
+    }
+}
+
+#if os(macOS)
+private struct MacTruncatingTextField: NSViewRepresentable {
+    let text: String
+    let tooltip: String
+    let truncationMode: Text.TruncationMode
+    let monospaced: Bool
+    let fontSize: CGFloat
+    let fontWeight: Font.Weight
+    let isSecondary: Bool
+    let maxLines: Int
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.isEditable = false
+        field.isSelectable = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.allowsExpansionToolTips = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.required, for: .vertical)
+        field.setContentHuggingPriority(.required, for: .vertical)
+        applyProperties(to: field)
+        return field
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        applyProperties(to: nsView)
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView: NSTextField,
+        context: Context
+    ) -> CGSize? {
+        let intrinsic = nsView.intrinsicContentSize
+        let finiteWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        if maxLines <= 1 {
+            let width = finiteWidth.map { min($0, intrinsic.width) } ?? intrinsic.width
+            return CGSize(width: max(width, 0), height: max(intrinsic.height, 0))
+        }
+        let targetWidth = finiteWidth ?? max(intrinsic.width, 1)
+        let fitted = nsView.sizeThatFits(
+            NSSize(width: max(targetWidth, 1), height: .greatestFiniteMagnitude)
+        )
+        return CGSize(
+            width: max(min(targetWidth, fitted.width), 0),
+            height: max(fitted.height, 0)
+        )
+    }
+
+    private func applyProperties(to field: NSTextField) {
+        if field.stringValue != text {
+            field.stringValue = text
+        }
+        if field.toolTip != tooltip {
+            field.toolTip = tooltip
+        }
+        let nsWeight = Self.nsFontWeight(for: fontWeight)
+        field.font = monospaced
+            ? NSFont.monospacedSystemFont(ofSize: fontSize, weight: nsWeight)
+            : NSFont.systemFont(ofSize: fontSize, weight: nsWeight)
+        field.textColor = isSecondary ? .secondaryLabelColor : .labelColor
+        field.maximumNumberOfLines = maxLines
+        if maxLines > 1 {
+            field.cell?.wraps = true
+            field.lineBreakMode = .byWordWrapping
+        } else {
+            field.cell?.wraps = false
+            field.lineBreakMode = Self.nsLineBreakMode(for: truncationMode)
+        }
+        field.cell?.truncatesLastVisibleLine = true
+    }
+
+    private static func nsLineBreakMode(for mode: Text.TruncationMode) -> NSLineBreakMode {
+        switch mode {
+        case .head: return .byTruncatingHead
+        case .middle: return .byTruncatingMiddle
+        case .tail: return .byTruncatingTail
+        @unknown default: return .byTruncatingTail
+        }
+    }
+
+    private static func nsFontWeight(for weight: Font.Weight) -> NSFont.Weight {
+        switch weight {
+        case .ultraLight: return .ultraLight
+        case .thin: return .thin
+        case .light: return .light
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semibold: return .semibold
+        case .bold: return .bold
+        case .heavy: return .heavy
+        case .black: return .black
+        default: return .regular
+        }
+    }
+}
+#endif
 
 /// Clean sentence-case `13 pt` semibold card header replacing all-caps eyebrows (`V011`).
 public struct VelumSectionEyebrow: View {
@@ -737,7 +955,7 @@ public struct VelumToolbarSecondaryButton: View {
                         .font(.system(size: 11, weight: .medium))
                 }
                 Text(title)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
                     .lineLimit(1)
             }
             .foregroundStyle(isDestructive ? Color.red : Color.primary)
@@ -874,23 +1092,36 @@ public struct VelumSearchField: View {
 // MARK: - 6. Dual-Series Interactive Monotone Hermite Waveform Canvas
 
 /// Dual-series 60-second throughput waveform using Fritsch-Carlson monotone cubic Hermite splines,
-/// adaptive Y-axis rate ticks, vertical gradient fills, and interactive hover scrubbing (`V008`).
+/// adaptive Y-axis rate ticks, vertical gradient fills, exact `HH:mm:ss` wall-clock readouts, and
+/// click-to-pin scrolling focus across the full chart window (`V008`, `V011`).
 public struct MonotoneWaveformCanvas: View {
     public let uploadSamples: [UInt64]
     public let downloadSamples: [UInt64]
+    public let latestSampleSeq: UInt64
+    public let latestSampleUnixSecs: UInt64
     public let uploadColor: Color
     public let downloadColor: Color
 
     @State private var hoverLocationX: CGFloat? = nil
+    @State private var pinnedSampleSeq: UInt64? = nil
+    @State private var pinnedFallbackUnixSecs: UInt64? = nil
+    @State private var suppressNextCanvasClick: Bool = false
+    #if os(macOS)
+    @State private var outsideClickMonitor: Any? = nil
+    #endif
 
     public init(
         uploadSamples: [UInt64],
         downloadSamples: [UInt64],
+        latestSampleSeq: UInt64 = 0,
+        latestSampleUnixSecs: UInt64 = 0,
         uploadColor: Color = Color(.sRGB, red: 0.96, green: 0.36, blue: 0.24, opacity: 1.0),
         downloadColor: Color = .blue
     ) {
         self.uploadSamples = uploadSamples
         self.downloadSamples = downloadSamples
+        self.latestSampleSeq = latestSampleSeq
+        self.latestSampleUnixSecs = latestSampleUnixSecs
         self.uploadColor = uploadColor
         self.downloadColor = downloadColor
     }
@@ -899,9 +1130,41 @@ public struct MonotoneWaveformCanvas: View {
         max(uploadSamples.count, downloadSamples.count)
     }
 
+    private var effectiveLatestUnixSecs: UInt64 {
+        if latestSampleUnixSecs > 0 {
+            return latestSampleUnixSecs
+        }
+        return UInt64(max(Date().timeIntervalSince1970, 0))
+    }
+
     private var axisPeak: UInt64 {
         let rawMax = max(uploadSamples.max() ?? 0, downloadSamples.max() ?? 0)
         return MonotoneWaveformMath.niceAxisPeak(for: rawMax)
+    }
+
+    private var isPinned: Bool {
+        pinnedSampleSeq != nil || pinnedFallbackUnixSecs != nil
+    }
+
+    private var activePinnedIndex: Int? {
+        let count = sampleCount
+        guard count > 0 else { return nil }
+        if let pinnedSeq = pinnedSampleSeq, latestSampleSeq > 0 {
+            return MonotoneWaveformMath.pinnedIndex(
+                pinnedSeq: pinnedSeq,
+                latestSampleSeq: latestSampleSeq,
+                count: count
+            )
+        }
+        if let pinnedUnix = pinnedFallbackUnixSecs {
+            let latest = effectiveLatestUnixSecs
+            return MonotoneWaveformMath.pinnedIndex(
+                pinnedSeq: pinnedUnix,
+                latestSampleSeq: latest,
+                count: count
+            )
+        }
+        return nil
     }
 
     public var body: some View {
@@ -910,6 +1173,7 @@ public struct MonotoneWaveformCanvas: View {
             let plotWidth = max(geo.size.width - labelColumnWidth - 6, 12)
             let plotHeight = max(geo.size.height, 12)
             let peak = axisPeak
+            let pinnedIdx = activePinnedIndex
 
             ZStack(alignment: .topLeading) {
                 HStack(spacing: 6) {
@@ -931,10 +1195,21 @@ public struct MonotoneWaveformCanvas: View {
                             in: &context,
                             size: size
                         )
-                        if let hx = hoverLocationX, sampleCount > 0 {
-                            drawHoverCursor(
-                                x: min(max(hx, 0), size.width),
+                        if let pinnedIdx, sampleCount > 0 {
+                            drawCursorAtIndex(
+                                pinnedIdx,
                                 peak: peak,
+                                isPinned: true,
+                                in: &context,
+                                size: size
+                            )
+                        } else if let hx = hoverLocationX, sampleCount > 0,
+                                  let hoverIdx = sampleIndex(at: hx, plotWidth: size.width)
+                        {
+                            drawCursorAtIndex(
+                                hoverIdx,
+                                peak: peak,
+                                isPinned: false,
                                 in: &context,
                                 size: size
                             )
@@ -951,6 +1226,12 @@ public struct MonotoneWaveformCanvas: View {
                             hoverLocationX = nil
                         }
                     }
+                    .simultaneousGesture(
+                        SpatialTapGesture()
+                            .onEnded { value in
+                                handleCanvasTap(at: value.location.x, plotWidth: plotWidth)
+                            }
+                    )
                     #endif
 
                     VStack(alignment: .trailing, spacing: 0) {
@@ -965,39 +1246,146 @@ public struct MonotoneWaveformCanvas: View {
                     .frame(width: labelColumnWidth, height: plotHeight, alignment: .trailing)
                 }
 
-                if let hx = hoverLocationX,
-                   let readout = hoveredSample(at: hx, plotWidth: plotWidth)
+                if let pinnedIdx,
+                   let readout = sampleReadout(at: pinnedIdx)
                 {
-                    hoverTooltip(readout)
+                    let xPos = xPosition(forIndex: pinnedIdx, plotWidth: plotWidth)
+                    readoutTooltip(readout, isPinned: true)
                         .padding(.top, 4)
-                        .padding(.leading, min(max(hx - 54, 4), max(plotWidth - 138, 4)))
+                        .padding(.leading, min(max(xPos - 76, 4), max(plotWidth - 178, 4)))
+                        .allowsHitTesting(false)
+                } else if let hx = hoverLocationX,
+                          let hoverIdx = sampleIndex(at: hx, plotWidth: plotWidth),
+                          let readout = sampleReadout(at: hoverIdx)
+                {
+                    let xPos = xPosition(forIndex: hoverIdx, plotWidth: plotWidth)
+                    readoutTooltip(readout, isPinned: false)
+                        .padding(.top, 4)
+                        .padding(.leading, min(max(xPos - 70, 4), max(plotWidth - 166, 4)))
+                        .allowsHitTesting(false)
                 }
             }
         }
+        .onChange(of: latestSampleSeq) { _, _ in
+            if pinnedSampleSeq != nil && activePinnedIndex == nil {
+                clearPin()
+            }
+        }
+        .onChange(of: latestSampleUnixSecs) { _, _ in
+            if pinnedFallbackUnixSecs != nil && activePinnedIndex == nil {
+                clearPin()
+            }
+        }
+        .onDisappear {
+            removeOutsideClickMonitor()
+        }
     }
 
-    private struct HoveredReadout {
-        let secondsAgo: Int
+    private struct SampleReadout {
+        let wallClock: String
         let upBps: UInt64
         let downBps: UInt64
     }
 
-    private func hoveredSample(at x: CGFloat, plotWidth: CGFloat) -> HoveredReadout? {
+    private func handleCanvasTap(at x: CGFloat, plotWidth: CGFloat) {
+        if suppressNextCanvasClick {
+            suppressNextCanvasClick = false
+            return
+        }
+        if isPinned {
+            clearPin()
+            return
+        }
+        let count = sampleCount
+        guard count > 0, let idx = sampleIndex(at: x, plotWidth: plotWidth) else { return }
+        if latestSampleSeq > 0 {
+            pinnedSampleSeq = MonotoneWaveformMath.sampleSeq(
+                index: idx,
+                count: count,
+                latestSampleSeq: latestSampleSeq
+            )
+            pinnedFallbackUnixSecs = nil
+        } else {
+            pinnedFallbackUnixSecs = MonotoneWaveformMath.sampleUnixSecs(
+                index: idx,
+                count: count,
+                latestUnixSecs: effectiveLatestUnixSecs
+            )
+            pinnedSampleSeq = nil
+        }
+        installOutsideClickMonitor()
+    }
+
+    private func clearPin() {
+        pinnedSampleSeq = nil
+        pinnedFallbackUnixSecs = nil
+        removeOutsideClickMonitor()
+    }
+
+    private func installOutsideClickMonitor() {
+        #if os(macOS)
+        removeOutsideClickMonitor()
+        outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+            if isPinned {
+                clearPin()
+                suppressNextCanvasClick = true
+                Task { @MainActor in
+                    suppressNextCanvasClick = false
+                }
+            }
+            return event
+        }
+        #endif
+    }
+
+    private func removeOutsideClickMonitor() {
+        #if os(macOS)
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+        #endif
+    }
+
+    private func sampleIndex(at x: CGFloat, plotWidth: CGFloat) -> Int? {
         let count = sampleCount
         guard count > 0, plotWidth > 1 else { return nil }
         let clampedRatio = min(max(x / plotWidth, 0), 1)
-        let idx = count > 1 ? Int(round(clampedRatio * CGFloat(count - 1))) : 0
+        return count > 1 ? Int(round(clampedRatio * CGFloat(count - 1))) : 0
+    }
+
+    private func xPosition(forIndex idx: Int, plotWidth: CGFloat) -> CGFloat {
+        let count = sampleCount
+        return count > 1 ? CGFloat(idx) * (plotWidth / CGFloat(count - 1)) : plotWidth
+    }
+
+    private func sampleReadout(at idx: Int) -> SampleReadout? {
+        let count = sampleCount
+        guard (0..<count).contains(idx) else { return nil }
         let upIdx = idx - (count - uploadSamples.count)
         let downIdx = idx - (count - downloadSamples.count)
         let upVal = uploadSamples.indices.contains(upIdx) ? uploadSamples[upIdx] : 0
         let downVal = downloadSamples.indices.contains(downIdx) ? downloadSamples[downIdx] : 0
-        let secsAgo = max(count - 1 - idx, 0)
-        return HoveredReadout(secondsAgo: secsAgo, upBps: upVal, downBps: downVal)
+        let unixSecs = MonotoneWaveformMath.sampleUnixSecs(
+            index: idx,
+            count: count,
+            latestUnixSecs: effectiveLatestUnixSecs
+        )
+        return SampleReadout(
+            wallClock: VelumFormatters.wallClockSeconds(unixSecs),
+            upBps: upVal,
+            downBps: downVal
+        )
     }
 
-    private func hoverTooltip(_ readout: HoveredReadout) -> some View {
-        HStack(spacing: 8) {
-            Text(readout.secondsAgo == 0 ? "Now" : "-\(readout.secondsAgo)s")
+    private func readoutTooltip(_ readout: SampleReadout, isPinned: Bool) -> some View {
+        HStack(spacing: 7) {
+            if isPinned {
+                Image(systemName: "pin.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            Text(readout.wallClock)
                 .foregroundStyle(.secondary)
             HStack(spacing: 3) {
                 Text("\u{2193}")
@@ -1011,12 +1399,17 @@ public struct MonotoneWaveformCanvas: View {
             }
         }
         .font(.system(size: 10, weight: .medium).monospacedDigit())
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                .strokeBorder(
+                    isPinned ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.12),
+                    lineWidth: isPinned ? 1.0 : 0.5
+                )
         )
     }
 
@@ -1094,31 +1487,40 @@ public struct MonotoneWaveformCanvas: View {
         context.stroke(strokePath, with: .color(color), lineWidth: 1.5)
     }
 
-    private func drawHoverCursor(
-        x: CGFloat,
+    private func drawCursorAtIndex(
+        _ idx: Int,
         peak: UInt64,
+        isPinned: Bool,
         in context: inout GraphicsContext,
         size: CGSize
     ) {
-        guard let readout = hoveredSample(at: x, plotWidth: size.width) else { return }
-        let count = sampleCount
-        let idx = max(count - 1 - readout.secondsAgo, 0)
-        let snapX = count > 1 ? CGFloat(idx) * (size.width / CGFloat(count - 1)) : x
+        guard let readout = sampleReadout(at: idx) else { return }
+        let snapX = xPosition(forIndex: idx, plotWidth: size.width)
 
         var cursor = Path()
         cursor.move(to: CGPoint(x: snapX, y: 0))
         cursor.addLine(to: CGPoint(x: snapX, y: size.height))
-        context.stroke(cursor, with: .color(.primary.opacity(0.28)), lineWidth: 0.8)
+        context.stroke(
+            cursor,
+            with: .color(isPinned ? Color.accentColor.opacity(0.65) : .primary.opacity(0.28)),
+            lineWidth: isPinned ? 1.2 : 0.8
+        )
 
         let topPad: CGFloat = 3
         let bottomY = size.height - 1
         let usableHeight = max(bottomY - topPad, 1)
         let denom = Double(max(peak, 1))
+        let radius: CGFloat = isPinned ? 3.5 : 3.0
 
         for (val, col) in [(readout.downBps, downloadColor), (readout.upBps, uploadColor)] {
             let ratio = min(max(CGFloat(Double(val) / denom), 0), 1)
             let y = bottomY - ratio * usableHeight
-            let dotRect = CGRect(x: snapX - 3, y: y - 3, width: 6, height: 6)
+            let dotRect = CGRect(
+                x: snapX - radius,
+                y: y - radius,
+                width: radius * 2,
+                height: radius * 2
+            )
             context.fill(Path(ellipseIn: dotRect), with: .color(col))
             context.stroke(Path(ellipseIn: dotRect), with: .color(.white), lineWidth: 1.0)
         }

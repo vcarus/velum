@@ -42,6 +42,10 @@ pub const MAX_DNS_MESSAGE_BYTES: usize = 65_535;
 /// dual-clock sleep detector (V005, volto D169).
 const DOQ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum probe wait on a reused pooled DoQ QUIC session before evicting it as blackholed and
+/// retrying on a fresh connection within the remaining outer query timeout (V005).
+const DOQ_REUSED_PROBE_TIMEOUT_CAP: Duration = Duration::from_millis(1500);
+
 /// Keep-alive interval configured on [`DoqClient`]'s QUIC transport (`10 s`) and minimum sleep
 /// duration counted toward a slept-through session close (V005, volto D169).
 const DOQ_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -103,6 +107,24 @@ pub trait DnsUpstream: Send + Sync {
         &'a self,
         wire_query: &'a [u8],
     ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>>;
+
+    /// Human-readable server authority label identifying this upstream (for example
+    /// `"quic://dns.example"` or `"192.0.2.53:53"`).
+    fn server_label(&self) -> String {
+        "upstream".to_owned()
+    }
+
+    /// Exchanges a raw RFC 1035 DNS query wire frame and returns both the raw wire response and
+    /// the exact answering upstream's server label.
+    fn exchange_with_server<'a>(
+        &'a self,
+        wire_query: &'a [u8],
+    ) -> BoxFuture<'a, Result<(Vec<u8>, String), DnsUpstreamError>> {
+        Box::pin(async move {
+            let resp = self.exchange(wire_query).await?;
+            Ok((resp, self.server_label()))
+        })
+    }
 
     /// Notifies the upstream transport that the host network path changed so pooled sockets bound
     /// to a stale physical interface can be closed and rebound lazily on the next query.
@@ -262,6 +284,7 @@ struct LiveDoqSession {
 pub struct DoqClient {
     mode: DoqMode,
     server_name: String,
+    display_label: String,
     quinn_config: QuinnClientConfig,
     timeout: Duration,
     udp_binder: Option<UdpSocketBinder>,
@@ -297,9 +320,19 @@ impl DoqClient {
         let server_name = server_name.into();
         validate_server_name(&server_name)?;
         let quinn_config = build_quinn_client_config(tls_config)?;
+        let display_label = if server_name.parse::<IpAddr>().is_ok() {
+            if server_addr.port() != 853 {
+                format!("quic://{server_addr}")
+            } else {
+                format!("quic://{}", server_addr.ip())
+            }
+        } else {
+            format!("quic://{server_name}")
+        };
         Ok(Self {
             mode: DoqMode::Direct { server_addr },
             server_name,
+            display_label,
             quinn_config,
             timeout: DEFAULT_DNS_TIMEOUT,
             udp_binder: None,
@@ -329,15 +362,24 @@ impl DoqClient {
         let server_name = server_name.into();
         validate_server_name(&server_name)?;
         let quinn_config = build_quinn_client_config(tls_config)?;
+        let display_label = format!("quic://{server_name}");
         Ok(Self {
             mode: DoqMode::Proxied { dialer, target },
             server_name,
+            display_label,
             quinn_config,
             timeout: DEFAULT_DNS_TIMEOUT,
             udp_binder: None,
             clock: None,
             session: AsyncMutex::new(None),
         })
+    }
+
+    /// Overrides the display authority label reported by [`DnsUpstream::server_label`].
+    #[must_use]
+    pub fn with_display_label(mut self, label: impl Into<String>) -> Self {
+        self.display_label = label.into();
+        self
     }
 
     /// Overrides the per-query timeout (default `5 s`).
@@ -393,8 +435,34 @@ impl DoqClient {
     }
 
     async fn query_with_retry(&self, wire_query: &[u8]) -> Result<Vec<u8>, DnsUpstreamError> {
-        let conn = self.get_or_connect().await?;
-        match exchange_over_doq_conn(&conn, wire_query).await {
+        let (conn, reused) = self.get_or_connect().await?;
+        let first_attempt = if reused {
+            let probe_timeout = self
+                .timeout
+                .checked_div(2)
+                .unwrap_or(self.timeout)
+                .min(DOQ_REUSED_PROBE_TIMEOUT_CAP);
+            match timeout(probe_timeout, exchange_over_doq_conn(&conn, wire_query)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    debug!(
+                        server = %self.server_name,
+                        probe_timeout_ms = probe_timeout.as_millis(),
+                        "reused DoQ session timed out; closing and retrying on fresh connection"
+                    );
+                    conn.close(0u32.into(), b"doq probe timeout");
+                    self.invalidate_if_same(&conn).await;
+                    let (fresh, _) = self.get_or_connect().await?;
+                    let resp = exchange_over_doq_conn(&fresh, wire_query).await?;
+                    self.mark_activity(&fresh).await;
+                    return Ok(resp);
+                }
+            }
+        } else {
+            exchange_over_doq_conn(&conn, wire_query).await
+        };
+
+        match first_attempt {
             Ok(resp) => {
                 self.mark_activity(&conn).await;
                 Ok(resp)
@@ -406,7 +474,7 @@ impl DoqClient {
                     "DoQ stream failed; reconnecting once"
                 );
                 self.invalidate_if_same(&conn).await;
-                let fresh = self.get_or_connect().await?;
+                let (fresh, _) = self.get_or_connect().await?;
                 let resp = exchange_over_doq_conn(&fresh, wire_query).await?;
                 self.mark_activity(&fresh).await;
                 Ok(resp)
@@ -434,13 +502,13 @@ impl DoqClient {
         }
     }
 
-    async fn get_or_connect(&self) -> Result<Connection, DnsUpstreamError> {
+    async fn get_or_connect(&self) -> Result<(Connection, bool), DnsUpstreamError> {
         let mut guard = self.session.lock().await;
         if let Some(live) = guard.as_ref() {
             if live.connection.close_reason().is_none()
                 && !session_slept_through(live.last_activity, self.read_clock())
             {
-                return Ok(live.connection.clone());
+                return Ok((live.connection.clone(), true));
             }
             if let Some(stale) = guard.take() {
                 if stale.connection.close_reason().is_none() {
@@ -458,7 +526,7 @@ impl DoqClient {
         let live = self.connect_fresh().await?;
         let conn = live.connection.clone();
         *guard = Some(live);
-        Ok(conn)
+        Ok((conn, false))
     }
 
     async fn connect_fresh(&self) -> Result<LiveDoqSession, DnsUpstreamError> {
@@ -548,6 +616,10 @@ impl DnsUpstream for DoqClient {
         wire_query: &'a [u8],
     ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
         Box::pin(async move { self.query(wire_query).await })
+    }
+
+    fn server_label(&self) -> String {
+        self.display_label.clone()
     }
 
     fn notify_network_changed<'a>(&'a self) -> BoxFuture<'a, ()> {
@@ -1031,6 +1103,10 @@ impl DnsUpstream for PlainDnsUpstream {
                 .await
                 .map_err(|_| DnsUpstreamError::Timeout)?
         })
+    }
+
+    fn server_label(&self) -> String {
+        self.server_addr.to_string()
     }
 }
 

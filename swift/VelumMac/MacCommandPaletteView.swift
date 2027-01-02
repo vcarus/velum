@@ -37,9 +37,8 @@ public struct MacCommandPaletteView: View {
 
     private var allCommands: [PaletteCommand] {
         var items: [PaletteCommand] = []
-        let overview = store.overview
-        let sysOn = overview?.systemProxyEnabled ?? false
-        let enhOn = overview?.enhancedModeEnabled ?? false
+        let sysOn = store.isSystemProxyEnabled
+        let enhOn = store.isEnhancedModeEnabled
 
         // 1. Core runtime actions
         items.append(
@@ -339,6 +338,13 @@ public struct MacCommandPaletteView: View {
         .onChange(of: query) { _, _ in
             selectedIndex = 0
         }
+        .onChange(of: filteredCommands.count) { _, newCount in
+            if newCount == 0 {
+                selectedIndex = 0
+            } else if selectedIndex >= newCount {
+                selectedIndex = newCount - 1
+            }
+        }
         .onKeyPress(.upArrow) {
             moveSelection(delta: -1)
             return .handled
@@ -368,6 +374,9 @@ public struct MacCommandPaletteView: View {
                 .focused($isSearchFocused)
                 .onSubmit {
                     executeSelected()
+                }
+                .onExitCommand {
+                    dismiss()
                 }
             if !query.isEmpty {
                 Button {

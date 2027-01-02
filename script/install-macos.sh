@@ -411,6 +411,7 @@ cmd_uninstall() {
 remove State:/Network/Service/com.velum.dns/DNS
 remove State:/Network/Service/com.velum.dns/IPv4
 remove State:/Network/Service/com.velum.dns/IPv6
+remove State:/Network/Service/com.velum.dns/Proxies
 quit
 SC
     /bin/rm -rf "${RUN_DIR}"

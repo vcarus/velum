@@ -31,11 +31,23 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let onEditProfileInApp: () -> Void
     private let onOpenProfiles: () -> Void
 
+    private struct StatusBarRenderKey: Equatable {
+        let appearanceOverride: VelumThemeMode
+        let lockdownHold: Bool
+        let captiveBypass: Bool
+        let outboundModeBadge: OutboundMode?
+        let showSpeed: Bool
+        let upRateText: String
+        let downRateText: String
+        let appearsDisabled: Bool
+    }
+
     private var isRootMenuOpen = false
     private var isProbingConnectivity = false
     private var menuRefreshTimer: Timer?
     private var probingGroups: Set<String> = []
     private var probingMembers: Set<String> = []
+    private var lastStatusBarRenderKey: StatusBarRenderKey?
 
     // Live-updatable row references retained while the root menu is open so 1 Hz ticks mutate in
     // place without calling `menu.removeAllItems()` during AppKit event tracking (`V008`).
@@ -139,6 +151,21 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         let outboundBadge: OutboundMode? = preferences.showOutboundModeInMenuBar
             ? store.activeOutboundMode
             : nil
+        let upBps = store.overview?.uploadBps ?? 0
+        let downBps = store.overview?.downloadBps ?? 0
+        let appearsDisabled = preferences.grayOutWhenInactive && !activeTraffic
+        let renderKey = StatusBarRenderKey(
+            appearanceOverride: preferences.themeMode,
+            lockdownHold: store.isInLockdownHold,
+            captiveBypass: isCaptiveBypass,
+            outboundModeBadge: outboundBadge,
+            showSpeed: shouldShowSpeed,
+            upRateText: shouldShowSpeed ? VelumFormatters.compactRate(upBps) : "",
+            downRateText: shouldShowSpeed ? VelumFormatters.compactRate(downBps) : "",
+            appearsDisabled: appearsDisabled
+        )
+        guard renderKey != lastStatusBarRenderKey else { return }
+        lastStatusBarRenderKey = renderKey
 
         statusItem.length = shouldShowSpeed ? Self.speedStatusLength : Self.iconOnlyStatusLength
         button.imagePosition = .imageOnly
@@ -150,10 +177,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             captiveBypass: isCaptiveBypass,
             outboundModeBadge: outboundBadge,
             showSpeed: shouldShowSpeed,
-            uploadBps: store.overview?.uploadBps ?? 0,
-            downloadBps: store.overview?.downloadBps ?? 0
+            uploadBps: upBps,
+            downloadBps: downBps
         )
-        button.appearsDisabled = preferences.grayOutWhenInactive && !activeTraffic
+        button.appearsDisabled = appearsDisabled
         button.needsDisplay = true
     }
 
@@ -202,19 +229,19 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     public func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
-        menu.highlightedItem?.view?.needsDisplay = true
-        item?.view?.needsDisplay = true
+        // AppKit invokes `willHighlight` BEFORE flipping `item.isHighlighted`, and
+        // `DispatchQueue.main.async` is deferred during active menu tracking. Update explicit
+        // menu-highlight state synchronously on only the outgoing and incoming rows so hover
+        // highlights track pointer motion with zero lag (`V011`).
         for candidate in menu.items {
-            if candidate !== item,
-               let row = candidate.view as? VelumMenuRowView,
-               row.hasActiveHover
-            {
-                row.clearHoverIfOutsideWindow()
-            }
-        }
-        DispatchQueue.main.async {
-            for candidate in menu.items {
-                candidate.view?.needsDisplay = true
+            guard let row = candidate.view as? VelumMenuRowView else { continue }
+            if candidate === item {
+                row.setMenuHighlighted(true)
+            } else {
+                row.setMenuHighlighted(false)
+                if row.hasActiveHover {
+                    row.resetHoverState()
+                }
             }
         }
     }
@@ -468,10 +495,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         let (sysProxyItem, sysProxyRow) = makeActionMenuItem(
             title: "Set as System Proxy",
             leading: .checkmark(sysProxyEnabled),
-            accessory: .shortcut(modifiers: "\u{2318}", key: "S"),
+            accessory: .none,
             dismissOnClick: false,
-            keyEquivalent: "s",
-            modifiers: [.command],
+            keyEquivalent: "",
+            modifiers: [],
             selector: #selector(handleKeyToggleSystemProxy)
         ) { [weak self] in
             self?.handleInteractiveToggleSystemProxy()
@@ -516,10 +543,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         let (copyShellItem, copyShellRow) = makeActionMenuItem(
             title: "Copy Shell Export Command",
             leading: .none,
-            accessory: .shortcut(modifiers: "\u{2318}", key: "C"),
+            accessory: .none,
             dismissOnClick: true,
-            keyEquivalent: "c",
-            modifiers: [.command],
+            keyEquivalent: "",
+            modifiers: [],
             selector: #selector(handleCopyShellExport)
         ) { [weak self] in
             self?.handleCopyShellExport()
@@ -1145,16 +1172,19 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             hasSubmenu: false,
             interaction: interaction
         )
-        let item = NSMenuItem(title: title, action: selector, keyEquivalent: keyEquivalent)
+        let effectiveSelector = selector ?? #selector(handleCustomRowMenuAction(_:))
+        let item = NSMenuItem(title: title, action: effectiveSelector, keyEquivalent: keyEquivalent)
         if !keyEquivalent.isEmpty {
             item.keyEquivalentModifierMask = modifiers
         }
-        if selector != nil {
-            item.target = self
-        }
+        item.target = self
         item.isEnabled = true
         item.view = row
         return (item, row)
+    }
+
+    @objc private func handleCustomRowMenuAction(_ sender: NSMenuItem) {
+        (sender.view as? VelumMenuRowView)?.triggerKeyboardAction()
     }
 
     // MARK: - Interactive Handlers
@@ -1201,6 +1231,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func presentMenuActionErrorAlert(message: String) {
+        menu.cancelTracking()
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Velum Mode Switch Failed"
@@ -1344,7 +1375,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         var totals: [String: UInt64] = [:]
         var paths: [String: String] = [:]
         for conn in store.connections {
-            let procKey = conn.processName ?? "System"
+            let procKey = conn.clientDisplayName
             totals[procKey, default: 0] &+= (conn.txBytes &+ conn.rxBytes)
             if paths[procKey] == nil, let path = conn.processPath, !path.isEmpty {
                 paths[procKey] = path
@@ -1573,13 +1604,22 @@ internal final class VelumMenuRowView: NSView {
             )
         }
     }
-    enum LeadingStyle {
+    enum LeadingStyle: Equatable {
         case none
         case checkmark(Bool)
         case appIcon(NSImage)
+
+        static func == (lhs: LeadingStyle, rhs: LeadingStyle) -> Bool {
+            switch (lhs, rhs) {
+            case (.none, .none): return true
+            case let (.checkmark(a), .checkmark(b)): return a == b
+            case let (.appIcon(a), .appIcon(b)): return a === b
+            default: return false
+            }
+        }
     }
 
-    enum AccessoryStyle {
+    enum AccessoryStyle: Equatable {
         case none
         case shortcut(modifiers: String, key: String)
         case detailText(String)
@@ -1615,10 +1655,9 @@ internal final class VelumMenuRowView: NSView {
     private let hasSubmenu: Bool
     private var interaction: InteractionKind
 
-    private var isHovered = false
-    private var trackingAreaRef: NSTrackingArea?
+    private var isMenuHighlighted = false
 
-    var hasActiveHover: Bool { isHovered }
+    var hasActiveHover: Bool { isMenuHighlighted }
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: fixedWidth, height: fixedHeight)
@@ -1668,10 +1707,10 @@ internal final class VelumMenuRowView: NSView {
 
     private var shouldHighlight: Bool {
         guard isInteractive else { return false }
-        if enclosingMenuItem?.isHighlighted == true {
+        if isMenuHighlighted {
             return true
         }
-        return isHovered
+        return enclosingMenuItem?.isHighlighted == true
     }
 
     /// Computes natural single-line width so `resizeMenuRows` sizes the menu compactly within
@@ -1751,11 +1790,13 @@ internal final class VelumMenuRowView: NSView {
     }
 
     func updateLeading(_ newLeading: LeadingStyle) {
+        guard leading != newLeading else { return }
         leading = newLeading
         needsDisplay = true
     }
 
     func updateAccessory(_ newAccessory: AccessoryStyle) {
+        guard accessory != newAccessory else { return }
         accessory = newAccessory
         needsDisplay = true
     }
@@ -1771,57 +1812,47 @@ internal final class VelumMenuRowView: NSView {
         }
     }
 
-    func resetHoverState() {
-        if isHovered {
-            isHovered = false
+    func triggerKeyboardAction() {
+        switch interaction {
+        case .header, .submenu:
+            break
+        case let .nonDismissing(onClick):
+            onClick()
+        case let .dismissing(onClick):
+            cancelEnclosingMenuChain()
+            Task { @MainActor in
+                onClick()
+            }
+        }
+    }
+
+    private func cancelEnclosingMenuChain() {
+        var root = enclosingMenuItem?.menu
+        while let parent = root?.supermenu {
+            root = parent
+        }
+        root?.cancelTracking()
+    }
+
+    func setMenuHighlighted(_ highlighted: Bool) {
+        guard isInteractive else { return }
+        if isMenuHighlighted != highlighted {
+            isMenuHighlighted = highlighted
             needsDisplay = true
         }
     }
 
-    func clearHoverIfOutsideWindow() {
-        guard let window else {
-            resetHoverState()
-            return
+    func resetHoverState() {
+        if isMenuHighlighted {
+            isMenuHighlighted = false
+            needsDisplay = true
         }
-        let mouseInWindow = window.mouseLocationOutsideOfEventStream
-        let local = convert(mouseInWindow, from: nil)
-        if !bounds.contains(local) {
-            resetHoverState()
-        }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingAreaRef {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingAreaRef = area
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil && isHovered {
-            isHovered = false
-            needsDisplay = true
-        }
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        guard isInteractive else { return }
-        isHovered = true
-        needsDisplay = true
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        if isHovered {
-            isHovered = false
+        if window == nil && isMenuHighlighted {
+            isMenuHighlighted = false
             needsDisplay = true
         }
     }
@@ -1849,8 +1880,7 @@ internal final class VelumMenuRowView: NSView {
         case let .dismissing(onClick):
             let local = convert(event.locationInWindow, from: nil)
             guard bounds.contains(local) else { return }
-            let owningMenu = enclosingMenuItem?.menu
-            owningMenu?.cancelTracking()
+            cancelEnclosingMenuChain()
             Task { @MainActor in
                 onClick()
             }

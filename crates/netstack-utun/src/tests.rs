@@ -3322,3 +3322,222 @@ async fn virtual_tcp_rfc7323_window_scale_handshake_unscaled_fallback_and_burst(
     assert_eq!(no_ws_syn_ack.options.window_scale, None);
     assert_eq!(usize::from(no_ws_syn_ack.window), DEFAULT_TCP_RECV_WINDOW);
 }
+
+#[tokio::test]
+async fn virtual_tcp_fin_wait2_expires_after_60s_and_evicts_at_table_capacity() {
+    use crate::tcp_pcb::{FIN_WAIT2_DURATION, FIN_WAIT2_TIMEOUT_MS};
+
+    assert_eq!(FIN_WAIT2_TIMEOUT_MS, 60_000);
+
+    // 1. Orphaned FinWait2 (peer ACKs local FIN but never sends its own FIN) arms a 60 s timer
+    //    and expires cleanly to Closed on tick.
+    let (stream_tx, mut stream_rx) = mpsc::unbounded_channel::<VirtualTcpStream>();
+    let disp = Arc::new(TestDispatcher {
+        on_tcp: Some(Box::new(move |stream, _, _| {
+            let _ = stream_tx.send(stream);
+        })),
+        ..TestDispatcher::default()
+    });
+    let (engine, mut out_rx) = NetstackEngine::new(NetstackConfig::default(), disp);
+
+    let client: SocketAddr = "198.18.0.1:47001".parse().unwrap();
+    let server: SocketAddr = "198.18.1.70:443".parse().unwrap();
+    let t0 = Instant::now();
+    engine.ingest_packet_at(
+        build_tcp_packet(
+            client,
+            server,
+            &TcpSegmentSpec {
+                seq: 100,
+                ack: 0,
+                flags: TCP_SYN,
+                window: 65535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+        t0,
+    );
+    let (_, syn_ack, _) = parse_outbound_tcp(&out_rx.recv().await.unwrap());
+    let s_ack = syn_ack.seq.wrapping_add(1);
+    engine.ingest_packet_at(
+        build_tcp_packet(
+            client,
+            server,
+            &TcpSegmentSpec {
+                seq: 101,
+                ack: s_ack,
+                flags: TCP_ACK,
+                window: 65535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+        t0,
+    );
+    let mut stream = stream_rx.recv().await.unwrap();
+    stream.shutdown().await.unwrap();
+    let (_, fin_hdr, _) = parse_outbound_tcp(&out_rx.recv().await.unwrap());
+    assert!(fin_hdr.is_fin());
+
+    // Peer ACKs our FIN without sending FIN -> FinWait2.
+    let t_fw2 = Instant::now();
+    engine.ingest_packet_at(
+        build_tcp_packet(
+            client,
+            server,
+            &TcpSegmentSpec {
+                seq: 101,
+                ack: fin_hdr.seq.wrapping_add(1),
+                flags: TCP_ACK,
+                window: 65535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+        t_fw2,
+    );
+    assert_eq!(engine.tcp_flow_count(), 1);
+    let delay = engine
+        .next_timer_delay(t_fw2)
+        .expect("FinWait2 must arm 60 s expiry timer");
+    assert_eq!(delay, FIN_WAIT2_DURATION);
+
+    // Just before 60_000 ms, the PCB is still alive.
+    engine.tick(t_fw2 + Duration::from_millis(FIN_WAIT2_TIMEOUT_MS - 1));
+    assert_eq!(engine.tcp_flow_count(), 1);
+
+    // At 60_000 ms, the orphaned FinWait2 PCB expires cleanly and leaves zero armed timers.
+    engine.tick(t_fw2 + FIN_WAIT2_DURATION);
+    assert_eq!(engine.tcp_flow_count(), 0);
+    assert_eq!(engine.next_timer_delay(t_fw2 + FIN_WAIT2_DURATION), None);
+
+    // 2. Capacity eviction: when table is full of Established + FinWait2 (no TimeWait or
+    //    SynReceived), a fresh SYN evicts the oldest FinWait2 slot instead of rejecting.
+    let (cap_tx, mut cap_rx) = mpsc::unbounded_channel::<VirtualTcpStream>();
+    let cap_disp = Arc::new(TestDispatcher {
+        on_tcp: Some(Box::new(move |stream, _, _| {
+            let _ = cap_tx.send(stream);
+        })),
+        ..TestDispatcher::default()
+    });
+    let (cap_engine, mut cap_out) = NetstackEngine::new(
+        NetstackConfig {
+            max_tcp_flows: 2,
+            ..NetstackConfig::default()
+        },
+        cap_disp,
+    );
+
+    // Flow 1 stays Established.
+    let c1: SocketAddr = "198.18.0.1:47101".parse().unwrap();
+    cap_engine.ingest_packet(
+        build_tcp_packet(
+            c1,
+            server,
+            &TcpSegmentSpec {
+                seq: 10,
+                ack: 0,
+                flags: TCP_SYN,
+                window: 65535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+    );
+    let (_, sa1, _) = parse_outbound_tcp(&cap_out.recv().await.unwrap());
+    cap_engine.ingest_packet(
+        build_tcp_packet(
+            c1,
+            server,
+            &TcpSegmentSpec {
+                seq: 11,
+                ack: sa1.seq.wrapping_add(1),
+                flags: TCP_ACK,
+                window: 65535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+    );
+    let _keep_alive = cap_rx.recv().await.unwrap();
+
+    // Flow 2 enters orphaned FinWait2.
+    let c2: SocketAddr = "198.18.0.1:47102".parse().unwrap();
+    cap_engine.ingest_packet(
+        build_tcp_packet(
+            c2,
+            server,
+            &TcpSegmentSpec {
+                seq: 20,
+                ack: 0,
+                flags: TCP_SYN,
+                window: 65535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+    );
+    let (_, sa2, _) = parse_outbound_tcp(&cap_out.recv().await.unwrap());
+    cap_engine.ingest_packet(
+        build_tcp_packet(
+            c2,
+            server,
+            &TcpSegmentSpec {
+                seq: 21,
+                ack: sa2.seq.wrapping_add(1),
+                flags: TCP_ACK,
+                window: 65535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+    );
+    let mut s2 = cap_rx.recv().await.unwrap();
+    s2.shutdown().await.unwrap();
+    let (_, fin2, _) = parse_outbound_tcp(&cap_out.recv().await.unwrap());
+    cap_engine.ingest_packet(
+        build_tcp_packet(
+            c2,
+            server,
+            &TcpSegmentSpec {
+                seq: 21,
+                ack: fin2.seq.wrapping_add(1),
+                flags: TCP_ACK,
+                window: 65535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+    );
+    assert_eq!(cap_engine.tcp_flow_count(), 2);
+
+    // Flow 3 SYN must evict orphaned FinWait2 Flow 2 and reply with SYN|ACK.
+    let c3: SocketAddr = "198.18.0.1:47103".parse().unwrap();
+    cap_engine.ingest_packet(
+        build_tcp_packet(
+            c3,
+            server,
+            &TcpSegmentSpec {
+                seq: 30,
+                ack: 0,
+                flags: TCP_SYN,
+                window: 65535,
+                options: TcpOptions::default(),
+            },
+            &[],
+        )
+        .unwrap(),
+    );
+    let (_, sa3, _) = parse_outbound_tcp(&cap_out.recv().await.unwrap());
+    assert_eq!(sa3.flags, TCP_SYN | TCP_ACK);
+    assert_eq!(cap_engine.tcp_flow_count(), 2);
+}

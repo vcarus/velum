@@ -12,15 +12,8 @@ use crate::cst::{
     split_key_value_line, unquote_value,
 };
 use crate::error::ConfigError;
+use crate::import::SURGE_IGNORED_GENERAL_KEYS;
 use crate::model::{MODULE_OVERLAY_CST_INDEX, ParsedRuleLine, RuleExpr, RuleKind, VelumProfile};
-
-/// Surge-only L7 HTTP-engine `[General]` keys skipped with a note when applying `.sgmodule`
-/// overlays because Velum does not run an L7 MITM/HTTP engine (`V001`).
-const SKIPPED_HTTP_ENGINE_GENERAL_KEYS: &[&str] = &[
-    "always-raw-tcp-keywords",
-    "always-raw-tcp-hosts",
-    "force-http-engine-hosts",
-];
 
 /// Supported `[Rule]` head keywords accepted from `.sgmodule` overlays.
 const SUPPORTED_MODULE_RULE_HEADS: &[&str] = &[
@@ -452,9 +445,9 @@ fn apply_module_general(
             continue;
         };
         let key_lower = kv.key.to_ascii_lowercase();
-        if SKIPPED_HTTP_ENGINE_GENERAL_KEYS.contains(&key_lower.as_str()) {
+        if SURGE_IGNORED_GENERAL_KEYS.contains(&key_lower.as_str()) {
             report.notes.push(format!(
-                "module '{label}': skipped Surge HTTP-engine [General] key '{}'",
+                "module '{label}': skipped Surge-only [General] key '{}'",
                 kv.key
             ));
             continue;

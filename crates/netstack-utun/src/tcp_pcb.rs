@@ -42,6 +42,10 @@ pub const MAX_PERSIST_RTO: Duration = Duration::from_secs(60);
 pub const MAX_RETRANSMITS: u8 = 8;
 /// Duration a closed TCP flow remains in `TIME_WAIT` before removal (`30 s`).
 pub const TIME_WAIT_DURATION: Duration = Duration::from_secs(30);
+/// Duration in milliseconds an orphaned `FIN_WAIT_2` flow waits for peer `FIN` before closing.
+pub const FIN_WAIT2_TIMEOUT_MS: u64 = 60_000;
+/// Duration an orphaned `FIN_WAIT_2` flow waits for a peer `FIN` before expiring (`60 s`).
+pub const FIN_WAIT2_DURATION: Duration = Duration::from_millis(FIN_WAIT2_TIMEOUT_MS);
 
 const MIN_IPV4_MSS: u16 = 536;
 const MIN_IPV6_MSS: u16 = 1220;
@@ -227,7 +231,7 @@ pub struct TcpPcb {
     /// Exponential backoff shift (`0..=6`) for zero-window persist probes, isolated from
     /// `retransmit_count` so healthy zero-window flows never abort (RFC 1122 Section 4.2.2.17).
     pub persist_shift: u32,
-    /// Deadline at which `TIME_WAIT` expires and the PCB can be reclaimed.
+    /// Deadline at which `TIME_WAIT` or orphaned `FIN_WAIT_2` expires and the PCB can be reclaimed.
     pub time_wait_deadline: Option<Instant>,
     pub(crate) read_waker: Option<Waker>,
     pub(crate) write_waker: Option<Waker>,
@@ -360,13 +364,14 @@ impl TcpPcb {
             + self.send_unacked_bytes
     }
 
-    /// Returns the next armed RTO/persist or `TIME_WAIT` deadline for this PCB, or `None` when
-    /// idle (such as an `ESTABLISHED` connection with empty unacked and unsent TX queues, V005).
+    /// Returns the next armed RTO/persist, `FIN_WAIT_2`, or `TIME_WAIT` deadline for this PCB, or
+    /// `None` when idle (such as an `ESTABLISHED` connection with empty unacked and unsent TX
+    /// queues, V005).
     #[must_use]
     pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
         match self.state {
             TcpState::Closed => None,
-            TcpState::TimeWait => self.time_wait_deadline,
+            TcpState::TimeWait | TcpState::FinWait2 => self.time_wait_deadline,
             _ => self.rto_deadline,
         }
     }
@@ -398,7 +403,7 @@ impl TcpPcb {
         self.send_unacked = VecDeque::new();
     }
 
-    fn collect_wakers(&mut self, wakers: &mut Vec<Waker>) {
+    pub(crate) fn collect_wakers(&mut self, wakers: &mut Vec<Waker>) {
         if let Some(w) = self.read_waker.take() {
             wakers.push(w);
         }
@@ -657,6 +662,9 @@ impl TcpPcb {
             if prev_state != TcpState::TimeWait && self.state == TcpState::TimeWait {
                 self.rto_deadline = None;
                 self.time_wait_deadline = Some(now + TIME_WAIT_DURATION);
+            } else if prev_state != TcpState::FinWait2 && self.state == TcpState::FinWait2 {
+                self.rto_deadline = None;
+                self.time_wait_deadline = Some(now + FIN_WAIT2_DURATION);
             }
             if let Some(w) = self.write_waker.take() {
                 outcome.wakers.push(w);
@@ -734,6 +742,10 @@ impl TcpPcb {
                 self.recv_queued_bytes += eff_slice.len();
                 let adv = u32::try_from(eff_slice.len()).unwrap_or(u32::MAX);
                 self.rcv_nxt = self.rcv_nxt.wrapping_add(adv);
+                if self.state == TcpState::FinWait2 {
+                    // Refresh idle deadline while the half-open peer continues uploading data.
+                    self.time_wait_deadline = Some(now + FIN_WAIT2_DURATION);
+                }
                 if let Some(w) = self.read_waker.take() {
                     outcome.wakers.push(w);
                 }
@@ -985,6 +997,15 @@ impl TcpPcb {
         if self.state == TcpState::TimeWait {
             if self.time_wait_deadline.is_some_and(|dl| now >= dl) {
                 self.state = next_state(self.state, TcpEvent::TimeWaitExpire);
+                self.clear_all_buffers();
+                self.collect_wakers(wakers);
+                return true;
+            }
+            return false;
+        }
+        if self.state == TcpState::FinWait2 {
+            if self.time_wait_deadline.is_some_and(|dl| now >= dl) && self.recv_queued_bytes == 0 {
+                self.state = TcpState::Closed;
                 self.clear_all_buffers();
                 self.collect_wakers(wakers);
                 return true;

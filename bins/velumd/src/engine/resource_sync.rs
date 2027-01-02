@@ -42,7 +42,7 @@ use super::{DEFAULT_PROBE_HTTP_URL, DaemonState};
 pub(crate) struct FailoverFetchDialer {
     router_engine: Arc<RouterEngine>,
     policy_lookup: Arc<SwappablePolicyLookup>,
-    profile: VelumProfile,
+    profile: Arc<VelumProfile>,
 }
 
 impl FailoverFetchDialer {
@@ -327,7 +327,10 @@ impl DaemonState {
 
     /// Builds a deadlock-free [`FailoverFetchDialer`] evaluating routing rules first, falling back
     /// to `DIRECT`, and finally to the first static unchained leaf proxy on cold-cache bootstrap.
-    pub(crate) fn make_failover_fetch_dialer(&self, profile: VelumProfile) -> FailoverFetchDialer {
+    pub(crate) fn make_failover_fetch_dialer(
+        &self,
+        profile: Arc<VelumProfile>,
+    ) -> FailoverFetchDialer {
         FailoverFetchDialer {
             router_engine: Arc::clone(&self.router_engine),
             policy_lookup: Arc::clone(&self.policy_lookup),
@@ -587,6 +590,7 @@ impl DaemonState {
                 .unwrap_or_else(|| ProbeTarget::TcpHttp {
                     url: default_url.clone(),
                 });
+            let is_udp = matches!(target, ProbeTarget::UdpDns { .. });
             match snap
                 .registry
                 .probe_group(&group_name, &target, probe_timeout)
@@ -599,11 +603,19 @@ impl DaemonState {
                         if let Some(ms) = item.rtt_ms
                             && item.error.is_none()
                         {
-                            tel.proxy_tcp_rtt.insert(name.clone(), ms);
-                            tel.proxy_probe_failed.remove(&name);
+                            if is_udp {
+                                tel.proxy_udp_rtt.insert(name.clone(), ms);
+                                tel.proxy_udp_probe_failed.remove(&name);
+                            } else {
+                                tel.proxy_tcp_rtt.insert(name.clone(), ms);
+                                tel.proxy_tcp_probe_failed.remove(&name);
+                            }
+                        } else if is_udp {
+                            tel.proxy_udp_rtt.remove(&name);
+                            tel.proxy_udp_probe_failed.insert(name);
                         } else {
                             tel.proxy_tcp_rtt.remove(&name);
-                            tel.proxy_probe_failed.insert(name);
+                            tel.proxy_tcp_probe_failed.insert(name);
                         }
                     }
                 }

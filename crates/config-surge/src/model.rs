@@ -1,6 +1,7 @@
 //! Typed semantic profile model extracted from a [`crate::ProfileDocument`] CST, with secret
 //! redaction in `Debug` output and serde round-trip helpers (V001).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
@@ -74,6 +75,7 @@ pub fn expand_inline_group_members(
 ) -> Vec<String> {
     let mut members = group.members.clone();
     if group.include_all_proxies {
+        let mut seen: HashSet<&str> = group.members.iter().map(String::as_str).collect();
         let regex_filter = group
             .policy_regex_filter
             .as_deref()
@@ -90,7 +92,7 @@ pub fn expand_inline_group_members(
             {
                 continue;
             }
-            if !members.contains(&proxy.name) {
+            if seen.insert(proxy.name.as_str()) {
                 members.push(proxy.name.clone());
             }
         }

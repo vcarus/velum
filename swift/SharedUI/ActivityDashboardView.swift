@@ -12,10 +12,83 @@ public struct ActivityDashboardView: View {
     private enum ScopeFilter: String, CaseIterable, Identifiable {
         case recent = "All"
         case active = "Active"
+        case dns = "DNS"
         var id: String { rawValue }
     }
 
+    public enum DnsCategory: String, CaseIterable, Identifiable, Sendable {
+        case all = "All Records"
+        case resolvedCache = "Resolved Cache"
+        case staticHost = "Static [Host]"
+        case fakeIpPool = "Fake-IP Pool"
+
+        public var id: String { rawValue }
+
+        public var symbolName: String {
+            switch self {
+            case .all: return "square.grid.2x2"
+            case .resolvedCache: return "globe"
+            case .staticHost: return "doc.text"
+            case .fakeIpPool: return "network.badge.shield.half.filled"
+            }
+        }
+
+        public func matches(_ entry: FakeIpEntry) -> Bool {
+            switch self {
+            case .all:
+                return true
+            case .resolvedCache:
+                return entry.kind == "Real-IP Cache"
+            case .staticHost:
+                return entry.kind == "Static [Host]"
+            case .fakeIpPool:
+                return entry.kind == "Fake-IP" || !(entry.fakeIp ?? "").isEmpty
+            }
+        }
+    }
+
+    /// Filters and deterministically orders DNS entries so real resolved results (`Real-IP Cache`)
+    /// and `Static [Host]` entries always appear strictly ahead of pure `Fake-IP` rows while
+    /// preserving backend MRU order within each bucket (`V011`).
+    nonisolated public static func filterAndSortDnsEntries(
+        _ entries: [FakeIpEntry],
+        category: DnsCategory,
+        query: String
+    ) -> [FakeIpEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = entries.enumerated().filter { _, entry in
+            guard category.matches(entry) else { return false }
+            if trimmed.isEmpty { return true }
+            return entry.domain.localizedCaseInsensitiveContains(trimmed)
+                || entry.server.localizedCaseInsensitiveContains(trimmed)
+                || (entry.resolvedResult?.localizedCaseInsensitiveContains(trimmed) ?? false)
+                || (entry.fakeIp?.localizedCaseInsensitiveContains(trimmed) ?? false)
+                || entry.ip.localizedCaseInsensitiveContains(trimmed)
+                || entry.source.localizedCaseInsensitiveContains(trimmed)
+                || entry.recordType.localizedCaseInsensitiveContains(trimmed)
+        }
+        return filtered
+            .sorted { lhs, rhs in
+                let lp = dnsSortPriority(lhs.element)
+                let rp = dnsSortPriority(rhs.element)
+                if lp != rp { return lp < rp }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+
+    nonisolated private static func dnsSortPriority(_ entry: FakeIpEntry) -> Int {
+        switch entry.kind {
+        case "Real-IP Cache": return 0
+        case "Static [Host]": return 1
+        default: return 2
+        }
+    }
+
     @State private var scope: ScopeFilter = .recent
+    @State private var dnsCategory: DnsCategory = .all
+    @State private var isFlushingDns: Bool = false
+    @State private var dnsFlushNotice: String? = nil
     @State private var searchText: String = ""
     @State private var policyFilter: String = ""
     @State private var showClientSidebar: Bool = true
@@ -66,7 +139,7 @@ public struct ActivityDashboardView: View {
         var map: [String: (path: String?, count: Int, active: Bool)] = [:]
         for conn in store.connections {
             if scope == .active && !conn.active { continue }
-            let name = conn.processName ?? "System / Unknown"
+            let name = conn.clientDisplayName
             let cur = map[name] ?? (conn.processPath, 0, false)
             map[name] = (cur.path ?? conn.processPath, cur.count + 1, cur.active || conn.active)
         }
@@ -86,8 +159,9 @@ public struct ActivityDashboardView: View {
     }
 
     private var filteredConnections: [ConnectionSnapshot] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let selectedClient = activeClientFilter
+        let queryHasColon = query.contains(":")
         return store.connections.filter { conn in
             if scope == .active && !conn.active {
                 return false
@@ -95,27 +169,31 @@ public struct ActivityDashboardView: View {
             if !policyFilter.isEmpty && conn.ruleAction != policyFilter {
                 return false
             }
-            if let selectedClient {
-                let proc = conn.processName ?? "System / Unknown"
-                if proc != selectedClient {
-                    return false
-                }
+            if let selectedClient, conn.clientDisplayName != selectedClient {
+                return false
             }
             if !query.isEmpty {
-                let haystacks: [String] = [
-                    conn.targetHost,
-                    "\(conn.targetHost):\(conn.targetPort)",
-                    conn.processName ?? "",
-                    conn.ruleSummary,
-                    conn.ruleAction,
-                    conn.outboundChain.joined(separator: " "),
-                ]
-                if !haystacks.contains(where: { $0.lowercased().contains(query) }) {
-                    return false
+                if conn.targetHost.localizedCaseInsensitiveContains(query)
+                    || conn.clientDisplayName.localizedCaseInsensitiveContains(query)
+                    || conn.ruleSummary.localizedCaseInsensitiveContains(query)
+                    || conn.ruleAction.localizedCaseInsensitiveContains(query)
+                    || conn.outboundChain.contains(where: { $0.localizedCaseInsensitiveContains(query) })
+                {
+                    return true
                 }
+                if queryHasColon,
+                   "\(conn.targetHost):\(conn.targetPort)".localizedCaseInsensitiveContains(query)
+                {
+                    return true
+                }
+                return false
             }
             return true
         }
+    }
+
+    private var filteredDnsEntries: [FakeIpEntry] {
+        Self.filterAndSortDnsEntries(store.fakeIpEntries, category: dnsCategory, query: searchText)
     }
 
     public var body: some View {
@@ -124,7 +202,11 @@ public struct ActivityDashboardView: View {
             toolbar
             Divider()
             #endif
-            contentLayout
+            if scope == .dns {
+                dnsContentLayout
+            } else {
+                contentLayout
+            }
         }
         #if os(macOS)
         .toolbar {
@@ -134,7 +216,11 @@ public struct ActivityDashboardView: View {
                 } label: {
                     Image(systemName: "sidebar.left")
                 }
-                .help(showClientSidebar ? "Hide Clients Sidebar" : "Show Clients Sidebar")
+                .help(
+                    showClientSidebar
+                        ? (scope == .dns ? "Hide DNS Categories Sidebar" : "Hide Clients Sidebar")
+                        : (scope == .dns ? "Show DNS Categories Sidebar" : "Show Clients Sidebar")
+                )
             }
 
             ToolbarItem(placement: .principal) {
@@ -145,84 +231,119 @@ public struct ActivityDashboardView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 112)
+                .frame(width: 168)
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                Menu {
-                    Button("All Policies") { policyFilter = "" }
-                    Divider()
-                    ForEach(availablePolicies, id: \.self) { name in
-                        Button(name) { policyFilter = name }
+                if scope == .dns {
+                    VelumSearchField(
+                        prompt: "Filter domain or IP",
+                        text: $searchText,
+                        width: 204,
+                        isFocused: $isSearchFocused
+                    )
+
+                    Button {
+                        Task { await store.refreshFakeIp(query: nil, limit: 500) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
                     }
-                    if !policyFilter.isEmpty {
+                    .help("Refresh DNS cache")
+
+                    VelumToolbarPrimaryButton(
+                        title: isFlushingDns ? "Flushing..." : "Flush DNS Cache",
+                        systemImage: "trash",
+                        isDisabled: isFlushingDns
+                    ) {
+                        flushDnsCache()
+                    }
+                } else {
+                    Menu {
+                        Button("All Policies") { policyFilter = "" }
                         Divider()
-                        Button("Drain \(policyFilter)", role: .destructive) {
-                            Task { await store.drainPolicy(policyFilter) }
+                        ForEach(availablePolicies, id: \.self) { name in
+                            Button(name) { policyFilter = name }
                         }
+                        if !policyFilter.isEmpty {
+                            Divider()
+                            Button("Drain \(policyFilter)", role: .destructive) {
+                                Task { await store.drainPolicy(policyFilter) }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            policyFilter.isEmpty ? "Policy" : policyFilter,
+                            systemImage: "line.3.horizontal.decrease.circle"
+                        )
                     }
-                } label: {
-                    Label(
-                        policyFilter.isEmpty ? "Policy" : policyFilter,
-                        systemImage: "line.3.horizontal.decrease.circle"
+
+                    VelumSearchField(
+                        prompt: "Filter host, client, rule",
+                        text: $searchText,
+                        width: 184,
+                        isFocused: $isSearchFocused
+                    )
+
+                    Button {
+                        store.isRequestsPaused.toggle()
+                    } label: {
+                        Image(systemName: store.isRequestsPaused ? "play.fill" : "pause.fill")
+                    }
+                    .tint(store.isRequestsPaused ? .orange : nil)
+                    .help(
+                        store.isRequestsPaused
+                            ? "Resume live request updates"
+                            : "Freeze live request list"
+                    )
+
+                    Button {
+                        Task {
+                            await store.refreshConnections(
+                                filter: ConnectionFilter(activeOnly: false)
+                            )
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .help("Refresh requests")
+
+                    Button {
+                        if store.selectedConnection == nil {
+                            if let firstId = filteredConnections.first?.flowId {
+                                store.selectedFlowId = firstId
+                                showInspector = true
+                            }
+                        } else {
+                            showInspector.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "rectangle.bottomthird.inset.filled")
+                    }
+                    .accessibilityLabel(
+                        showInspector && store.selectedConnection != nil
+                            ? "Hide Flow Inspector"
+                            : "Show Flow Inspector"
+                    )
+                    .help(
+                        showInspector && store.selectedConnection != nil
+                            ? "Hide Flow Inspector"
+                            : "Show Flow Inspector"
                     )
                 }
-
-                VelumSearchField(
-                    prompt: "Filter host, client, rule",
-                    text: $searchText,
-                    width: 184,
-                    isFocused: $isSearchFocused
-                )
-
-                Button {
-                    store.isRequestsPaused.toggle()
-                } label: {
-                    Image(systemName: store.isRequestsPaused ? "play.fill" : "pause.fill")
-                }
-                .tint(store.isRequestsPaused ? .orange : nil)
-                .help(
-                    store.isRequestsPaused
-                        ? "Resume live request updates"
-                        : "Freeze live request list"
-                )
-
-                Button {
-                    Task {
-                        await store.refreshConnections(filter: ConnectionFilter(activeOnly: false))
-                    }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .help("Refresh requests")
-
-                Button {
-                    if store.selectedConnection == nil {
-                        if let firstId = filteredConnections.first?.flowId {
-                            store.selectedFlowId = firstId
-                            showInspector = true
-                        }
-                    } else {
-                        showInspector.toggle()
-                    }
-                } label: {
-                    Image(systemName: "rectangle.bottomthird.inset.filled")
-                }
-                .accessibilityLabel(
-                    showInspector && store.selectedConnection != nil
-                        ? "Hide Flow Inspector"
-                        : "Show Flow Inspector"
-                )
-                .help(
-                    showInspector && store.selectedConnection != nil
-                        ? "Hide Flow Inspector"
-                        : "Show Flow Inspector"
-                )
             }
         }
         #endif
         .task {
-            await store.refreshConnections(filter: ConnectionFilter(activeOnly: false))
+            if store.connections.isEmpty {
+                await store.refreshConnections(filter: ConnectionFilter(activeOnly: false))
+            }
+        }
+        .task(id: scope) {
+            guard scope == .dns else { return }
+            while !Task.isCancelled {
+                await store.refreshFakeIp(query: nil, limit: 500)
+                try? await Task.sleep(for: .seconds(3))
+            }
         }
         .onChange(of: navigation?.searchFocusGeneration ?? 0) { _, _ in
             isSearchFocused = true
@@ -236,6 +357,7 @@ public struct ActivityDashboardView: View {
             RuleEditorSheet(store: store, seed: seed) {
                 localRuleSeed = nil
             }
+            .velumPresentationAppearance()
         }
     }
 
@@ -342,12 +464,24 @@ public struct ActivityDashboardView: View {
                     Divider()
                     DecisionInspectorView(
                         connection: selected,
-                        liveRate: store.flowRates[selected.flowId],
-                        primaryInterface: store.overview?.primaryInterface,
+                        liveRate: store.displayedFlowRates[selected.flowId],
+                        primaryInterface: store.livePrimaryInterface,
                         onCreateHostRule: { conn in
                             triggerRuleCreator(Self.makeFlowRuleSeed(for: conn))
                         },
-                        onCreateProcessRule: nil,
+                        onCreateProcessRule: { conn in
+                            guard let proc = conn.processName, !proc.isEmpty else { return }
+                            let hostKind = HostLiteralClassifier.classify(conn.targetHost)
+                            triggerRuleCreator(
+                                RuleCreationSeed(
+                                    kind: .processName,
+                                    pattern: proc,
+                                    suggestedPolicy: conn.ruleAction,
+                                    contextHost: hostKind == .domain ? conn.targetHost : nil,
+                                    contextProcessName: proc
+                                )
+                            )
+                        },
                         onKill: { flowId in
                             Task { await store.killConnection(flowId: flowId) }
                         },
@@ -369,39 +503,318 @@ public struct ActivityDashboardView: View {
         }
     }
 
-    /// Builds a smart `RuleCreationSeed` from a flow (using `IP-CIDR` / `IP-CIDR6` when the target
-    /// is an IP literal and `DOMAIN-SUFFIX` when it is a hostname) while carrying both host and
-    /// process context so switching `Rule Type` inside `RuleEditorSheet` auto-fills seamlessly
-    /// (`V011`).
-    public static func makeFlowRuleSeed(for conn: ConnectionSnapshot) -> RuleCreationSeed {
-        let host = conn.targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isIpv6 = host.contains(":")
-        let ipv4Parts = host.split(separator: ".", omittingEmptySubsequences: false)
-        let isIpv4 = ipv4Parts.count == 4 && ipv4Parts.allSatisfy { UInt8($0) != nil }
+    // MARK: - DNS Resolution View (`All | Active | DNS`)
 
-        let kind: RuleKind
-        let pattern: String
-        let noResolve: Bool
-        if isIpv4 {
-            kind = .ipCidr
-            pattern = "\(host)/32"
-            noResolve = true
-        } else if isIpv6 {
-            kind = .ipCidr6
-            pattern = "\(host)/128"
-            noResolve = true
-        } else {
-            kind = .domainSuffix
-            pattern = host
-            noResolve = false
+    private func flushDnsCache() {
+        guard !isFlushingDns else { return }
+        isFlushingDns = true
+        Task {
+            defer { isFlushingDns = false }
+            if let cleared = await store.flushDns() {
+                dnsFlushNotice = "Flushed \(cleared) cached DNS records"
+                try? await Task.sleep(for: .seconds(2.5))
+                if dnsFlushNotice == "Flushed \(cleared) cached DNS records" {
+                    dnsFlushNotice = nil
+                }
+            }
         }
-        return RuleCreationSeed(
-            kind: kind,
-            pattern: pattern,
+    }
+
+    private func dnsRecordTypeTint(_ recordType: String) -> Color {
+        switch recordType.uppercased() {
+        case "A": return .blue
+        case "AAAA": return .purple
+        case "HOST": return .teal
+        default: return .secondary
+        }
+    }
+
+    private func dnsTtlLabel(for entry: FakeIpEntry) -> String {
+        if let ttl = entry.ttlSecs {
+            return "\(ttl)s"
+        }
+        return entry.kind == "Static [Host]" ? "Static" : "Pool"
+    }
+
+    private var dnsContentLayout: some View {
+        HStack(spacing: 0) {
+            #if os(macOS)
+            if showClientSidebar {
+                dnsCategorySidebar
+                    .frame(width: 196)
+                Divider()
+            }
+            #endif
+
+            VStack(spacing: 0) {
+                if let notice = dnsFlushNotice {
+                    HStack(spacing: VelumHIG.spacingSM) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                        Text(notice)
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Button {
+                            dnsFlushNotice = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, VelumHIG.spacingMD)
+                    .padding(.vertical, 6)
+                    .background(Color.green.opacity(0.10))
+                    Divider()
+                }
+
+                #if !os(macOS)
+                HStack(spacing: 8) {
+                    Picker("Category", selection: $dnsCategory) {
+                        ForEach(DnsCategory.allCases) { category in
+                            Text(category.rawValue).tag(category)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+
+                    Button(isFlushingDns ? "Flushing..." : "Flush DNS Cache") {
+                        flushDnsCache()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isFlushingDns)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                Divider()
+                #endif
+
+                dnsTableView
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    #if os(macOS)
+    private var dnsCategorySidebar: some View {
+        List {
+            ForEach(DnsCategory.allCases) { category in
+                let count = store.fakeIpEntries.filter { category.matches($0) }.count
+                let isSelected = dnsCategory == category
+                HStack(spacing: 6) {
+                    Image(systemName: category.symbolName)
+                        .font(.caption)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .frame(width: 15, height: 15)
+
+                    Text(category.rawValue)
+                        .font(.caption.weight(isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 2)
+
+                    Text("\(count)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
+                .contentShape(Rectangle())
+                .help("\(category.rawValue) (\(count))")
+                .onTapGesture { dnsCategory = category }
+            }
+        }
+        .listStyle(.sidebar)
+    }
+    #endif
+
+    @ViewBuilder
+    private var dnsTableView: some View {
+        let rows = filteredDnsEntries
+        #if os(macOS)
+        if let builder = VelumPlatformBridge.dnsTableBuilder {
+            builder(rows) { seed in
+                triggerRuleCreator(seed)
+            }
+        } else if rows.isEmpty {
+            ContentUnavailableView("No Cached DNS Records", systemImage: "globe")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            Table(rows) {
+                TableColumn("Domain") { entry in
+                    Text(entry.domain)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(entry.domain)
+                        .contextMenu { dnsRowContextMenu(entry) }
+                }
+                .width(min: 140, ideal: 215, max: 440)
+
+                TableColumn("Type") { entry in
+                    CapabilityChip(entry.recordType, tint: dnsRecordTypeTint(entry.recordType))
+                        .contextMenu { dnsRowContextMenu(entry) }
+                }
+                .width(min: 46, ideal: 54, max: 72)
+
+                TableColumn("Server") { entry in
+                    let serverDisplay = entry.server.isEmpty
+                        ? (entry.kind == "Fake-IP" ? "Remote Proxy" : entry.source)
+                        : entry.server
+                    Text(serverDisplay)
+                        .font(
+                            entry.server.isEmpty
+                                ? .caption
+                                : .system(size: 11.5, design: .monospaced)
+                        )
+                        .foregroundStyle(serverDisplay == "Remote Proxy" ? .tertiary : .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(serverDisplay)
+                        .contextMenu { dnsRowContextMenu(entry) }
+                }
+                .width(min: 120, ideal: 185, max: 340)
+
+                TableColumn("Resolved Result") { entry in
+                    if let resolved = entry.resolvedResult, !resolved.isEmpty {
+                        Text(resolved)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .textSelection(.enabled)
+                            .help(resolved)
+                            .contextMenu { dnsRowContextMenu(entry) }
+                    } else {
+                        Text("Resolved on Proxy")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .contextMenu { dnsRowContextMenu(entry) }
+                    }
+                }
+                .width(min: 150, ideal: 235, max: 520)
+
+                TableColumn("Fake-IP") { entry in
+                    if let fakeIp = entry.fakeIp, !fakeIp.isEmpty {
+                        Text(fakeIp)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .textSelection(.enabled)
+                            .help(fakeIp)
+                            .contextMenu { dnsRowContextMenu(entry) }
+                    } else {
+                        Text("--")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .contextMenu { dnsRowContextMenu(entry) }
+                    }
+                }
+                .width(min: 96, ideal: 116, max: 150)
+
+                TableColumn("TTL") { entry in
+                    Text(dnsTtlLabel(for: entry))
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .contextMenu { dnsRowContextMenu(entry) }
+                }
+                .width(min: 50, ideal: 64, max: 90)
+            }
+            .tableStyle(.inset(alternatesRowBackgrounds: true))
+        }
+        #else
+        if rows.isEmpty {
+            ContentUnavailableView("No Cached DNS Records", systemImage: "globe")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List(rows) { entry in
+                let serverDisplay = entry.server.isEmpty
+                    ? (entry.kind == "Fake-IP" ? "Remote Proxy" : entry.source)
+                    : entry.server
+                let resolvedDisplay = (entry.resolvedResult?.isEmpty == false)
+                    ? (entry.resolvedResult ?? "")
+                    : "Resolved on Proxy"
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(entry.domain)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            CapabilityChip(entry.recordType, tint: dnsRecordTypeTint(entry.recordType))
+                        }
+                        Text("\(resolvedDisplay) \u{00B7} \(serverDisplay)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer()
+                    Text(dnsTtlLabel(for: entry))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .contextMenu { dnsRowContextMenu(entry) }
+            }
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private func dnsRowContextMenu(_ entry: FakeIpEntry) -> some View {
+        Button("Copy Domain") {
+            VelumClipboard.copy(entry.domain)
+        }
+        Button("Copy Resolved Result") {
+            if let resolved = entry.resolvedResult, !resolved.isEmpty {
+                VelumClipboard.copy(resolved)
+            }
+        }
+        .disabled((entry.resolvedResult ?? "").isEmpty)
+        Button("Copy Fake-IP") {
+            if let fakeIp = entry.fakeIp, !fakeIp.isEmpty {
+                VelumClipboard.copy(fakeIp)
+            }
+        }
+        .disabled((entry.fakeIp ?? "").isEmpty)
+        Button("Copy DNS Server") {
+            if !entry.server.isEmpty {
+                VelumClipboard.copy(entry.server)
+            }
+        }
+        .disabled(entry.server.isEmpty)
+        Divider()
+        Button("New Rule...") {
+            triggerRuleCreator(
+                HostLiteralClassifier.suggestedDomainRuleSeed(
+                    host: entry.domain,
+                    suggestedPolicy: "DIRECT"
+                )
+            )
+        }
+    }
+
+    /// Builds a smart `RuleCreationSeed` from a flow (using `IP-CIDR` / `IP-CIDR6` when the target
+    /// is an IP literal and registrable `DOMAIN-SUFFIX` when it is a hostname) while carrying both
+    /// host and process context so switching `Rule Type` inside `RuleEditorSheet` auto-fills
+    /// seamlessly (`V011`).
+    public static func makeFlowRuleSeed(for conn: ConnectionSnapshot) -> RuleCreationSeed {
+        HostLiteralClassifier.suggestedDomainRuleSeed(
+            host: conn.targetHost,
             suggestedPolicy: conn.ruleAction,
-            noResolve: noResolve,
-            contextHost: isIpv4 || isIpv6 ? nil : host,
-            contextProcessName: conn.processName
+            processName: conn.processName
         )
     }
 
@@ -546,7 +959,7 @@ public struct ActivityDashboardView: View {
                 .width(min: 68, ideal: 95, max: 140)
 
                 TableColumn("Up") { conn in
-                    let upBps = store.flowRates[conn.flowId]?.txBps ?? 0
+                    let upBps = store.displayedFlowRates[conn.flowId]?.txBps ?? 0
                     Text(upBps > 0 ? VelumFormatters.compactRate(upBps) : "-")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(upBps > 0 ? Color.accentColor : Color.secondary)
@@ -555,7 +968,7 @@ public struct ActivityDashboardView: View {
                 .width(min: 56, ideal: 70, max: 90)
 
                 TableColumn("Down") { conn in
-                    let downBps = store.flowRates[conn.flowId]?.rxBps ?? 0
+                    let downBps = store.displayedFlowRates[conn.flowId]?.rxBps ?? 0
                     Text(downBps > 0 ? VelumFormatters.compactRate(downBps) : "-")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(downBps > 0 ? Color.accentColor : Color.secondary)
@@ -752,7 +1165,8 @@ public struct DecisionInspectorView: View {
                     Button("Terminate", role: .destructive) {
                         onKill(conn.flowId)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
+                    .tint(.red)
                     .controlSize(.small)
                     .fixedSize(horizontal: true, vertical: false)
                     .help("Terminate Flow #\(conn.flowId)")
@@ -774,86 +1188,114 @@ public struct DecisionInspectorView: View {
 
             Divider()
 
-            ScrollView(.vertical) {
-                HStack(alignment: .top, spacing: 14) {
-                    // Column 1: Endpoint & Process attribution
-                    VStack(alignment: .leading, spacing: 6) {
-                        compactKeyValueRow("Target", "\(conn.targetHost):\(conn.targetPort)")
-                        if let dstIp = conn.dstIp, !dstIp.isEmpty {
-                            compactKeyValueRow("Dest IP", dstIp)
+            GeometryReader { geo in
+                let availWidth = max(geo.size.width - 28, 640)
+                let col1Width = min(max(availWidth * 0.26, 220), 310)
+                let col3Width = min(max(availWidth * 0.27, 268), 336)
+
+                ScrollView(.vertical) {
+                    HStack(alignment: .top, spacing: 14) {
+                        // Column 1: Compact endpoint & process attribution
+                        VStack(alignment: .leading, spacing: 6) {
+                            compactKeyValueRow(
+                                "Target",
+                                "\(conn.targetHost):\(conn.targetPort)",
+                                labelWidth: 58
+                            )
+                            if let dstIp = conn.dstIp, !dstIp.isEmpty {
+                                compactKeyValueRow("Dest IP", dstIp, labelWidth: 58)
+                            }
+                            if conn.dstCountry != nil
+                                || conn.dstAsn != nil
+                                || !(conn.dstAsOrg ?? "").isEmpty
+                            {
+                                inlineGeoIpRow(conn, labelWidth: 58)
+                            }
+                            compactKeyValueRow(
+                                "Process",
+                                conn.processPid.map { "\(conn.clientDisplayName) (\($0))" }
+                                    ?? conn.clientDisplayName,
+                                labelWidth: 58
+                            )
+                            compactKeyValueRow(
+                                "Inbound",
+                                "\(conn.inbound.displayLabel) \u{00B7} \(conn.domainSource?.displayLabel ?? "Literal IP")",
+                                labelWidth: 58
+                            )
                         }
-                        if conn.dstCountry != nil
-                            || conn.dstAsn != nil
-                            || !(conn.dstAsOrg ?? "").isEmpty
-                        {
-                            inlineGeoIpRow(conn)
+                        .frame(width: col1Width, alignment: .topLeading)
+
+                        Divider()
+
+                        // Column 2: Flexible routing & outbound chain (absorbs wide-window space)
+                        VStack(alignment: .leading, spacing: 6) {
+                            compactKeyValueRow(
+                                "Policy",
+                                "\(conn.ruleAction) (\(conn.evalMicros) us)",
+                                labelWidth: 58
+                            )
+                            compactKeyValueRow("Rule", conn.ruleSummary, labelWidth: 58)
+                            if let setName = conn.ruleSetName {
+                                let suffix = conn.ruleSetLine.map { ":\($0)" } ?? ""
+                                compactKeyValueRow(
+                                    "Rule Set",
+                                    "\(setName)\(suffix)",
+                                    labelWidth: 58
+                                )
+                            }
+                            compactKeyValueRow(
+                                "Chain",
+                                chainDisplayHops(for: conn).joined(separator: " -> "),
+                                labelWidth: 58
+                            )
                         }
-                        compactKeyValueRow(
-                            "Process",
-                            conn.processPid.map { "\(conn.processName ?? "Unknown") (\($0))" }
-                                ?? (conn.processName ?? "Unknown")
-                        )
-                        compactKeyValueRow(
-                            "Inbound",
-                            "\(conn.inbound.displayLabel) \u{00B7} \(conn.domainSource?.displayLabel ?? "Literal IP")"
-                        )
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                        Divider()
+
+                        // Column 3: Throughput & timing waterfall
+                        VStack(alignment: .leading, spacing: 6) {
+                            compactKeyValueRow(
+                                "Live Rate",
+                                "Up \(VelumFormatters.compactRate(upBps)) / Down \(VelumFormatters.compactRate(downBps))",
+                                labelWidth: 66
+                            )
+                            compactKeyValueRow(
+                                "Traffic",
+                                "Up \(VelumFormatters.bytes(conn.txBytes)) / Down \(VelumFormatters.bytes(conn.rxBytes))",
+                                labelWidth: 66
+                            )
+                            let hs = conn.handshakeMs.map { "\($0) ms" } ?? "--"
+                            let rtt = conn.rttMs.map { "\($0) ms" } ?? "--"
+                            compactKeyValueRow(
+                                "Handshake",
+                                "\(hs) / RTT \(rtt)",
+                                labelWidth: 66
+                            )
+                            if let waterfall = flowTimingWaterfall(for: conn) {
+                                compactWaterfallBar(waterfall)
+                            }
+                        }
+                        .frame(width: col3Width, alignment: .topLeading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-
-                    Divider()
-
-                    // Column 2: Rule evaluation & outbound chain
-                    VStack(alignment: .leading, spacing: 6) {
-                        compactKeyValueRow(
-                            "Policy",
-                            "\(conn.ruleAction) (\(conn.evalMicros) us)"
-                        )
-                        compactKeyValueRow("Rule", conn.ruleSummary)
-                        if let setName = conn.ruleSetName {
-                            let suffix = conn.ruleSetLine.map { ":\($0)" } ?? ""
-                            compactKeyValueRow("Rule Set", "\(setName)\(suffix)")
-                        }
-                        compactKeyValueRow(
-                            "Chain",
-                            chainDisplayHops(for: conn).joined(separator: " -> ")
-                        )
-                    }
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-
-                    Divider()
-
-                    // Column 3: Separate Up/Down live rates, cumulative bytes & timing waterfall
-                    VStack(alignment: .leading, spacing: 6) {
-                        compactKeyValueRow(
-                            "Live Rate",
-                            "Up \(VelumFormatters.compactRate(upBps)) / Down \(VelumFormatters.compactRate(downBps))"
-                        )
-                        compactKeyValueRow(
-                            "Traffic",
-                            "Up \(VelumFormatters.bytes(conn.txBytes)) / Down \(VelumFormatters.bytes(conn.rxBytes))"
-                        )
-                        let hs = conn.handshakeMs.map { "\($0) ms" } ?? "--"
-                        let rtt = conn.rttMs.map { "\($0) ms" } ?? "--"
-                        compactKeyValueRow("Handshake", "\(hs) / RTT \(rtt)")
-                        if let waterfall = flowTimingWaterfall(for: conn) {
-                            compactWaterfallBar(waterfall)
-                        }
-                    }
-                    .frame(width: 256, alignment: .topLeading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
             }
         }
     }
 
-    private func compactKeyValueRow(_ label: String, _ value: String) -> some View {
+    private func compactKeyValueRow(
+        _ label: String,
+        _ value: String,
+        labelWidth: CGFloat = 68
+    ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(width: 68, alignment: .leading)
+                .frame(width: labelWidth, alignment: .leading)
             Text(value)
                 .font(.caption.monospaced())
                 .lineLimit(2)
@@ -864,13 +1306,13 @@ public struct DecisionInspectorView: View {
         }
     }
 
-    private func inlineGeoIpRow(_ conn: ConnectionSnapshot) -> some View {
+    private func inlineGeoIpRow(_ conn: ConnectionSnapshot, labelWidth: CGFloat = 68) -> some View {
         HStack(alignment: .center, spacing: 8) {
-            Text("GeoIP / ASN")
+            Text("GeoIP")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(width: 68, alignment: .leading)
+                .frame(width: labelWidth, alignment: .leading)
             HStack(spacing: 5) {
                 if let country = conn.dstCountry, !country.isEmpty {
                     CapabilityChip(country, tint: .blue)
@@ -979,8 +1421,8 @@ public struct DecisionInspectorView: View {
                     }
                     detailRow(
                         "Process / PID",
-                        conn.processPid.map { "\(conn.processName ?? "Unknown") (\($0))" }
-                            ?? (conn.processName ?? "Unknown")
+                        conn.processPid.map { "\(conn.clientDisplayName) (\($0))" }
+                            ?? conn.clientDisplayName
                     )
                     detailRow("Inbound", conn.inbound.displayLabel)
                     detailRow("Domain Source", conn.domainSource?.displayLabel ?? "Literal IP")
@@ -1048,7 +1490,8 @@ public struct DecisionInspectorView: View {
                             Button("Terminate Flow", role: .destructive) {
                                 onKill(conn.flowId)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
+                            .tint(.red)
                             .controlSize(.small)
                         }
                         Button("Drain Policy") {
