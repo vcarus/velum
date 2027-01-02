@@ -1863,6 +1863,7 @@ final class VelumBrandAssetsTests: XCTestCase {
         let plainRep = try renderImageToBitmap(plain, appearance: darkAppearance)
         let badgedRep = try renderImageToBitmap(badged, appearance: darkAppearance)
         var changedCornerPixels = 0
+        var darkHaloPixels = 0
         for y in 18..<36 {
             for x in 18..<36 {
                 let c1 = plainRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
@@ -1870,9 +1871,23 @@ final class VelumBrandAssetsTests: XCTestCase {
                 if c1 != c2 {
                     changedCornerPixels += 1
                 }
+                if let c2, c2.alphaComponent > 0.25 {
+                    let lum =
+                        0.2126 * Double(c2.redComponent)
+                        + 0.7152 * Double(c2.greenComponent)
+                        + 0.0722 * Double(c2.blueComponent)
+                    if lum < 0.5 {
+                        darkHaloPixels += 1
+                    }
+                }
             }
         }
         XCTAssertGreaterThan(changedCornerPixels, 20)
+        XCTAssertEqual(
+            darkHaloPixels,
+            0,
+            "Dark menu bar pixel-art mode badge must use transparent knockout with zero black halo pixels"
+        )
 
         // Fixed-width canvas stays 20x22 (icon-only) or 68x22 (speed enabled) across 0 B/s..999 MB/s
         // and with or without outboundModeBadge so neighboring menu bar icons never shift.
@@ -1964,7 +1979,7 @@ final class V008DesignSystemAndAdaptiveStoreTests: XCTestCase {
             "12 s"
         )
 
-        // 2. Underlay Connectivity Quality domain (< 30 ms good, 30..99 ms warn, >= 100 ms critical).
+        // 2. Underlay Connectivity Quality domain (< 35 ms good, 35..149 ms warn, >= 150 ms critical).
         XCTAssertEqual(
             VelumLatencyClassifier.classify(rttMs: 14, domain: .connectivityQuality),
             .measured(ms: 14, tier: .good)
@@ -1974,8 +1989,8 @@ final class V008DesignSystemAndAdaptiveStoreTests: XCTestCase {
             .measured(ms: 41, tier: .warn)
         )
         XCTAssertEqual(
-            VelumLatencyClassifier.classify(rttMs: 125, domain: .connectivityQuality),
-            .measured(ms: 125, tier: .critical)
+            VelumLatencyClassifier.classify(rttMs: 165, domain: .connectivityQuality),
+            .measured(ms: 165, tier: .critical)
         )
 
         // 3. Backward-compatible JSON decoding for GroupMemberStatus / PolicyCard without last_probe_failed.
@@ -2094,12 +2109,12 @@ final class V008DesignSystemAndAdaptiveStoreTests: XCTestCase {
         store.isRequestsPaused = false
         XCTAssertEqual(store.connections.count, 2)
 
-        // Flattened navigation & preferences threshold clamping.
+        // Categorized navigation (V011) & preferences threshold clamping.
         XCTAssertEqual(DashboardSection.primarySidebarSections.count, 7)
         let nav = VelumNavigationState()
         XCTAssertEqual(nav.selectedSection, .console)
         nav.openModules()
-        XCTAssertEqual(nav.selectedSection, .profilesAndModules)
+        XCTAssertEqual(nav.selectedSection, .modulesAndHosts)
         XCTAssertEqual(nav.profilesModulesTab, .modules)
         nav.openLogs()
         XCTAssertEqual(nav.selectedSection, .dnsAndLogs)
@@ -2576,4 +2591,674 @@ final class V009ObservabilityAndDiagnosticsTests: XCTestCase {
         XCTAssertEqual(store.enginePerformance?.tempRules, 3)
         XCTAssertNil(store.lastError)
     }
+
+    func testV010TrafficStatsRoundTripAndSaturatingTotals() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let getReq = ControlRequest.getTrafficStats(period: .thisMonth)
+        let getReqData = try encoder.encode(getReq)
+        let getReqText = try XCTUnwrap(String(data: getReqData, encoding: .utf8))
+        XCTAssertTrue(getReqText.contains("\"get_traffic_stats\""))
+        XCTAssertTrue(getReqText.contains("\"this_month\""))
+        XCTAssertEqual(try decoder.decode(ControlRequest.self, from: getReqData), getReq)
+
+        let resetReq = ControlRequest.resetTrafficStats
+        let resetReqData = try encoder.encode(resetReq)
+        XCTAssertEqual(try decoder.decode(ControlRequest.self, from: resetReqData), resetReq)
+
+        let report = TrafficStatsReport(
+            period: .today,
+            todaySummary: TrafficPeriodSummary(
+                label: "2027-01-02",
+                directTx: 1_000,
+                directRx: 2_000,
+                proxyTx: 3_000,
+                proxyRx: 4_000,
+                requests: 12
+            ),
+            thisMonthSummary: TrafficPeriodSummary(
+                label: "2027-01",
+                directTx: 10_000,
+                directRx: 20_000,
+                proxyTx: 30_000,
+                proxyRx: 40_000,
+                requests: 99
+            ),
+            lastMonthSummary: TrafficPeriodSummary(label: "2026-12"),
+            todayHourly: [
+                HourlyTrafficBucket(
+                    hour: 9,
+                    directTx: 100,
+                    directRx: 200,
+                    proxyTx: 300,
+                    proxyRx: 400
+                )
+            ],
+            byPolicy: [
+                TrafficDimensionEntry(name: "HK01", txBytes: 3_000, rxBytes: 4_000, requests: 8)
+            ],
+            byProcess: [
+                TrafficDimensionEntry(
+                    name: "Safari",
+                    path: "/Applications/Safari.app",
+                    txBytes: 2_500,
+                    rxBytes: 3_500,
+                    requests: 7
+                )
+            ],
+            byHost: [
+                TrafficDimensionEntry(
+                    name: "example.com",
+                    txBytes: 500,
+                    rxBytes: 1_500,
+                    requests: 4
+                )
+            ]
+        )
+        let resp = ControlResponse.trafficStats(report)
+        let respData = try encoder.encode(resp)
+        let decodedResp = try decoder.decode(ControlResponse.self, from: respData)
+        XCTAssertEqual(decodedResp, resp)
+
+        let saturated = TrafficPeriodSummary(
+            label: "2027-01-02",
+            directTx: UInt64.max,
+            directRx: 100,
+            proxyTx: UInt64.max,
+            proxyRx: 50,
+            requests: 1
+        )
+        XCTAssertEqual(saturated.directBytes, UInt64.max)
+        XCTAssertEqual(saturated.proxyBytes, UInt64.max)
+        XCTAssertEqual(saturated.totalBytes, UInt64.max)
+    }
+
+    func testV010ConfigMutationPreservePolicyPathsAndExtendedViews() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let mutation = ConfigMutation.upsertProxyGroup(
+            name: "Proxy",
+            specRhs: "select, HK01",
+            preservePolicyPaths: true
+        )
+        let mutData = try encoder.encode(mutation)
+        let mutText = try XCTUnwrap(String(data: mutData, encoding: .utf8))
+        XCTAssertTrue(mutText.contains("\"preserve_policy_paths\":true"))
+        XCTAssertEqual(try decoder.decode(ConfigMutation.self, from: mutData), mutation)
+
+        let legacyMutationJson = Data(
+            #"{"op":"upsert_proxy_group","name":"Proxy","spec_rhs":"select, HK01"}"#.utf8
+        )
+        XCTAssertEqual(
+            try decoder.decode(ConfigMutation.self, from: legacyMutationJson),
+            .upsertProxyGroup(name: "Proxy", specRhs: "select, HK01", preservePolicyPaths: false)
+        )
+
+        let setModArgs = ControlRequest.setModuleArguments(
+            id: "adblock",
+            arguments: ["host": "example.com"]
+        )
+        let setModArgsData = try encoder.encode(setModArgs)
+        XCTAssertEqual(try decoder.decode(ControlRequest.self, from: setModArgsData), setModArgs)
+
+        let general = GeneralView(
+            mtprotoIpv6: true,
+            loglevel: "notify",
+            proxyTestUdp: "google.com@1.1.1.1:53"
+        )
+        let decodedGeneral = try decoder.decode(GeneralView.self, from: try encoder.encode(general))
+        XCTAssertEqual(decodedGeneral.mtprotoIpv6, true)
+        XCTAssertEqual(decodedGeneral.loglevel, "notify")
+        XCTAssertEqual(decodedGeneral.proxyTestUdp, "google.com@1.1.1.1:53")
+
+        let proxy = ProxyView(
+            name: "SS2022",
+            kind: "ss",
+            host: "192.0.2.10",
+            port: 8388,
+            cipher: .blake3_2022Aes256Gcm,
+            blockQuic: .on,
+            hasEih: true
+        )
+        let decodedProxy = try decoder.decode(ProxyView.self, from: try encoder.encode(proxy))
+        XCTAssertEqual(decodedProxy.blockQuic, .on)
+        XCTAssertEqual(decodedProxy.blockQuic?.surgeValue, "on")
+        XCTAssertTrue(decodedProxy.hasEih)
+
+        let group = ProxyGroupView(
+            name: "Auto",
+            kind: .smart,
+            policyPriority: "HK:0.8;JP:1.0",
+            includeAllProxies: true,
+            updateIntervalSecs: 3600
+        )
+        let decodedGroup = try decoder.decode(
+            ProxyGroupView.self,
+            from: try encoder.encode(group)
+        )
+        XCTAssertEqual(decodedGroup.policyPriority, "HK:0.8;JP:1.0")
+        XCTAssertTrue(decodedGroup.includeAllProxies)
+        XCTAssertEqual(decodedGroup.updateIntervalSecs, 3600)
+
+        let module = ModuleView(
+            id: "custom",
+            name: "Custom Overlay",
+            arguments: ["region": "jp"],
+            defaultArguments: ["region": "hk", "port": "443"]
+        )
+        let decodedModule = try decoder.decode(
+            ModuleView.self,
+            from: try encoder.encode(module)
+        )
+        XCTAssertEqual(decodedModule.defaultArguments, ["region": "hk", "port": "443"])
+        XCTAssertEqual(decodedModule.arguments, ["region": "jp"])
+    }
+
+    func testV011SanitizeSummaryAndProfileSanitizeRpcRoundTrip() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let summary = SanitizeSummary(
+            removedSections: ["MITM", "Script"],
+            removedGeneralKeys: ["http-api"],
+            removedProxies: ["LegacySnell", "OldTrojan"],
+            removedGroups: ["WifiAuto"],
+            prunedGroupMembers: 3,
+            removedRules: 4
+        )
+        XCTAssertEqual(summary.totalChanges, 13)
+
+        let decodedSummary = try decoder.decode(
+            SanitizeSummary.self,
+            from: try encoder.encode(summary)
+        )
+        XCTAssertEqual(decodedSummary, summary)
+
+        let req = ControlRequest.sanitizeProfile(name: "default")
+        let reqData = try encoder.encode(req)
+        let reqJson = String(data: reqData, encoding: .utf8) ?? ""
+        XCTAssertTrue(reqJson.contains("\"method\":\"sanitize_profile\""))
+        XCTAssertEqual(try decoder.decode(ControlRequest.self, from: reqData), req)
+
+        let nilReq = ControlRequest.sanitizeProfile(name: nil)
+        let nilReqData = try encoder.encode(nilReq)
+        XCTAssertEqual(try decoder.decode(ControlRequest.self, from: nilReqData), nilReq)
+
+        let resp = ControlResponse.profileSanitized(profileName: "default", summary: summary)
+        let respData = try encoder.encode(resp)
+        let respJson = String(data: respData, encoding: .utf8) ?? ""
+        XCTAssertTrue(respJson.contains("\"status\":\"profile_sanitized\""))
+        XCTAssertEqual(try decoder.decode(ControlResponse.self, from: respData), resp)
+
+        let reportJson = """
+        {
+          "converted_proxies": [],
+          "skipped_sections": ["MITM"],
+          "added_udp_reject_default": true,
+          "warnings": [],
+          "notes": []
+        }
+        """
+        let decodedReport = try decoder.decode(
+            ImportReport.self,
+            from: Data(reportJson.utf8)
+        )
+        XCTAssertEqual(decodedReport.sanitize, SanitizeSummary())
+        XCTAssertEqual(decodedReport.sanitize.totalChanges, 0)
+    }
+
+    func testV011DetachedConfigsAndSurgeImportDetachedFilesRoundTrip() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let info = DetachedConfigInfo(
+            filename: "nodes.dconf",
+            sizeBytes: 2048,
+            referencedByActive: true
+        )
+        XCTAssertEqual(info.id, "nodes.dconf")
+
+        let listReq = ControlRequest.listDetachedConfigs
+        let listReqData = try encoder.encode(listReq)
+        XCTAssertTrue((String(data: listReqData, encoding: .utf8) ?? "").contains("list_detached_configs"))
+        XCTAssertEqual(try decoder.decode(ControlRequest.self, from: listReqData), listReq)
+
+        let saveReq = ControlRequest.saveDetachedConfig(
+            filename: "nodes.dconf",
+            content: "[Proxy]\nEdge = direct\n"
+        )
+        let saveReqData = try encoder.encode(saveReq)
+        XCTAssertEqual(try decoder.decode(ControlRequest.self, from: saveReqData), saveReq)
+
+        let listResp = ControlResponse.detachedConfigs([info])
+        let listRespData = try encoder.encode(listResp)
+        XCTAssertEqual(try decoder.decode(ControlResponse.self, from: listRespData), listResp)
+
+        let fileResp = ControlResponse.detachedConfig(
+            filename: "nodes.dconf",
+            content: "[Proxy]\nEdge = direct\n"
+        )
+        let fileRespData = try encoder.encode(fileResp)
+        XCTAssertEqual(try decoder.decode(ControlResponse.self, from: fileRespData), fileResp)
+
+        let previewReq = ControlRequest.previewSurgeImport(
+            surgeConf: "[General]\n#!include nodes.dconf\n",
+            bautaTomls: [:],
+            detachedFiles: ["nodes.dconf": "[Proxy]\nEdge = direct\n"]
+        )
+        let previewReqData = try encoder.encode(previewReq)
+        let previewReqJson = String(data: previewReqData, encoding: .utf8) ?? ""
+        XCTAssertTrue(previewReqJson.contains("\"detached_files\""))
+        XCTAssertEqual(try decoder.decode(ControlRequest.self, from: previewReqData), previewReq)
+
+        let preview = SurgeImportPreview(
+            convertedConf: "[General]\n",
+            report: ImportReport(),
+            convertedDetachedFiles: ["nodes.dconf": "[Proxy]\nEdge = direct\n"]
+        )
+        let decodedPreview = try decoder.decode(
+            SurgeImportPreview.self,
+            from: try encoder.encode(preview)
+        )
+        XCTAssertEqual(decodedPreview, preview)
+    }
+
+    @MainActor
+    func testV011DashboardSectionCategoriesAndCompatibilityAliases() {
+        XCTAssertEqual(SidebarCategory.allCases, [.monitor, .proxy, .system])
+        XCTAssertEqual(SidebarCategory.monitor.sections, [.activity, .traffic])
+        XCTAssertEqual(SidebarCategory.proxy.sections, [.policies, .rules])
+        XCTAssertEqual(
+            SidebarCategory.system.sections,
+            [.profiles, .modulesAndHosts, .diagnostics]
+        )
+        XCTAssertEqual(DashboardSection.primarySidebarSections.count, 7)
+        XCTAssertEqual(DashboardSection.console, .activity)
+        XCTAssertEqual(DashboardSection.processes, .traffic)
+        XCTAssertEqual(DashboardSection.profilesAndModules, .profiles)
+        XCTAssertEqual(DashboardSection.dnsAndLogs, .diagnostics)
+        XCTAssertEqual(DashboardSection.requests.shortcutKey, "d")
+
+        let nav = VelumNavigationState(selectedSection: .policies)
+        var openedClient: String? = nil
+        var openCalls = 0
+        nav.onRequestOpenDashboardWindow = { client in
+            openedClient = client
+            openCalls += 1
+        }
+        nav.openRequests(client: "bauta")
+        XCTAssertEqual(openCalls, 1)
+        XCTAssertEqual(openedClient, "bauta")
+        XCTAssertEqual(nav.requestsClientFilter, "bauta")
+        XCTAssertEqual(
+            nav.selectedSection,
+            .policies,
+            "Opening standalone Dashboard window must not mutate main window selectedSection"
+        )
+    }
+
+    func testV011ModuleContentRpcWireFormatParity() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let getReq = ControlRequest.getModuleContent(id: "adblock")
+        let getReqData = try encoder.encode(getReq)
+        let getReqJson = try XCTUnwrap(String(data: getReqData, encoding: .utf8))
+        XCTAssertTrue(getReqJson.contains("\"method\":\"get_module_content\""))
+        XCTAssertTrue(getReqJson.contains("\"id\":\"adblock\""))
+        XCTAssertEqual(try decoder.decode(ControlRequest.self, from: getReqData), getReq)
+
+        let source = "#!name=AdBlock\n#!desc=Block ads\n\n[Rule]\nDOMAIN,ads.example.com,REJECT\n"
+        let saveReq = ControlRequest.saveModuleContent(id: "adblock", content: source)
+        let saveReqData = try encoder.encode(saveReq)
+        let saveReqJson = try XCTUnwrap(String(data: saveReqData, encoding: .utf8))
+        XCTAssertTrue(saveReqJson.contains("\"method\":\"save_module_content\""))
+        XCTAssertTrue(saveReqJson.contains("\"id\":\"adblock\""))
+        XCTAssertTrue(saveReqJson.contains("\"content\""))
+        XCTAssertEqual(try decoder.decode(ControlRequest.self, from: saveReqData), saveReq)
+
+        let resp = ControlResponse.moduleContent(id: "adblock", content: source)
+        let respData = try encoder.encode(resp)
+        let respJson = try XCTUnwrap(String(data: respData, encoding: .utf8))
+        XCTAssertTrue(respJson.contains("\"status\":\"module_content\""))
+        XCTAssertTrue(respJson.contains("\"id\":\"adblock\""))
+        XCTAssertTrue(respJson.contains("\"content\""))
+        XCTAssertEqual(try decoder.decode(ControlResponse.self, from: respData), resp)
+    }
+
+    @MainActor
+    func testV011IngestConnectionRowsKeepsSelectedFlowNilOnInitialLoad() {
+        let mockControl = MockControlTransport(failWithOffline: false)
+        let mockHelper = MockHelperAdminTransport(initialMode: .disarmed)
+        let store = VelumStore(controlTransport: mockControl, helperTransport: mockHelper)
+
+        let row1 = ConnectionSnapshot(
+            flowId: 101,
+            active: true,
+            protocolKind: .tcp,
+            inbound: .tun,
+            processName: "bauta",
+            targetHost: "edge.example.com",
+            targetPort: 443,
+            ruleAction: "Proxy",
+            ruleSummary: "FINAL,Proxy",
+            ruleIndex: 0,
+            ruleLine: 1,
+            evalMicros: 4,
+            outboundChain: ["Proxy"],
+            txBytes: 512,
+            rxBytes: 1_024
+        )
+        let row2 = ConnectionSnapshot(
+            flowId: 102,
+            active: true,
+            protocolKind: .udp,
+            inbound: .tun,
+            processName: "Safari",
+            targetHost: "cdn.example.com",
+            targetPort: 443,
+            ruleAction: "DIRECT",
+            ruleSummary: "FINAL,DIRECT",
+            ruleIndex: 0,
+            ruleLine: 1,
+            evalMicros: 2,
+            outboundChain: ["DIRECT"],
+            txBytes: 256,
+            rxBytes: 512
+        )
+
+        XCTAssertNil(store.selectedFlowId)
+        store.ingestConnectionRows([row1, row2], forceApplyToTable: true)
+        XCTAssertNil(
+            store.selectedFlowId,
+            "Initial load must leave selectedFlowId nil so Dashboard opens as a clean 2-pane table"
+        )
+
+        store.selectedFlowId = 101
+        store.ingestConnectionRows([row2], forceApplyToTable: true)
+        XCTAssertNil(
+            store.selectedFlowId,
+            "Disappearing selected flow must reset selectedFlowId to nil instead of auto-selecting"
+        )
+    }
+
+    func testV011RuleDraftCodecRoundTripValidationAndNestedFallback() throws {
+        // Leaf rule with options, platform tag, and inline comment round-trips cleanly.
+        let leafDraft = VelumRuleDraft(
+            ruleType: .ipCidr,
+            pattern: "198.18.0.0/16",
+            policy: "DIRECT",
+            noResolve: true,
+            platformScope: .macosOnly,
+            comment: "Fake-IP bypass"
+        )
+        XCTAssertNil(VelumRuleDraftCodec.validationError(for: leafDraft))
+        let leafLine = VelumRuleDraftCodec.serialize(leafDraft)
+        XCTAssertEqual(leafLine, "IP-CIDR,198.18.0.0/16,DIRECT,no-resolve #!macos-only // Fake-IP bypass")
+        let parsedLeaf = try XCTUnwrap(VelumRuleDraftCodec.parse(leafLine))
+        XCTAssertEqual(parsedLeaf, leafDraft)
+
+        // IP-ASN normalizes leading AS prefix during serialization.
+        let asnDraft = VelumRuleDraft(
+            ruleType: .ipAsn,
+            pattern: "AS13335",
+            policy: "Proxy",
+            noResolve: true
+        )
+        XCTAssertNil(VelumRuleDraftCodec.validationError(for: asnDraft))
+        let asnLine = VelumRuleDraftCodec.serialize(asnDraft)
+        XCTAssertEqual(asnLine, "IP-ASN,13335,Proxy,no-resolve")
+        let parsedAsn = try XCTUnwrap(VelumRuleDraftCodec.parse(asnLine))
+        XCTAssertEqual(parsedAsn.ruleType, .ipAsn)
+        XCTAssertEqual(parsedAsn.pattern, "13335")
+        XCTAssertTrue(parsedAsn.noResolve)
+
+        // Compound AND, OR, and NOT rules serialize and parse back with clause fidelity.
+        let andDraft = VelumRuleDraft(
+            ruleType: .and,
+            clauses: [
+                CompoundClause(kind: .domainSuffix, pattern: "example.com"),
+                CompoundClause(kind: .destPort, pattern: "443"),
+            ],
+            policy: "Proxy",
+            platformScope: .macosOnly,
+            comment: "HTTPS only"
+        )
+        XCTAssertNil(VelumRuleDraftCodec.validationError(for: andDraft))
+        let andLine = VelumRuleDraftCodec.serialize(andDraft)
+        XCTAssertEqual(
+            andLine,
+            "AND,((DOMAIN-SUFFIX,example.com),(DEST-PORT,443)),Proxy #!macos-only // HTTPS only"
+        )
+        let parsedAnd = try XCTUnwrap(VelumRuleDraftCodec.parse(andLine))
+        XCTAssertEqual(parsedAnd.ruleType, .and)
+        XCTAssertEqual(parsedAnd.clauses.count, 2)
+        XCTAssertEqual(parsedAnd.clauses[0].kind, .domainSuffix)
+        XCTAssertEqual(parsedAnd.clauses[0].pattern, "example.com")
+        XCTAssertEqual(parsedAnd.clauses[1].kind, .destPort)
+        XCTAssertEqual(parsedAnd.clauses[1].pattern, "443")
+        XCTAssertEqual(parsedAnd.platformScope, .macosOnly)
+        XCTAssertEqual(parsedAnd.comment, "HTTPS only")
+
+        let orLine = "OR,((DOMAIN,a.example.com),(IP-CIDR,10.0.0.0/8,no-resolve)),DIRECT"
+        let parsedOr = try XCTUnwrap(VelumRuleDraftCodec.parse(orLine))
+        XCTAssertEqual(parsedOr.ruleType, .or)
+        XCTAssertEqual(parsedOr.clauses.count, 2)
+        XCTAssertTrue(parsedOr.clauses[1].noResolve)
+        XCTAssertEqual(VelumRuleDraftCodec.serialize(parsedOr), orLine)
+
+        let notLine = "NOT,((GEOIP,CN,no-resolve)),Proxy"
+        let parsedNot = try XCTUnwrap(VelumRuleDraftCodec.parse(notLine))
+        XCTAssertEqual(parsedNot.ruleType, .not)
+        XCTAssertEqual(parsedNot.clauses.count, 1)
+        XCTAssertEqual(parsedNot.clauses[0].kind, .geoIp)
+        XCTAssertEqual(parsedNot.clauses[0].pattern, "CN")
+        XCTAssertEqual(VelumRuleDraftCodec.serialize(parsedNot), notLine)
+
+        // CIDR and port-range validation errors are reported inline before submission.
+        let badCidr = VelumRuleDraft(ruleType: .ipCidr, pattern: "999.0.0.1/33", policy: "DIRECT")
+        XCTAssertNotNil(VelumRuleDraftCodec.validationError(for: badCidr))
+
+        let badPortRange = VelumRuleDraft(ruleType: .destPort, pattern: "8080-443", policy: "DIRECT")
+        XCTAssertNotNil(VelumRuleDraftCodec.validationError(for: badPortRange))
+
+        let goodPortRange = VelumRuleDraft(ruleType: .destPort, pattern: "8000-8080", policy: "DIRECT")
+        XCTAssertNil(VelumRuleDraftCodec.validationError(for: goodPortRange))
+
+        // Multi-level nested logical expressions return nil so Text mode preserves complex trees.
+        let nestedLine = "AND,((OR,((DOMAIN,a.com),(DOMAIN,b.com))),(DEST-PORT,443)),Proxy"
+        XCTAssertNil(VelumRuleDraftCodec.parse(nestedLine))
+    }
+
+    func testV011VelumHigSpatialAndMenuTokens() {
+        XCTAssertEqual(VelumHIG.menuWidth, 284)
+        XCTAssertEqual(VelumHIG.menuRowHeight, 22)
+        XCTAssertEqual(VelumHIG.menuLeftAxis, 24)
+
+        let spacings: [CGFloat] = [
+            VelumHIG.spacingXS,
+            VelumHIG.spacingSM,
+            VelumHIG.spacingMD,
+            VelumHIG.spacingLG,
+            VelumHIG.spacingXL,
+        ]
+        XCTAssertEqual(spacings, [4, 8, 12, 16, 20])
+        for spacing in spacings {
+            XCTAssertEqual(spacing.truncatingRemainder(dividingBy: 4), 0)
+        }
+        XCTAssertEqual(VelumHIG.controlRadius, 6)
+        XCTAssertEqual(VelumHIG.wellRadius, 8)
+        XCTAssertEqual(VelumHIG.cardRadius, 10)
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testV011MacConfEditorGutterDoesNotOverlapTextScrollView() throws {
+        let scrollView = NSScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsetsZero
+
+        let textView = ConfEditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 300))
+        textView.string = "[General]\nhttp-listen = 127.0.0.1:23333\n"
+        scrollView.documentView = textView
+
+        let gutter = ConfLineNumberGutterView(scrollView: scrollView, textView: textView)
+        gutter.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = ConfEditorContainerView(gutterView: gutter, scrollView: scrollView)
+        container.frame = NSRect(x: 0, y: 0, width: 600, height: 300)
+        container.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(container.clipsToBounds)
+        XCTAssertFalse(scrollView.automaticallyAdjustsContentInsets)
+        XCTAssertEqual(gutter.frame.minX, 0, accuracy: 0.01)
+        XCTAssertEqual(gutter.frame.width, 44, accuracy: 0.01)
+        XCTAssertEqual(scrollView.frame.minX, 44, accuracy: 0.01)
+        XCTAssertEqual(scrollView.frame.width, 556, accuracy: 0.01)
+        XCTAssertLessThanOrEqual(gutter.frame.maxX, scrollView.frame.minX)
+    }
+
+    @MainActor
+    func testV011VibrantMenuPaletteAndDashboardUpDownColumns() throws {
+        let vibrantDark = try XCTUnwrap(NSAppearance(named: .vibrantDark))
+        let vibrantLight = try XCTUnwrap(NSAppearance(named: .vibrantLight))
+        XCTAssertTrue(VelumMenuRowView.isDarkMenuAppearance(vibrantDark))
+        XCTAssertFalse(VelumMenuRowView.isDarkMenuAppearance(vibrantLight))
+
+        let darkPalette = VelumMenuRowView.resolvePalette(
+            isDarkMenu: true,
+            highlighted: false,
+            isSectionHeader: false,
+            titleTint: nil
+        )
+        let darkSec = try XCTUnwrap(darkPalette.secondary.usingColorSpace(.sRGB))
+        let darkChev = try XCTUnwrap(darkPalette.chevron.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(darkSec.redComponent, 0.95)
+        XCTAssertGreaterThanOrEqual(darkSec.alphaComponent, 0.70)
+        XCTAssertGreaterThanOrEqual(darkChev.alphaComponent, 0.75)
+
+        let darkHeader = VelumMenuRowView.resolvePalette(
+            isDarkMenu: true,
+            highlighted: false,
+            isSectionHeader: true,
+            titleTint: nil
+        )
+        let darkHeaderPri = try XCTUnwrap(darkHeader.primary.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(darkHeaderPri.redComponent, 0.95)
+        XCTAssertGreaterThanOrEqual(darkHeaderPri.alphaComponent, 0.60)
+
+        let lightPalette = VelumMenuRowView.resolvePalette(
+            isDarkMenu: false,
+            highlighted: false,
+            isSectionHeader: false,
+            titleTint: nil
+        )
+        let lightSec = try XCTUnwrap(lightPalette.secondary.usingColorSpace(.sRGB))
+        XCTAssertLessThan(lightSec.redComponent, 0.05)
+        XCTAssertGreaterThanOrEqual(lightSec.alphaComponent, 0.50)
+
+        XCTAssertEqual(LockdownBadgeView.compactLabel(for: .armedLockdown), "Lockdown")
+        XCTAssertEqual(LockdownBadgeView.compactLabel(for: .lockdownHold), "Traffic Locked")
+        XCTAssertEqual(LockdownBadgeView.compactLabel(for: .armedFailOpen), "Fail-Open")
+        XCTAssertEqual(
+            LockdownBadgeView.compactLabel(for: .captivePortalBypass(remainingSecs: 120)),
+            "Bypass 120s"
+        )
+        XCTAssertEqual(LockdownBadgeView.compactLabel(for: .disarmed), "Disarmed")
+
+        // Fresh UserDefaults suite enables the menu bar [R]/[G]/[D] badge and inactive dimming by default.
+        let suiteName = "io.github.vcarus.velum.tests.\(UUID().uuidString)"
+        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        let prefs = VelumPreferences(defaults: isolatedDefaults)
+        XCTAssertTrue(prefs.showOutboundModeInMenuBar)
+        XCTAssertTrue(prefs.grayOutWhenInactive)
+
+        // Module overlay presentation summarizes [General] keys, unsupported MITM sections, and
+        // native raw-TCP HTTP-engine modules truthfully instead of showing "0 rules · 0 hosts".
+        let generalMod = ModuleView(
+            id: "real-ip",
+            name: "Always Real IP",
+            enabled: true,
+            applied: true,
+            generalKeysApplied: 1
+        )
+        let generalDesc = ModulesAndHostsDashboardView.describeOverlay(for: generalMod)
+        XCTAssertEqual(generalDesc.listSubtitle, "1 setting")
+        XCTAssertFalse(generalDesc.isUnsupportedWarning)
+
+        let rewriteMod = ModuleView(
+            id: "url-rewrite",
+            name: "URL Rewrite",
+            enabled: true,
+            applied: true,
+            ignoredSections: ["URL Rewrite", "MITM"]
+        )
+        let rewriteDesc = ModulesAndHostsDashboardView.describeOverlay(for: rewriteMod)
+        XCTAssertEqual(rewriteDesc.listSubtitle, "Unsupported (URL Rewrite, MITM)")
+        XCTAssertTrue(rewriteDesc.isUnsupportedWarning)
+
+        let nativeMod = ModuleView(
+            id: "disable-http",
+            name: "Disable HTTP Engine",
+            enabled: true,
+            applied: true
+        )
+        let nativeDesc = ModulesAndHostsDashboardView.describeOverlay(for: nativeMod)
+        XCTAssertEqual(nativeDesc.listSubtitle, "Native default")
+        XCTAssertFalse(nativeDesc.isUnsupportedWarning)
+
+        // Flow-seeded New Rule... classifies domain vs IPv4/IPv6 literals and carries process context.
+        let domainConn = ConnectionSnapshot(
+            flowId: 201,
+            active: true,
+            protocolKind: .tcp,
+            inbound: .tun,
+            processName: "DingTalk",
+            targetHost: "h-adashx.dingtalkapps.com",
+            targetPort: 443,
+            ruleAction: "Others",
+            ruleSummary: "FINAL,Others",
+            ruleIndex: 0,
+            ruleLine: 1,
+            evalMicros: 60,
+            outboundChain: ["Others"],
+            txBytes: 0,
+            rxBytes: 0
+        )
+        let domainSeed = ActivityDashboardView.makeFlowRuleSeed(for: domainConn)
+        XCTAssertEqual(domainSeed.kind, .domainSuffix)
+        XCTAssertEqual(domainSeed.pattern, "h-adashx.dingtalkapps.com")
+        XCTAssertFalse(domainSeed.noResolve)
+        XCTAssertEqual(domainSeed.contextHost, "h-adashx.dingtalkapps.com")
+        XCTAssertEqual(domainSeed.contextProcessName, "DingTalk")
+
+        let ipv4Conn = ConnectionSnapshot(
+            flowId: 202,
+            active: true,
+            protocolKind: .udp,
+            inbound: .tun,
+            processName: "Surge",
+            targetHost: "114.80.150.220",
+            targetPort: 52489,
+            ruleAction: "DIRECT",
+            ruleSummary: "IP-CIDR,114.80.0.0/12",
+            ruleIndex: 1,
+            ruleLine: 2,
+            evalMicros: 120,
+            outboundChain: ["DIRECT"],
+            txBytes: 0,
+            rxBytes: 0
+        )
+        let ipv4Seed = ActivityDashboardView.makeFlowRuleSeed(for: ipv4Conn)
+        XCTAssertEqual(ipv4Seed.kind, .ipCidr)
+        XCTAssertEqual(ipv4Seed.pattern, "114.80.150.220/32")
+        XCTAssertTrue(ipv4Seed.noResolve)
+        XCTAssertNil(ipv4Seed.contextHost)
+        XCTAssertEqual(ipv4Seed.contextProcessName, "Surge")
+    }
+    #endif
 }

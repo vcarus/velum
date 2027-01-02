@@ -6,20 +6,43 @@ import SwiftUI
 /// Native AppKit `NSTextView` `.conf` code editor with a vertical line-number ruler gutter, Surge
 /// syntax highlighting, `Cmd+S` save interception, and jump-to-line navigation (`V008`).
 public struct MacConfTextView: NSViewRepresentable {
-    public let store: VelumStore
-    public let navigation: VelumNavigationState
+    public let store: VelumStore?
+    public let navigation: VelumNavigationState?
+    public let textBinding: Binding<String>?
+    public let onSave: (@MainActor () -> Void)?
 
     public init(store: VelumStore, navigation: VelumNavigationState) {
         self.store = store
         self.navigation = navigation
+        self.textBinding = nil
+        self.onSave = nil
+    }
+
+    public init(text: Binding<String>, onSave: @escaping @MainActor () -> Void) {
+        self.store = nil
+        self.navigation = nil
+        self.textBinding = text
+        self.onSave = onSave
+    }
+
+    private var currentText: String {
+        textBinding?.wrappedValue ?? store?.rawProfileText ?? ""
     }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator(store: store, navigation: navigation)
+        Coordinator(
+            store: store,
+            navigation: navigation,
+            textBinding: textBinding,
+            onSave: onSave
+        )
     }
 
-    public func makeNSView(context: Context) -> NSScrollView {
+    public func makeNSView(context: Context) -> ConfEditorContainerView {
         let scrollView = NSScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsetsZero
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
@@ -34,6 +57,7 @@ public struct MacConfTextView: NSViewRepresentable {
             size: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         )
         textContainer.widthTracksTextView = false
+        textContainer.lineFragmentPadding = 0
         layoutManager.addTextContainer(textContainer)
 
         let textView = ConfEditorTextView(frame: .zero, textContainer: textContainer)
@@ -61,7 +85,7 @@ public struct MacConfTextView: NSViewRepresentable {
         textView.textColor = .labelColor
         textView.backgroundColor = .textBackgroundColor
         textView.insertionPointColor = .controlAccentColor
-        textView.textContainerInset = NSSize(width: 8, height: 8)
+        textView.textContainerInset = NSSize(width: 10, height: 8)
         textView.delegate = context.coordinator
         textView.onSaveShortcut = { [weak coordinator = context.coordinator] in
             coordinator?.saveFromShortcut()
@@ -69,44 +93,59 @@ public struct MacConfTextView: NSViewRepresentable {
 
         scrollView.documentView = textView
 
-        let ruler = ConfLineNumberRulerView(scrollView: scrollView, textView: textView)
-        scrollView.verticalRulerView = ruler
-        scrollView.hasVerticalRuler = true
-        scrollView.rulersVisible = true
+        let gutter = ConfLineNumberGutterView(scrollView: scrollView, textView: textView)
+        gutter.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = ConfEditorContainerView(gutterView: gutter, scrollView: scrollView)
 
         context.coordinator.textView = textView
-        context.coordinator.rulerView = ruler
-        context.coordinator.syncTextFromStore(store.rawProfileText)
-        context.coordinator.jumpToTargetLineIfNeeded(navigation.rawEditorTargetLine)
-        return scrollView
+        context.coordinator.gutterView = gutter
+        context.coordinator.syncTextFromStore(currentText)
+        context.coordinator.jumpToTargetLineIfNeeded(navigation?.rawEditorTargetLine)
+        return container
     }
 
-    public func updateNSView(_ nsView: NSScrollView, context: Context) {
+    public func updateNSView(_ nsView: ConfEditorContainerView, context: Context) {
         context.coordinator.store = store
         context.coordinator.navigation = navigation
-        context.coordinator.syncTextFromStore(store.rawProfileText)
-        context.coordinator.jumpToTargetLineIfNeeded(navigation.rawEditorTargetLine)
+        context.coordinator.textBinding = textBinding
+        context.coordinator.onSave = onSave
+        context.coordinator.syncTextFromStore(currentText)
+        context.coordinator.jumpToTargetLineIfNeeded(navigation?.rawEditorTargetLine)
     }
 
     @MainActor
     public final class Coordinator: NSObject, NSTextViewDelegate {
-        var store: VelumStore
-        var navigation: VelumNavigationState
+        var store: VelumStore?
+        var navigation: VelumNavigationState?
+        var textBinding: Binding<String>?
+        var onSave: (@MainActor () -> Void)?
         weak var textView: ConfEditorTextView?
-        weak var rulerView: ConfLineNumberRulerView?
+        weak var gutterView: ConfLineNumberGutterView?
 
         private var isApplyingProgrammaticUpdate = false
         private let regularFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         private let mediumFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
         private let boldFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
 
-        init(store: VelumStore, navigation: VelumNavigationState) {
+        init(
+            store: VelumStore?,
+            navigation: VelumNavigationState?,
+            textBinding: Binding<String>?,
+            onSave: (@MainActor () -> Void)?
+        ) {
             self.store = store
             self.navigation = navigation
+            self.textBinding = textBinding
+            self.onSave = onSave
         }
 
         func saveFromShortcut() {
-            let targetStore = store
+            if let onSave {
+                onSave()
+                return
+            }
+            guard let targetStore = store else { return }
             Task { @MainActor in
                 _ = await targetStore.saveRawProfile()
             }
@@ -114,21 +153,30 @@ public struct MacConfTextView: NSViewRepresentable {
 
         func syncTextFromStore(_ text: String) {
             guard let textView, textView.string != text else { return }
+            let wasEmpty = textView.string.isEmpty
             let savedRanges = textView.selectedRanges
             isApplyingProgrammaticUpdate = true
             textView.string = text
             applySyntaxHighlighting(to: textView)
-            let maxLen = (text as NSString).length
-            let clampedRanges: [NSValue] = savedRanges.compactMap { val in
-                let range = val.rangeValue
-                let loc = min(range.location, maxLen)
-                let len = min(range.length, maxLen - loc)
-                return NSValue(range: NSRange(location: loc, length: len))
+            if wasEmpty {
+                textView.setSelectedRange(NSRange(location: 0, length: 0))
+                if let scrollView = textView.enclosingScrollView {
+                    scrollView.contentView.scroll(to: .zero)
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                }
+            } else {
+                let maxLen = (text as NSString).length
+                let clampedRanges: [NSValue] = savedRanges.compactMap { val in
+                    let range = val.rangeValue
+                    let loc = min(range.location, maxLen)
+                    let len = min(range.length, maxLen - loc)
+                    return NSValue(range: NSRange(location: loc, length: len))
+                }
+                if !clampedRanges.isEmpty {
+                    textView.selectedRanges = clampedRanges
+                }
             }
-            if !clampedRanges.isEmpty {
-                textView.selectedRanges = clampedRanges
-            }
-            rulerView?.needsDisplay = true
+            gutterView?.needsDisplay = true
             isApplyingProgrammaticUpdate = false
         }
 
@@ -148,14 +196,14 @@ public struct MacConfTextView: NSViewRepresentable {
             textView.scrollRangeToVisible(targetRange)
             textView.setSelectedRange(targetRange)
             textView.window?.makeFirstResponder(textView)
-            rulerView?.needsDisplay = true
+            gutterView?.needsDisplay = true
 
             // Clear the one-shot target line asynchronously so SwiftUI layout never mutates state
             // synchronously inside `updateNSView`.
             let nav = navigation
             Task { @MainActor in
-                if nav.rawEditorTargetLine == targetLine {
-                    nav.rawEditorTargetLine = nil
+                if nav?.rawEditorTargetLine == targetLine {
+                    nav?.rawEditorTargetLine = nil
                 }
             }
         }
@@ -166,8 +214,12 @@ public struct MacConfTextView: NSViewRepresentable {
             isApplyingProgrammaticUpdate = true
             applySyntaxHighlighting(to: textView)
             isApplyingProgrammaticUpdate = false
-            rulerView?.needsDisplay = true
-            store.updateRawProfileDraft(updatedText)
+            gutterView?.needsDisplay = true
+            if let textBinding {
+                textBinding.wrappedValue = updatedText
+            } else {
+                store?.updateRawProfileDraft(updatedText)
+            }
         }
 
         /// Applies Surge `.conf` syntax attributes directly to `NSTextStorage` without altering
@@ -320,37 +372,98 @@ public final class ConfEditorTextView: NSTextView {
     }
 }
 
-/// Lightweight vertical `NSRulerView` gutter rendering 1-based monospaced line numbers aligned to
-/// visible glyph lines in `ConfEditorTextView` (`V008`).
+/// Side-by-side Auto-Layout host pairing a non-overlapping `ConfLineNumberGutterView` (`44 pt`)
+/// with an adjacent `NSScrollView` (`automaticallyAdjustsContentInsets = false`) so SwiftUI
+/// `NavigationSplitView` safe-area insets never float the line-number separator over leading code
+/// characters or above the top divider (`V011`).
 @MainActor
-public final class ConfLineNumberRulerView: NSRulerView {
+public final class ConfEditorContainerView: NSView {
+    private static let gutterWidth: CGFloat = 44
+
+    init(gutterView: ConfLineNumberGutterView, scrollView: NSScrollView) {
+        super.init(frame: .zero)
+        self.wantsLayer = true
+        self.clipsToBounds = true
+
+        addSubview(gutterView)
+        addSubview(scrollView)
+
+        NSLayoutConstraint.activate([
+            gutterView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            gutterView.topAnchor.constraint(equalTo: topAnchor),
+            gutterView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            gutterView.widthAnchor.constraint(equalToConstant: Self.gutterWidth),
+
+            scrollView.leadingAnchor.constraint(equalTo: gutterView.trailingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+}
+
+/// Flipped vertical line-number gutter placed strictly to the left of `NSScrollView` so code
+/// glyphs start `10 pt` past the `1 pt` vertical separator without `NSRulerView` overlap (`V011`).
+@MainActor
+public final class ConfLineNumberGutterView: NSView {
+    private weak var scrollView: NSScrollView?
     private weak var textView: NSTextView?
     private let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
 
+    public override var isFlipped: Bool { true }
+
     init(scrollView: NSScrollView, textView: NSTextView) {
+        self.scrollView = scrollView
         self.textView = textView
-        super.init(scrollView: scrollView, orientation: .verticalRuler)
-        self.clientView = textView
-        self.ruleThickness = 38
+        super.init(frame: .zero)
+        self.wantsLayer = true
+        self.clipsToBounds = true
+
         scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.contentView.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(handleContentBoundsDidChange(_:)),
+            selector: #selector(handleScrollOrResize(_:)),
             name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScrollOrResize(_:)),
+            name: NSView.frameDidChangeNotification,
             object: scrollView.contentView
         )
     }
 
     @available(*, unavailable)
-    required init(coder: NSCoder) {
+    required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
     }
 
-    @objc private func handleContentBoundsDidChange(_ notification: Notification) {
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func handleScrollOrResize(_ notification: Notification) {
         needsDisplay = true
     }
 
-    public override func drawHashMarksAndLabels(in rect: NSRect) {
+    public override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+
+        NSColor.textBackgroundColor.setFill()
+        bounds.fill()
+        NSColor.labelColor.withAlphaComponent(0.03).setFill()
+        bounds.fill()
+
+        NSColor.separatorColor.setFill()
+        NSRect(x: bounds.maxX - 1, y: 0, width: 1, height: bounds.height).fill()
+
         guard let textView,
               let layoutManager = textView.layoutManager,
               let textContainer = textView.textContainer
@@ -358,32 +471,40 @@ public final class ConfLineNumberRulerView: NSRulerView {
             return
         }
 
-        NSColor.controlBackgroundColor.withAlphaComponent(0.55).setFill()
-        rect.fill()
-
-        NSColor.separatorColor.setFill()
-        NSRect(x: bounds.maxX - 1, y: rect.minY, width: 1, height: rect.height).fill()
-
         let visibleRect = scrollView?.documentVisibleRect ?? textView.visibleRect
-        let textInsetY = textView.textContainerInset.height
-        let glyphRange = layoutManager.glyphRange(
-            forBoundingRect: visibleRect,
-            in: textContainer
-        )
-        let nsString = textView.string as NSString
-        let totalLength = nsString.length
-
+        let textOriginY = textView.textContainerOrigin.y
         let attrs: [NSAttributedString.Key: Any] = [
             .font: numberFont,
             .foregroundColor: NSColor.tertiaryLabelColor,
         ]
 
+        let nsString = textView.string as NSString
+        let totalLength = nsString.length
         if totalLength == 0 {
-            drawLineNumber(1, y: textInsetY - visibleRect.origin.y + 1, attributes: attrs)
+            let defaultLineHeight = layoutManager.defaultLineHeight(for: textView.font ?? numberFont)
+            drawLineNumber(
+                1,
+                lineTopY: textOriginY - visibleRect.origin.y,
+                lineHeight: defaultLineHeight,
+                attributes: attrs
+            )
             return
         }
 
-        let firstCharIndex = layoutManager.characterIndexForGlyph(at: glyphRange.location)
+        let containerVisibleRect = NSRect(
+            x: 0,
+            y: max(visibleRect.minY - textOriginY, 0),
+            width: textContainer.containerSize.width,
+            height: visibleRect.height + textOriginY * 2
+        )
+        let glyphRange = layoutManager.glyphRange(
+            forBoundingRect: containerVisibleRect,
+            in: textContainer
+        )
+        let firstCharIndex = glyphRange.length > 0
+            ? layoutManager.characterIndexForGlyph(at: glyphRange.location)
+            : 0
+
         var lineNumber = 1
         var scanIndex = 0
         while scanIndex < firstCharIndex {
@@ -393,10 +514,17 @@ public final class ConfLineNumberRulerView: NSRulerView {
         }
 
         var charIndex = firstCharIndex
-        let endCharIndex = min(
-            NSMaxRange(layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)),
-            totalLength
-        )
+        let endCharIndex = glyphRange.length > 0
+            ? min(
+                NSMaxRange(
+                    layoutManager.characterRange(
+                        forGlyphRange: glyphRange,
+                        actualGlyphRange: nil
+                    )
+                ),
+                totalLength
+            )
+            : totalLength
 
         while charIndex < endCharIndex {
             let lineRange = nsString.lineRange(for: NSRange(location: charIndex, length: 0))
@@ -405,21 +533,48 @@ public final class ConfLineNumberRulerView: NSRulerView {
                 forGlyphAt: glyphIndex,
                 effectiveRange: nil
             )
-            let yPos = lineRect.minY + textInsetY - visibleRect.origin.y
-            drawLineNumber(lineNumber, y: yPos, attributes: attrs)
+            let lineTopY = lineRect.minY + textOriginY - visibleRect.origin.y
+            drawLineNumber(
+                lineNumber,
+                lineTopY: lineTopY,
+                lineHeight: lineRect.height,
+                attributes: attrs
+            )
             lineNumber += 1
             charIndex = NSMaxRange(lineRange)
+        }
+
+        // Render trailing empty line number when the file ends with a newline character.
+        if totalLength > 0,
+           nsString.character(at: totalLength - 1) == 10,
+           charIndex >= totalLength
+        {
+            let extraRect = layoutManager.extraLineFragmentRect
+            if extraRect.height > 0 {
+                let lineTopY = extraRect.minY + textOriginY - visibleRect.origin.y
+                if lineTopY < bounds.height {
+                    drawLineNumber(
+                        lineNumber,
+                        lineTopY: lineTopY,
+                        lineHeight: extraRect.height,
+                        attributes: attrs
+                    )
+                }
+            }
         }
     }
 
     private func drawLineNumber(
         _ number: Int,
-        y: CGFloat,
+        lineTopY: CGFloat,
+        lineHeight: CGFloat,
         attributes: [NSAttributedString.Key: Any]
     ) {
         let str = "\(number)" as NSString
         let size = str.size(withAttributes: attributes)
-        let drawPoint = NSPoint(x: ruleThickness - size.width - 7, y: y + 1)
+        let y = round(lineTopY + (lineHeight - size.height) / 2.0)
+        guard y + size.height >= 0, y <= bounds.height else { return }
+        let drawPoint = NSPoint(x: bounds.width - size.width - 8, y: y)
         str.draw(at: drawPoint, withAttributes: attributes)
     }
 }

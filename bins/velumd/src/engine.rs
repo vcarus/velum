@@ -55,6 +55,7 @@ use crate::settings::{
     PersistedDaemonSettings, effective_geoip_url, effective_log_level, geoip_mmdb_path,
     load_daemon_settings,
 };
+use crate::traffic_stats::TrafficStatsStore;
 use crate::tun_bridge::{RunningEnhancedSession, stop_enhanced_session};
 
 pub(crate) use helper_ops::CaptiveBypassError;
@@ -180,8 +181,87 @@ pub fn check_profile_with_dirs(
         .with_context(|| format!("profile validation failed for '{}'", path.display()))
 }
 
+/// Returns `true` when `raw` contains at least one case-insensitive `#!include` directive (`V011`).
+pub(crate) fn has_include_directive(raw: &str) -> bool {
+    !velum_config_surge::extract_include_targets(raw).is_empty()
+}
+
+/// Remaps `VelumProfile.rules` CST indices when `#!include` directives are present so rules
+/// defined directly in the master `.conf` preserve their exact `0..unexpanded_doc.rule_count()`
+/// slot while rules spliced from detached `.dconf` files carry `MODULE_OVERLAY_CST_INDEX` and
+/// `source_module = Some("include:<filename>")` (`V011`).
+fn remap_detached_rule_cst_indices(
+    raw_text: &str,
+    profile_dir: &Path,
+    unexpanded_doc: &ProfileDocument,
+    profile: &mut VelumProfile,
+) {
+    profile.total_cst_rules = unexpanded_doc.rule_count();
+    let mut base_rules = profile
+        .rules
+        .iter_mut()
+        .filter(|r| r.source_module.is_none());
+    let mut active_section: Option<String> = None;
+    let mut master_cst_idx = 0usize;
+
+    for raw_line in raw_text.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            active_section = Some(inner.to_owned());
+            continue;
+        }
+
+        let include_targets = velum_config_surge::extract_include_targets(raw_line);
+        if !include_targets.is_empty() {
+            for (_sec, filename) in include_targets {
+                let snippet = match active_section.as_deref() {
+                    Some(sec) => format!("[{sec}]\n#!include {filename}\n"),
+                    None => format!("#!include {filename}\n"),
+                };
+                let count = velum_config_surge::expand_surge_includes(&snippet, profile_dir)
+                    .ok()
+                    .and_then(|exp| ProfileDocument::parse(&exp).ok())
+                    .and_then(|doc| doc.compile().ok())
+                    .map_or(0, |compiled| compiled.rules.len());
+                for _ in 0..count {
+                    if let Some(rule) = base_rules.next() {
+                        rule.cst_index = velum_config_surge::MODULE_OVERLAY_CST_INDEX;
+                        rule.source_module = Some(format!("include:{filename}"));
+                    }
+                }
+            }
+            continue;
+        }
+
+        if active_section
+            .as_deref()
+            .is_some_and(|sec| sec.eq_ignore_ascii_case("Rule"))
+        {
+            let snippet = format!("[Rule]\n{raw_line}\n");
+            if let Ok(doc1) = ProfileDocument::parse(&snippet)
+                && doc1.rule_count() == 1
+            {
+                let this_idx = master_cst_idx;
+                master_cst_idx += 1;
+                if doc1
+                    .compile()
+                    .is_ok_and(|compiled| compiled.rules.len() == 1)
+                    && let Some(rule) = base_rules.next()
+                {
+                    rule.cst_index = this_idx;
+                }
+            }
+        }
+    }
+}
+
 /// Validates raw profile text end-to-end with any enabled runtime `.sgmodule` overlays under
-/// `profile_dir` and `state_dir` before writing to disk or reloading live state (V001, V003).
+/// `profile_dir` and `state_dir` before writing to disk or reloading live state (V001, V003, V011).
 pub(crate) fn validate_profile_text_with_modules(
     raw: &str,
     profile_dir: &Path,
@@ -196,7 +276,13 @@ pub(crate) fn validate_profile_text_with_modules(
             arguments: &m.record.arguments,
         })
         .collect();
-    validate_profile_text_and_inputs(raw, &module_inputs)
+    if has_include_directive(raw) && profile_dir.is_dir() {
+        let expanded = velum_config_surge::expand_surge_includes(raw, profile_dir)
+            .map_err(|err| anyhow!("detached #!include expansion failed: {err}"))?;
+        validate_profile_text_and_inputs(&expanded, &module_inputs)
+    } else {
+        validate_profile_text_and_inputs(raw, &module_inputs)
+    }
 }
 
 /// Validates raw profile text end-to-end without runtime `.sgmodule` overlays (V001).
@@ -325,6 +411,8 @@ pub(crate) struct RuntimeTelemetry {
     pub proxy_tcp_rtt: HashMap<String, u64>,
     pub proxy_udp_rtt: HashMap<String, u64>,
     pub proxy_probe_failed: HashSet<String>,
+    pub bound_http_listen: Option<SocketAddr>,
+    pub bound_socks5_listen: Option<SocketAddr>,
     pub skipped_listeners: Vec<String>,
     pub last_reload_error: Option<String>,
 }
@@ -343,6 +431,8 @@ impl Default for RuntimeTelemetry {
             proxy_tcp_rtt: HashMap::new(),
             proxy_udp_rtt: HashMap::new(),
             proxy_probe_failed: HashSet::new(),
+            bound_http_listen: None,
+            bound_socks5_listen: None,
             skipped_listeners: Vec::new(),
             last_reload_error: None,
         }
@@ -352,10 +442,12 @@ impl Default for RuntimeTelemetry {
 /// Portable file metadata stamp `(len, mtime_nanos, inode)` used by the debounced file watcher.
 type FileStamp = (u64, u128, u64);
 
-/// Disk metadata fingerprint covering the active `.conf`, `modules.json`, and `modules/*.sgmodule`.
+/// Disk metadata fingerprint covering the active `.conf`, detached `*.dconf` files,
+/// `modules.json`, and `modules/*.sgmodule` (`V011`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DiskWatchFingerprint {
     profile: Option<FileStamp>,
+    detached_files: Vec<(String, FileStamp)>,
     modules_json: Option<FileStamp>,
     module_files: Vec<(String, FileStamp)>,
 }
@@ -429,6 +521,7 @@ pub(crate) struct DaemonState {
     pub sparkline: Mutex<SparklineState>,
     pub log_buffer: Arc<RedactedLogBuffer>,
     pub pcap_capturer: Arc<UtunPcapCapturer>,
+    pub traffic_stats: Arc<TrafficStatsStore>,
     shutdown_tx: watch::Sender<bool>,
     roaming_probe_inflight: AtomicBool,
     bautas: AsyncMutex<HashMap<String, Arc<BautaOutbound>>>,
@@ -529,8 +622,19 @@ impl DaemonState {
         raw_text: String,
     ) -> Result<VelumProfile> {
         let profile_dir = self.current_profile_dir();
-        let doc = ProfileDocument::parse(&raw_text)
+        // Keep the unexpanded CST in `active.doc` / `active.raw_text` so `GetRawProfile` and
+        // `ApplyConfigMutations` preserve `#!include` directives unflattened on disk (`V011`).
+        let unexpanded_doc = ProfileDocument::parse(&raw_text)
             .map_err(|err| anyhow!("profile CST parse failed: {err}"))?;
+        let has_includes = has_include_directive(&raw_text);
+        let expanded_raw = if has_includes {
+            velum_config_surge::expand_surge_includes(&raw_text, &profile_dir)
+                .map_err(|err| anyhow!("detached #!include expansion failed: {err}"))?
+        } else {
+            raw_text.clone()
+        };
+        let compiled_doc = ProfileDocument::parse(&expanded_raw)
+            .map_err(|err| anyhow!("expanded profile CST parse failed: {err}"))?;
         let loaded_modules = load_enabled_modules(&profile_dir, &self.state_dir);
         let module_inputs: Vec<SgModuleInput<'_>> = loaded_modules
             .iter()
@@ -540,9 +644,12 @@ impl DaemonState {
                 arguments: &m.record.arguments,
             })
             .collect();
-        let (profile, module_reports) = doc
+        let (mut profile, module_reports) = compiled_doc
             .compile_with_modules(&module_inputs)
             .map_err(|err| anyhow!("profile compile failed: {err}"))?;
+        if has_includes {
+            remap_detached_rule_cst_indices(&raw_text, &profile_dir, &unexpanded_doc, &mut profile);
+        }
 
         let eff_geoip_url = {
             let settings = self
@@ -565,7 +672,7 @@ impl DaemonState {
             .clone()
             .unwrap_or_else(|| Arc::clone(&loaded_ext.geo_asn));
 
-        let rules_text = extract_active_rules_text(&doc);
+        let rules_text = extract_active_rules_text(&compiled_doc);
         let temp_rules = self
             .temp_rules
             .read()
@@ -776,7 +883,7 @@ impl DaemonState {
             active.name = profile_name;
             active.path = profile_path;
             active.raw_text = raw_text;
-            active.doc = doc;
+            active.doc = unexpanded_doc;
             active.profile = profile.clone();
             active.external_resources = loaded_ext.statuses;
             active.module_reports = module_reports;
@@ -802,14 +909,24 @@ impl DaemonState {
     }
 
     /// Rebuilds and atomically swaps [`RouterSnapshot`] in memory after ephemeral `rule temp`
-    /// changes without touching listeners, outbounds, or `default.conf`.
+    /// changes without touching listeners, outbounds, or `default.conf` (`V001`, `V011`).
     pub(crate) fn rebuild_router_snapshot_only(&self) -> Result<()> {
+        let profile_dir = self.current_profile_dir();
         let (rules_text, module_rule_entries, rule_resources, geo_asn) = {
             let active = self
                 .active_profile
                 .read()
                 .unwrap_or_else(|p| p.into_inner());
-            let rules_text = extract_active_rules_text(&active.doc);
+            let rules_text = if has_include_directive(&active.raw_text) && profile_dir.is_dir() {
+                let expanded =
+                    velum_config_surge::expand_surge_includes(&active.raw_text, &profile_dir)
+                        .map_err(|err| anyhow!("detached #!include expansion failed: {err}"))?;
+                let expanded_doc = ProfileDocument::parse(&expanded)
+                    .map_err(|err| anyhow!("expanded profile CST parse failed: {err}"))?;
+                extract_active_rules_text(&expanded_doc)
+            } else {
+                extract_active_rules_text(&active.doc)
+            };
             let module_entries: Vec<(String, String)> = active
                 .module_reports
                 .iter()
@@ -892,8 +1009,10 @@ impl DaemonState {
     }
 
     /// Stops Enhanced Mode, active `.pcap` capture, all listeners, active flows, and
-    /// `bauta`/`masque` endpoints cleanly.
+    /// `bauta`/`masque` endpoints cleanly, flushing any in-flight traffic stats to disk (`V010`).
     pub(crate) async fn shutdown(&self) {
+        self.flow_tracker.flush_active_traffic();
+        let _ = self.traffic_stats.save_if_dirty();
         let _ = self.pcap_capturer.stop("shutdown");
         let _ = self.shutdown_tx.send(true);
         self.inbound_router.load().shutdown();
@@ -1055,23 +1174,37 @@ impl VelumRuntime {
             }
         });
 
-        // Start 1-second throughput sparkline sampler and event-driven host interface monitor
-        // (`PF_ROUTE` on macOS, 60 s fallback polling elsewhere, V006).
+        // Start 1-second throughput sparkline sampler (also flushing active flow traffic deltas
+        // every 10 s and persisting dirty traffic stats every 30 s, `V010`) and event-driven host
+        // interface monitor (`PF_ROUTE` on macOS, 60 s fallback polling elsewhere, `V006`).
         let sparkline_state = Arc::clone(&state);
+        let mut sparkline_shutdown = state.shutdown_tx.subscribe();
         let sparkline_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
+            let mut tick_count: u64 = 0;
             loop {
-                ticker.tick().await;
-                let totals = sparkline_state.flow_tracker.totals();
-                let tx = totals.tcp_tx.saturating_add(totals.udp_tx);
-                let rx = totals.tcp_rx.saturating_add(totals.udp_rx);
-                sparkline_state
-                    .sparkline
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .record_totals(tx, rx);
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        tick_count = tick_count.wrapping_add(1);
+                        let totals = sparkline_state.flow_tracker.totals();
+                        let tx = totals.tcp_tx.saturating_add(totals.udp_tx);
+                        let rx = totals.tcp_rx.saturating_add(totals.udp_rx);
+                        sparkline_state
+                            .sparkline
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_totals(tx, rx);
+                        if tick_count.is_multiple_of(10) {
+                            sparkline_state.flow_tracker.flush_active_traffic();
+                        }
+                        if tick_count.is_multiple_of(30) {
+                            let _ = sparkline_state.traffic_stats.save_if_dirty();
+                        }
+                    }
+                    _ = wait_shutdown_flag(&mut sparkline_shutdown) => break,
+                }
             }
         });
         let mut net_change_rx = state.iface_monitor.subscribe_changes();
@@ -1328,6 +1461,9 @@ impl VelumRuntime {
             planned: HashMap::new(),
         })));
         let flow_tracker = Arc::new(FlowTracker::new());
+        let traffic_stats = Arc::new(TrafficStatsStore::load_or_new(&paths.state_dir));
+        let traffic_sink: Arc<dyn velum_inbound::FlowTrafficSink> = traffic_stats.clone();
+        flow_tracker.set_traffic_sink(Some(traffic_sink));
         let (shutdown_tx, _) = watch::channel(false);
         let initial_policies_trait: Arc<dyn PolicyLookup> = policy_lookup.clone();
         let initial_router = Arc::new(InboundRouter::with_shutdown(
@@ -1387,6 +1523,7 @@ impl VelumRuntime {
             sparkline: Mutex::new(SparklineState::new()),
             log_buffer,
             pcap_capturer: Arc::new(UtunPcapCapturer::new()),
+            traffic_stats,
             shutdown_tx,
             roaming_probe_inflight: AtomicBool::new(false),
             bautas: AsyncMutex::new(HashMap::new()),
@@ -1651,6 +1788,21 @@ fn compute_disk_fingerprint(
     state_dir: &Path,
 ) -> DiskWatchFingerprint {
     let profile = file_stamp(profile_path);
+    let mut detached_files = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(profile_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("dconf")
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && let Some(stamp) = file_stamp(&path)
+            {
+                detached_files.push((name.to_owned(), stamp));
+            }
+        }
+    }
+    detached_files.sort_by(|a, b| a.0.cmp(&b.0));
+
     let modules_json = file_stamp(&state_dir.join("modules.json"));
     let mut module_files = Vec::new();
     let mods_dir = profile_dir.join("modules");
@@ -1668,6 +1820,7 @@ fn compute_disk_fingerprint(
     module_files.sort_by(|a, b| a.0.cmp(&b.0));
     DiskWatchFingerprint {
         profile,
+        detached_files,
         modules_json,
         module_files,
     }

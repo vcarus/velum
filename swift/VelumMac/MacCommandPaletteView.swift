@@ -174,15 +174,20 @@ public struct MacCommandPaletteView: View {
 
         // 2. Navigation commands
         let navEntries: [(String, String, String, String?, @MainActor () -> Void)] = [
-            ("nav.console", "Go to Console", DashboardSection.console.symbolName, "\u{2318}1", { navigation.openConsole() }),
-            ("nav.policies", "Go to Policies", DashboardSection.policies.symbolName, "\u{2318}2", { navigation.openPolicies() }),
-            ("nav.requests", "Go to Requests", DashboardSection.requests.symbolName, "\u{2318}3", { navigation.openRequests() }),
-            ("nav.processes", "Go to Processes", DashboardSection.processes.symbolName, "\u{2318}4", { navigation.openProcess() }),
-            ("nav.rules", "Go to Rules", DashboardSection.rules.symbolName, "\u{2318}5", { navigation.openRules() }),
-            ("nav.profiles", "Go to Profiles & Modules", DashboardSection.profilesAndModules.symbolName, "\u{2318}6", { navigation.openProfiles() }),
-            ("nav.raw-conf", "Go to Raw .conf Editor", "doc.text", nil, { navigation.openRawConf() }),
-            ("nav.dns-logs", "Go to DNS & Logs", DashboardSection.dnsAndLogs.symbolName, "\u{2318}7", { navigation.openLogs() }),
-            ("nav.settings", "Open Settings", DashboardSection.settings.symbolName, "\u{2318},", { navigation.openSettings() }),
+            ("nav.activity", "Go to Activity", DashboardSection.activity.symbolName, "\u{2318}1", { navigation.openConsole() }),
+            ("nav.traffic", "Go to Traffic", DashboardSection.traffic.symbolName, "\u{2318}2", { navigation.openProcess() }),
+            ("nav.policies", "Go to Policies", DashboardSection.policies.symbolName, "\u{2318}3", { navigation.openPolicies() }),
+            ("nav.rules", "Go to Rules", DashboardSection.rules.symbolName, "\u{2318}4", { navigation.openRules() }),
+            ("nav.resources", "Go to External Resources", "tray.and.arrow.down", nil, { navigation.openExternalResources() }),
+            ("nav.profiles", "Go to Profiles", DashboardSection.profiles.symbolName, "\u{2318}5", { navigation.openProfiles() }),
+            ("nav.modules-hosts", "Go to Modules & Hosts", DashboardSection.modulesAndHosts.symbolName, "\u{2318}6", { navigation.openModules() }),
+            ("nav.diagnostics", "Go to Diagnostics", DashboardSection.diagnostics.symbolName, "\u{2318}7", { navigation.openLogs() }),
+            ("nav.requests", "Open Velum Dashboard (Requests)", DashboardSection.requests.symbolName, "\u{2318}D", { navigation.openRequests() }),
+            ("nav.settings-general", "Settings: General", SettingsSectionTab.general.symbolName, "\u{2318},", { navigation.openSettings(.general) }),
+            ("nav.settings-listeners", "Settings: Listeners & Bypass", SettingsSectionTab.accessPorts.symbolName, nil, { navigation.openSettings(.accessPorts) }),
+            ("nav.settings-vif", "Settings: Virtual Interface", SettingsSectionTab.virtualInterface.symbolName, nil, { navigation.openSettings(.virtualInterface) }),
+            ("nav.settings-dns", "Settings: DNS & Policy", SettingsSectionTab.dnsHosts.symbolName, nil, { navigation.openSettings(.dnsHosts) }),
+            ("nav.settings-appearance", "Settings: Appearance", SettingsSectionTab.appearance.symbolName, nil, { navigation.openSettings(.appearance) }),
         ]
         for (idx, entry) in navEntries.enumerated() {
             items.append(

@@ -35,7 +35,8 @@ pub use socks5::{
     handle_socks5_stream, serve_socks5_listener,
 };
 pub use tracker::{
-    FlowHandle, FlowInit, FlowSnapshot, FlowTracker, RECENT_FLOWS_CAPACITY, TrafficTotalsSnapshot,
+    FlowHandle, FlowInit, FlowSnapshot, FlowTracker, FlowTrafficDelta, FlowTrafficSink,
+    RECENT_FLOWS_CAPACITY, TrafficTotalsSnapshot,
 };
 
 /// Default timeout bounding initial unauthenticated inbound handshake reads (HTTP headers, SOCKS5

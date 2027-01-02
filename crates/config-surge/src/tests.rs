@@ -893,12 +893,15 @@ password = \"p\"
     );
     assert!(
         report
-            .warnings
+            .sanitize
+            .removed_proxies
             .iter()
-            .any(|w| w.code == WarningCode::UnsupportedProxyType && w.message.contains("OtherExt"))
+            .any(|name| name == "OtherExt")
     );
+    assert!(!doc.to_string().contains("OtherExt"));
 
     let compiled = doc.compile().expect("compiles");
+    assert!(compiled.warnings.is_empty());
     let ProxyConfig::Bauta(bauta) = &compiled.proxy("BautaV6").expect("BautaV6").config else {
         panic!("expected Bauta");
     };
@@ -1901,4 +1904,241 @@ S1 = ss, 198.51.100.2, 443, encrypt-method=aes-256-gcm, password=secret, interfa
         def_compiled.general.udp_policy_not_supported_behaviour,
         crate::UdpUnsupportedBehaviour::Reject
     );
+}
+
+#[test]
+fn upsert_proxy_group_preserving_policy_paths_keeps_tokens_and_inline_comments() {
+    let src = "\
+[Proxy]
+HK01 = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret
+JP01 = ss, 198.51.100.2, 443, encrypt-method=aes-256-gcm, password=secret
+
+[Proxy Group]
+SMART = select, HK01, policy-path=https://sub.example.com/list?token=secretA, policy-path=\"https://sub2.example.com/feed?key=secretB,v=2\", hidden=0 # keep this comment
+";
+    let mut doc = ProfileDocument::parse(src).expect("parse");
+
+    // Visual editor submits redacted/omitted policy-path alongside updated strategy, members,
+    // hidden, tolerance, and policy-priority.
+    doc.upsert_proxy_group_line_preserving_policy_paths(
+        "SMART",
+        "smart, HK01, JP01, policy-path=https://sub.example.com/[REDACTED], hidden=true, tolerance=80, policy-priority=\"HK:0.8;JP:1.2\"",
+    );
+
+    let rendered = doc.to_string();
+    assert!(
+        rendered.contains("# keep this comment"),
+        "inline comment lost: {rendered}"
+    );
+    assert!(
+        rendered.contains("policy-path=https://sub.example.com/list?token=secretA"),
+        "unquoted policy-path lost: {rendered}"
+    );
+    assert!(
+        rendered.contains("policy-path=\"https://sub2.example.com/feed?key=secretB,v=2\""),
+        "quoted policy-path lost: {rendered}"
+    );
+    assert!(
+        !rendered.contains("[REDACTED]"),
+        "redacted placeholder should be replaced by preserved policy-path: {rendered}"
+    );
+
+    let compiled = doc.compile().expect("recompile preserved group");
+    let grp = compiled.proxy_group("SMART").expect("SMART group");
+    assert_eq!(grp.kind, crate::ProxyGroupKind::Smart);
+    assert_eq!(grp.members, vec!["HK01".to_owned(), "JP01".to_owned()]);
+    assert!(grp.hidden);
+    assert_eq!(grp.tolerance_ms, Some(80));
+    assert_eq!(grp.policy_priorities.len(), 2);
+    assert_eq!(
+        grp.policy_paths,
+        vec![
+            "https://sub.example.com/list?token=secretA".to_owned(),
+            "https://sub2.example.com/feed?key=secretB,v=2".to_owned(),
+        ]
+    );
+
+    // Non-existent group delegates to standard upsert and creates the line cleanly.
+    doc.upsert_proxy_group_line_preserving_policy_paths("Manual", "select, HK01, DIRECT");
+    let compiled2 = doc.compile().expect("recompile with new group");
+    assert!(compiled2.proxy_group("Manual").is_some());
+}
+
+#[test]
+fn sanitize_strips_incompatible_surge_directives_to_zero_warnings() {
+    let dirty_surge = "\
+#!MANAGED-CONFIG https://example.com/sub.conf interval=86400 strict=false
+# Keep top comment
+[General]
+http-listen = 127.0.0.1:6152
+wifi-assist = true
+http-api = secret@127.0.0.1:6171
+unknown-surge-flag = yes
+loglevel = info
+
+[Proxy]
+# Keep proxy comment
+LiveSS = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret, udp-relay=true, tfo=true, bogus-opt=1 # ss inline
+OldSnell = snell, 198.51.100.2, 443, psk=abc, version=4
+OldObfs = ss, 198.51.100.3, 443, encrypt-method=aes-256-gcm, password=secret, obfs=http
+
+[Proxy Group]
+Auto = url-test, LiveSS, OldSnell, OldObfs, no-alert=1, interval=600, tolerance=50
+Fallback = fallback, OldSnell, interval=300
+WifiOnly = ssid, default=LiveSS, cellular=DIRECT
+Main = select, Auto, WifiOnly, OldSnell, include-other-group=\"Auto, WifiOnly\"
+
+[Rule]
+DOMAIN,ads.example.com,REJECT,extended-matching,pre-matching
+USER-AGENT,MicroMessenger*,DIRECT
+SCRIPT,custom-js,DIRECT
+URL-REGEX,^https://example\\.com/ad,REJECT
+DOMAIN,only-dead.example.com,WifiOnly
+DOMAIN,keep.example.com,Main,unknown-rule-opt
+#!velum-disabled DOMAIN,disabled-keep.example.com,Main
+#!velum-disabled USER-AGENT,BadAgent*,DIRECT
+FINAL,WifiOnly,dns-failed
+
+[MITM]
+enable = true
+hostname = *.example.com
+
+[Script]
+foo = type=http-response,pattern=^https://example.com
+";
+
+    let (doc, report) = import_surge_profile(dirty_surge, &BTreeMap::new()).expect("import");
+    let rendered = doc.to_string();
+
+    assert!(!rendered.contains("#!MANAGED-CONFIG"));
+    assert!(rendered.contains("# Keep top comment"));
+    assert!(rendered.contains("# Keep proxy comment"));
+    assert!(rendered.contains("# ss inline"));
+    assert!(!rendered.contains("[MITM]"));
+    assert!(!rendered.contains("[Script]"));
+    assert!(!rendered.contains("wifi-assist"));
+    assert!(!rendered.contains("http-api"));
+    assert!(!rendered.contains("OldSnell"));
+    assert!(!rendered.contains("OldObfs"));
+    assert!(!rendered.contains("WifiOnly"));
+    assert!(!rendered.contains("USER-AGENT"));
+    assert!(!rendered.contains("URL-REGEX"));
+    assert!(!rendered.contains("SCRIPT"));
+    assert!(rendered.contains("Auto = smart, LiveSS, interval=600, tolerance=50"));
+    assert!(rendered.contains("Fallback = smart, DIRECT, interval=300"));
+    assert!(rendered.contains("FINAL,DIRECT,dns-failed"));
+    assert!(rendered.contains("#!velum-disabled DOMAIN,disabled-keep.example.com,Main"));
+
+    assert_eq!(
+        report.sanitize.removed_sections,
+        vec!["MITM".to_owned(), "Script".to_owned()]
+    );
+    assert_eq!(
+        report.sanitize.removed_general_keys,
+        vec![
+            "wifi-assist".to_owned(),
+            "http-api".to_owned(),
+            "unknown-surge-flag".to_owned()
+        ]
+    );
+    assert_eq!(
+        report.sanitize.removed_proxies,
+        vec!["OldSnell".to_owned(), "OldObfs".to_owned()]
+    );
+    assert_eq!(report.sanitize.removed_groups, vec!["WifiOnly".to_owned()]);
+    assert_eq!(report.sanitize.pruned_group_members, 5);
+    assert_eq!(report.sanitize.removed_rules, 5);
+    assert!(
+        report.warnings.is_empty(),
+        "sanitized profile must emit zero warnings: {:?}",
+        report.warnings
+    );
+
+    let compiled = doc.compile().expect("recompile sanitized");
+    assert!(
+        compiled.warnings.is_empty(),
+        "recompiled profile must emit zero warnings: {:?}",
+        compiled.warnings
+    );
+}
+
+#[test]
+fn import_surge_detached_bundle_keeps_includes_and_cleans_fragments() {
+    let master = "\
+#!MANAGED-CONFIG https://example.com/master.conf
+[General]
+http-listen = 127.0.0.1:6152
+wifi-assist = true
+
+[Proxy]
+#!include nodes.dconf
+
+[Proxy Group]
+Main = url-test, LiveNode, DeadSnell, interval=300
+
+[Rule]
+#!include rules.dconf
+FINAL,Main
+
+[MITM]
+enable = true
+";
+    let mut detached = BTreeMap::new();
+    detached.insert(
+        "nodes.dconf".to_owned(),
+        "\
+LiveNode = ss, 198.51.100.10, 443, encrypt-method=aes-256-gcm, password=secret, udp-relay=true
+DeadSnell = snell, 198.51.100.11, 443, psk=abc, version=4
+"
+        .to_owned(),
+    );
+    detached.insert(
+        "rules.dconf".to_owned(),
+        "\
+DOMAIN,good.example.com,Main
+USER-AGENT,Surge*,DIRECT
+DOMAIN,dead.example.com,DeadSnell
+"
+        .to_owned(),
+    );
+
+    let targets = crate::extract_include_targets(master);
+    assert_eq!(
+        targets,
+        vec![
+            (Some("Proxy".to_owned()), "nodes.dconf".to_owned()),
+            (Some("Rule".to_owned()), "rules.dconf".to_owned()),
+        ]
+    );
+
+    let (doc, cleaned_detached, report) =
+        crate::import_surge_detached_bundle(master, &detached, &BTreeMap::new())
+            .expect("detached bundle import");
+    let master_out = doc.to_string();
+
+    assert!(master_out.contains("#!include nodes.dconf"));
+    assert!(master_out.contains("#!include rules.dconf"));
+    assert!(!master_out.contains("[MITM]"));
+    assert!(!master_out.contains("wifi-assist"));
+    assert!(master_out.contains("Main = smart, LiveNode, interval=300"));
+    assert!(!master_out.contains("DeadSnell"));
+
+    let nodes_out = cleaned_detached.get("nodes.dconf").expect("nodes.dconf");
+    assert!(!nodes_out.contains("[Proxy]"));
+    assert!(nodes_out.contains("LiveNode = ss,"));
+    assert!(!nodes_out.contains("DeadSnell"));
+
+    let rules_out = cleaned_detached.get("rules.dconf").expect("rules.dconf");
+    assert!(!rules_out.contains("[Rule]"));
+    assert!(rules_out.contains("DOMAIN,good.example.com,Main"));
+    assert!(!rules_out.contains("USER-AGENT"));
+    assert!(!rules_out.contains("DeadSnell"));
+
+    assert_eq!(
+        report.sanitize.removed_proxies,
+        vec!["DeadSnell".to_owned()]
+    );
+    assert_eq!(report.sanitize.pruned_group_members, 1);
+    assert_eq!(report.sanitize.removed_rules, 2);
+    assert!(report.warnings.is_empty());
 }

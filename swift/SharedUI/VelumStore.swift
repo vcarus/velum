@@ -29,6 +29,8 @@ public final class VelumStore {
     public var connections: [ConnectionSnapshot] = []
     public var selectedFlowId: UInt64?
     public var profiles: [ProfileInfo] = []
+    public var detachedConfigs: [DetachedConfigInfo] = []
+    public var doctorReport: DoctorReport? = nil
     public var compiledProfile: ProfileView?
     public var daemonSettings: DaemonSettingsView?
     public var rawProfileName: String = ""
@@ -51,6 +53,8 @@ public final class VelumStore {
     public var geoIpLookupResult: GeoIpLookupView?
     public var pcapStatus: PcapCaptureStatus?
     public var enginePerformance: EnginePerformanceReport?
+    public var trafficStats: TrafficStatsReport? = nil
+    public var selectedTrafficPeriod: TrafficStatPeriod = .today
     public var logs: [LogEntry] = []
     public var daemonReachable: Bool = false
     public var helperFallbackMode: LockdownModeState?
@@ -78,8 +82,10 @@ public final class VelumStore {
             }
         }
     }
-    /// Window and tray visibility flags driving adaptive zero-waste background polling (`V008`).
+    /// Window and tray visibility flags driving adaptive zero-waste background polling (`V008`,
+    /// `V011`).
     public var isMainWindowVisible: Bool = false
+    public var isDashboardWindowVisible: Bool = false
     public var isTrayMenuOpen: Bool = false
     public var activeDashboardSection: DashboardSection = .console
 
@@ -210,53 +216,70 @@ public final class VelumStore {
             while !Task.isCancelled {
                 guard let self else { return }
                 let windowOpen = self.isMainWindowVisible
+                let dashboardOpen = self.isDashboardWindowVisible
                 let menuOpen = self.isTrayMenuOpen
                 let section = self.activeDashboardSection
 
                 if tick == 0 {
                     await self.refreshOverview()
+                    await self.refreshDaemonSettings()
                     await self.refreshPolicies()
                     await self.pollConnectionsSilently()
                     await self.pollModulesSilently()
                     await self.refreshProfiles()
                     await self.refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
-                } else if !windowOpen && !menuOpen {
+                } else if !windowOpen && !dashboardOpen && !menuOpen {
                     // Headless menu-bar residency: poll `get_overview` only (every 1s when live
                     // speed is shown in the tray, or every 5s as a lightweight lockdown heartbeat).
                     let showSpeed = VelumPreferences.shared.showSpeedInMenuBar
                     if showSpeed || !self.daemonReachable || tick % 5 == 0 {
                         await self.refreshOverview()
                     }
-                } else if windowOpen {
+                } else if windowOpen || dashboardOpen {
                     await self.refreshOverview()
-                    switch section {
-                    case .console:
+                    var polledConnections = false
+                    if dashboardOpen {
                         await self.pollConnectionsSilently()
-                        if tick % 2 == 0 {
-                            await self.refreshPolicies()
-                        }
-                    case .policies:
-                        if tick % 2 == 0 {
-                            await self.refreshPolicies()
-                        }
-                    case .requests, .processes:
-                        await self.pollConnectionsSilently()
-                    case .rules:
-                        if tick % 2 == 0 {
-                            await self.refreshRuleStats(reset: false)
-                        }
-                    case .profilesAndModules:
-                        if tick % 5 == 0 {
-                            await self.pollModulesSilently()
-                        }
-                    case .dnsAndLogs:
-                        await self.refreshLogs(reset: false)
-                        if self.pcapStatus?.active == true && tick % 2 == 0 {
-                            await self.refreshPcapStatus()
-                        }
-                    case .settings:
-                        if tick % 5 == 0 {
-                            await self.refreshEnginePerformance()
+                        polledConnections = true
+                    }
+                    if windowOpen {
+                        switch section {
+                        case .activity:
+                            if !polledConnections {
+                                await self.pollConnectionsSilently()
+                            }
+                            if tick % 2 == 0 {
+                                await self.refreshPolicies()
+                            }
+                        case .policies:
+                            if tick % 2 == 0 {
+                                await self.refreshPolicies()
+                            }
+                        case .requests, .traffic:
+                            if !polledConnections {
+                                await self.pollConnectionsSilently()
+                            }
+                        case .rules:
+                            if tick % 2 == 0 {
+                                await self.refreshRuleStats(reset: false)
+                            }
+                        case .profiles:
+                            if tick % 5 == 0 {
+                                await self.refreshDetachedConfigs()
+                            }
+                        case .modulesAndHosts:
+                            if tick % 5 == 0 {
+                                await self.pollModulesSilently()
+                            }
+                        case .diagnostics:
+                            await self.refreshLogs(reset: false)
+                            if self.pcapStatus?.active == true && tick % 2 == 0 {
+                                await self.refreshPcapStatus()
+                            }
+                        case .settings:
+                            if tick % 5 == 0 {
+                                await self.refreshEnginePerformance()
+                            }
                         }
                     }
                 }
@@ -272,6 +295,19 @@ public final class VelumStore {
         await refreshOverview()
         await pollConnectionsSilently()
         await refreshPolicies()
+    }
+
+    /// Returns `true` when no recent connection baseline exists (> 2s old), allowing the tray menu
+    /// to trigger a fast 250ms delta poll so live Top Clients speeds appear immediately (`V011`).
+    public var needsRapidFlowRateBaseline: Bool {
+        guard let prev = previousFlowSampleInstant else { return true }
+        return prev.duration(to: ContinuousClock.now) > .seconds(2)
+    }
+
+    /// Triggers a silent connection snapshot poll to compute a fresh per-process rate delta for the
+    /// expanded tray menu (`V011`).
+    public func pollConnectionsForTrayDelta() async {
+        await pollConnectionsSilently()
     }
 
     public func stopPolling() {
@@ -941,6 +977,92 @@ public final class VelumStore {
         await refreshOverview()
     }
 
+    /// Replaces argument overrides for an installed `.sgmodule` overlay and refreshes the compiled
+    /// profile (`V010`).
+    @discardableResult
+    public func setModuleArguments(id: String, arguments: [String: String]) async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(
+                .setModuleArguments(id: id, arguments: arguments)
+            )
+            switch response {
+            case let .modules(list):
+                modules = list
+                lastError = nil
+                await refreshCompiledProfile()
+                await refreshPolicies()
+                await refreshOverview()
+                return true
+            case let .error(code, message):
+                lastError = "Failed to update module arguments (\(code.rawValue)): \(message)"
+                return false
+            default:
+                lastError = "Unexpected response to set_module_arguments"
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Loads raw `.sgmodule` source text for an installed module by id (`V011`).
+    public func loadModuleContent(id: String) async -> String? {
+        do {
+            let response = try await controlTransport.send(.getModuleContent(id: id))
+            switch response {
+            case let .moduleContent(_, content):
+                lastError = nil
+                return content
+            case let .error(code, message):
+                lastError = "Load module \(id) failed (\(code.rawValue)): \(message)"
+                return nil
+            default:
+                return nil
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Persists edited `.sgmodule` source text for an installed module and reloads the compiled
+    /// runtime overlay (`V011`).
+    @discardableResult
+    public func saveModuleContent(id: String, content: String) async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(
+                .saveModuleContent(id: id, content: content)
+            )
+            switch response {
+            case let .moduleInstalled(updated):
+                if let idx = modules.firstIndex(where: { $0.id == updated.id }) {
+                    modules[idx] = updated
+                } else {
+                    modules.append(updated)
+                }
+                lastError = nil
+                await refreshModules()
+                await refreshCompiledProfile()
+                await refreshOverview()
+                return true
+            case let .error(code, message):
+                lastError = "Save module \(id) failed (\(code.rawValue)): \(message)"
+                return false
+            default:
+                lastError = "Unexpected response to save_module_content"
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
     // MARK: - Rule Hit Counters, Ephemeral Temp Rules, & Fake-IP Diagnostics
 
     public func refreshRuleStats(reset: Bool = false) async {
@@ -1296,12 +1418,20 @@ public final class VelumStore {
         await refreshTelegramLinks(regenerateSecret: true, coverDomain: domain)
     }
 
-    public func previewSurgeImport(surgeConf: String, bautaTomls: [String: String]) async {
+    public func previewSurgeImport(
+        surgeConf: String,
+        bautaTomls: [String: String],
+        detachedFiles: [String: String] = [:]
+    ) async {
         isBusy = true
         defer { isBusy = false }
         do {
             let response = try await controlTransport.send(
-                .previewSurgeImport(surgeConf: surgeConf, bautaTomls: bautaTomls)
+                .previewSurgeImport(
+                    surgeConf: surgeConf,
+                    bautaTomls: bautaTomls,
+                    detachedFiles: detachedFiles
+                )
             )
             switch response {
             case let .surgeImportPreview(preview):
@@ -1321,7 +1451,8 @@ public final class VelumStore {
     public func applySurgeImport(
         profileName: String,
         surgeConf: String,
-        bautaTomls: [String: String]
+        bautaTomls: [String: String],
+        detachedFiles: [String: String] = [:]
     ) async -> ImportReport? {
         isBusy = true
         defer { isBusy = false }
@@ -1330,13 +1461,15 @@ public final class VelumStore {
                 .applySurgeImport(
                     profileName: profileName,
                     surgeConf: surgeConf,
-                    bautaTomls: bautaTomls
+                    bautaTomls: bautaTomls,
+                    detachedFiles: detachedFiles
                 )
             )
             switch response {
             case let .surgeImportApplied(_, report):
                 lastError = nil
                 await refreshProfiles()
+                await refreshDetachedConfigs()
                 return report
             case let .error(code, message):
                 lastError = "Import failed (\(code.rawValue)): \(message)"
@@ -1350,7 +1483,151 @@ public final class VelumStore {
         }
     }
 
-    // MARK: - External Resources
+    // MARK: - Profile Sanitize, Detached .dconf Files & System Doctor (V011)
+
+    public func refreshDoctor() async {
+        do {
+            let response = try await controlTransport.send(.doctor)
+            switch response {
+            case let .doctor(report):
+                doctorReport = report
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Doctor failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func sanitizeProfile(name: String? = nil) async -> SanitizeSummary? {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(.sanitizeProfile(name: name))
+            switch response {
+            case let .profileSanitized(_, summary):
+                lastError = nil
+                await refreshCompiledProfile()
+                await refreshRawProfile(force: true)
+                await refreshProfiles()
+                await refreshPolicies()
+                await refreshDetachedConfigs()
+                return summary
+            case let .error(code, message):
+                lastError = "Sanitize failed (\(code.rawValue)): \(message)"
+                return nil
+            default:
+                return nil
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func refreshDetachedConfigs() async {
+        do {
+            let response = try await controlTransport.send(.listDetachedConfigs)
+            switch response {
+            case let .detachedConfigs(items):
+                detachedConfigs = items
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Detached configs failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func loadDetachedConfig(filename: String) async -> String? {
+        do {
+            let response = try await controlTransport.send(.getDetachedConfig(filename: filename))
+            switch response {
+            case let .detachedConfig(_, content):
+                lastError = nil
+                return content
+            case let .error(code, message):
+                lastError = "Read \(filename) failed (\(code.rawValue)): \(message)"
+                return nil
+            default:
+                return nil
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func saveDetachedConfig(filename: String, content: String) async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(
+                .saveDetachedConfig(filename: filename, content: content)
+            )
+            switch response {
+            case let .compiledProfile(view):
+                compiledProfile = view
+                lastError = nil
+                await refreshDetachedConfigs()
+                await refreshPolicies()
+                return true
+            case .ok:
+                lastError = nil
+                await refreshCompiledProfile()
+                await refreshDetachedConfigs()
+                await refreshPolicies()
+                return true
+            case let .error(code, message):
+                lastError = "Save \(filename) failed (\(code.rawValue)): \(message)"
+                return false
+            default:
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func deleteDetachedConfig(filename: String) async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(
+                .deleteDetachedConfig(filename: filename)
+            )
+            switch response {
+            case let .detachedConfigs(items):
+                detachedConfigs = items
+                lastError = nil
+                return true
+            case .ok:
+                lastError = nil
+                await refreshDetachedConfigs()
+                return true
+            case let .error(code, message):
+                lastError = "Delete \(filename) failed (\(code.rawValue)): \(message)"
+                return false
+            default:
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    // MARK: - External Resources & Remote Module Refresh
 
     public func refreshExternalResources(name: String? = nil, fetchRemote: Bool = true) async {
         do {
@@ -1362,6 +1639,11 @@ public final class VelumStore {
             case let .externalResources(items):
                 externalResources = items
                 lastError = nil
+                if fetchRemote {
+                    await refreshModules()
+                    await refreshPolicies()
+                    await refreshCompiledProfile()
+                }
             case let .error(code, message):
                 lastError = "External resources error (\(code.rawValue)): \(message)"
             default:
@@ -1369,6 +1651,35 @@ public final class VelumStore {
             }
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    /// Refreshes one remote HTTP(S) `.sgmodule` (when `id` is provided) or all remote modules
+    /// (when `id` is `nil`) via the daemon's conditional ETag fetcher and reloads `store.modules`
+    /// (`V011`).
+    @discardableResult
+    public func refreshRemoteModules(id: String? = nil) async -> Bool {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let response = try await controlTransport.send(.refreshExternalResources(name: id))
+            switch response {
+            case let .externalResources(items):
+                externalResources = items
+                lastError = nil
+                await refreshModules()
+                await refreshCompiledProfile()
+                await refreshPolicies()
+                return true
+            case let .error(code, message):
+                lastError = "Module refresh failed (\(code.rawValue)): \(message)"
+                return false
+            default:
+                return false
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return false
         }
     }
 
@@ -1609,9 +1920,7 @@ public final class VelumStore {
             connections = rows
             pausedConnectionsBuffer = nil
             if let selectedFlowId, !rows.contains(where: { $0.flowId == selectedFlowId }) {
-                self.selectedFlowId = forceApplyToTable ? rows.first?.flowId : nil
-            } else if forceApplyToTable && selectedFlowId == nil {
-                self.selectedFlowId = rows.first?.flowId
+                self.selectedFlowId = nil
             }
         }
     }
@@ -1840,6 +2149,46 @@ public final class VelumStore {
             if isDisconnectError(error) {
                 daemonReachable = false
             }
+        }
+    }
+
+    // MARK: - V010 Persistent Traffic Statistics
+
+    public func refreshTrafficStats(period: TrafficStatPeriod? = nil) async {
+        let targetPeriod = period ?? selectedTrafficPeriod
+        selectedTrafficPeriod = targetPeriod
+        do {
+            let response = try await controlTransport.send(.getTrafficStats(period: targetPeriod))
+            switch response {
+            case let .trafficStats(report):
+                trafficStats = report
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Failed to load traffic statistics (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+        }
+    }
+
+    public func resetTrafficStats() async {
+        do {
+            let response = try await controlTransport.send(.resetTrafficStats)
+            switch response {
+            case let .trafficStats(report):
+                trafficStats = report
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Failed to reset traffic statistics (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
         }
     }
 }

@@ -98,10 +98,72 @@ pub const IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES: &[&str] = &[
     "192.0.0.0/2",
 ];
 
-/// Four `+1-bit` `utun` IPv6 `/2` shadow prefixes partitioning `::/0` when both `ipv6-vif = true`
-/// and `vif-lockdown = true`, outranking `::/1` and `8000::/1` `lo0` `RTF_REJECT` backstops while
-/// `utun` is up (V007).
-pub const IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES: &[&str] = &["::/2", "4000::/2", "8000::/2", "c000::/2"];
+/// Seventeen disjoint routable-only IPv6 prefixes partitioning `::/0` while strictly excluding
+/// `::/10` (`::`, `::1`, `::ffff:0:0/96`), `fe80::/10` (RFC 4291 Link-Local, including Apple T2
+/// `iBridge` `en5` `fe80::aede:48ff:fe00:0/104` and physical NIC NDP), and `ff00::/8` (RFC 4291
+/// Multicast, including Neighbor Solicitation `ff02::1:ff00:0/104`). Leaving `fe80::/10` and
+/// `ff00::/8` uncovered in XNU's unscoped radix tree prevents `rtrequest_common_locked` NDP
+/// neighbor-cloning collisions and `ENETUNREACH` on `remoted` T2 heartbeats (`V007`).
+pub const IPV6_ROUTABLE_LO0_REJECT_ROUTES: &[&str] = &[
+    "40::/10",
+    "80::/9",
+    "100::/8",
+    "200::/7",
+    "400::/6",
+    "800::/5",
+    "1000::/4",
+    "2000::/3",
+    "4000::/2",
+    "8000::/2",
+    "c000::/3",
+    "e000::/4",
+    "f000::/5",
+    "f800::/6",
+    "fc00::/7",
+    "fe00::/9",
+    "fec0::/10",
+];
+
+/// Thirty-four `+1-bit` `utun` IPv6 shadow prefixes splitting every entry of
+/// [`IPV6_ROUTABLE_LO0_REJECT_ROUTES`] into exact halves when `ipv6-vif = true` and
+/// `vif-lockdown = true`, outranking `lo0` `RTF_REJECT` while `utun` is up without ever touching
+/// `::/10`, `fe80::/10`, or `ff00::/8` (`V007`).
+pub const IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES: &[&str] = &[
+    "40::/11",
+    "60::/11",
+    "80::/10",
+    "c0::/10",
+    "100::/9",
+    "180::/9",
+    "200::/8",
+    "300::/8",
+    "400::/7",
+    "600::/7",
+    "800::/6",
+    "c00::/6",
+    "1000::/5",
+    "1800::/5",
+    "2000::/4",
+    "3000::/4",
+    "4000::/3",
+    "6000::/3",
+    "8000::/3",
+    "a000::/3",
+    "c000::/4",
+    "d000::/4",
+    "e000::/5",
+    "e800::/5",
+    "f000::/6",
+    "f400::/6",
+    "f800::/7",
+    "fa00::/7",
+    "fc00::/8",
+    "fd00::/8",
+    "fe00::/10",
+    "fe40::/10",
+    "fec0::/11",
+    "fee0::/11",
+];
 
 /// Validated routing plan installed onto `utun` and `lo0` (V001).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,15 +352,16 @@ pub fn build_planned_routes(
 
     if plan.ipv6_vif && plan.vif_lockdown {
         for &shadow6 in IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES {
+            let bypass_ula = !plan.include_local_networks
+                && LOCAL_IPV6_BYPASS_CIDRS
+                    .iter()
+                    .any(|byp| v6_cidr_contains(byp, shadow6));
+            let bypass_excl = plan
+                .excluded_v6
+                .iter()
+                .any(|excl| v6_cidr_contains(excl, shadow6));
             let target = match physical_interface {
-                Some(phys_if)
-                    if plan
-                        .excluded_v6
-                        .iter()
-                        .any(|excl| v6_cidr_contains(excl, shadow6)) =>
-                {
-                    phys_if
-                }
+                Some(phys_if) if bypass_ula || bypass_excl => phys_if,
                 _ => utun,
             };
             routes.push(PlannedRoute {
@@ -308,7 +371,13 @@ pub fn build_planned_routes(
                 reject: false,
             });
         }
-        for cidr in ["::/1", "8000::/1"] {
+        for &cidr in IPV6_ROUTABLE_LO0_REJECT_ROUTES {
+            if !plan.include_local_networks
+                && physical_interface.is_some()
+                && LOCAL_IPV6_BYPASS_CIDRS.contains(&cidr)
+            {
+                continue;
+            }
             routes.push(PlannedRoute {
                 is_ipv6: true,
                 cidr: cidr.to_owned(),
@@ -317,7 +386,14 @@ pub fn build_planned_routes(
             });
         }
     } else {
-        for cidr in ["::/1", "8000::/1"] {
+        for &cidr in IPV6_ROUTABLE_LO0_REJECT_ROUTES {
+            if plan.ipv6_vif
+                && !plan.include_local_networks
+                && physical_interface.is_some()
+                && LOCAL_IPV6_BYPASS_CIDRS.contains(&cidr)
+            {
+                continue;
+            }
             routes.push(PlannedRoute {
                 is_ipv6: true,
                 cidr: cidr.to_owned(),
@@ -891,6 +967,13 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
                     None,
                 );
             }
+            for &cidr in IPV6_ROUTABLE_LO0_REJECT_ROUTES {
+                let _ = run_checked(
+                    "/sbin/route",
+                    &["-n", "delete", "-inet6", "-net", cidr],
+                    None,
+                );
+            }
             for &(is_ipv6, cidr) in SPLIT_DEFAULT_ROUTES {
                 let family = if is_ipv6 { "-inet6" } else { "-inet" };
                 let args = ["-n", "delete", family, "-net", cidr];
@@ -1256,7 +1339,8 @@ fn is_velum_owned_global_route(entry: &PlannedRoute) -> bool {
         IPV4_LOCKDOWN_LO0_REJECT_ROUTES.contains(&entry.cidr.as_str())
             || IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES.contains(&entry.cidr.as_str())
     } else {
-        IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES.contains(&entry.cidr.as_str())
+        IPV6_ROUTABLE_LO0_REJECT_ROUTES.contains(&entry.cidr.as_str())
+            || IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES.contains(&entry.cidr.as_str())
     }
 }
 

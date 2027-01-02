@@ -3,6 +3,24 @@ import Foundation
 import SwiftUI
 #endif
 
+// MARK: - 0. Apple HIG Spatial Grid & Menu Geometry Tokens (V011)
+
+/// Canonical macOS Apple HIG 4-pt spatial grid, continuous corner radii, and status bar menu
+/// geometry tokens shared across `SharedUI` and `VelumMac` (`V011`).
+public enum VelumHIG {
+    public static let spacingXS: CGFloat = 4
+    public static let spacingSM: CGFloat = 8
+    public static let spacingMD: CGFloat = 12
+    public static let spacingLG: CGFloat = 16
+    public static let spacingXL: CGFloat = 20
+    public static let controlRadius: CGFloat = 6
+    public static let wellRadius: CGFloat = 8
+    public static let cardRadius: CGFloat = 10
+    public static let menuWidth: CGFloat = 284
+    public static let menuRowHeight: CGFloat = 22
+    public static let menuLeftAxis: CGFloat = 24
+}
+
 // MARK: - 1. Two-Domain Latency Classifier & Solid Pill Palette (V008)
 
 /// Pure latency classifier distinguishing overlay proxy HTTP benchmarks (`< 200 / 500 ms` default)
@@ -423,6 +441,8 @@ public enum VelumPlatformBridge {
         ((VelumStore, VelumNavigationState, [CompiledRuleTableRow]) -> AnyView)?
     public static var logsTableBuilder: ((VelumStore, [LogEntry]) -> AnyView)?
     public static var rawConfEditorBuilder: ((VelumStore, VelumNavigationState) -> AnyView)?
+    public static var detachedConfEditorBuilder:
+        ((Binding<String>, @escaping @MainActor () -> Void) -> AnyView)?
     public static var launchAtLoginStatus: (() -> VelumLaunchAtLoginStatus)?
     public static var setLaunchAtLogin: ((Bool) throws -> VelumLaunchAtLoginStatus)?
     public static var openLoginItemsSettings: (() -> Void)?
@@ -483,6 +503,8 @@ public struct VelumLatencyPillView: View {
         {
             Text(text)
                 .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(Color.white)
                 .padding(.horizontal, 6)
                 .frame(height: 16)
@@ -493,39 +515,65 @@ public struct VelumLatencyPillView: View {
         } else if let untestedPlaceholder {
             Text(untestedPlaceholder)
                 .font(.system(size: 11).monospacedDigit())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(.tertiary)
         }
     }
 }
 
-/// Elevated tonal pane with crisp `1px` hairline border and subtle Dark-mode top specular edge.
+/// Window canvas background providing crisp surface contrast beneath elevated `.velumPane`
+/// cards in both Light (`#F4F5F8`) and Dark (`#17181C`) appearances (`V011`).
+public struct VelumCanvasBackgroundModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init() {}
+
+    public func body(content: Content) -> some View {
+        let canvas = colorScheme == .dark
+            ? Color(.sRGB, red: 0.090, green: 0.094, blue: 0.110, opacity: 1.0)
+            : Color(.sRGB, red: 0.957, green: 0.961, blue: 0.973, opacity: 1.0)
+        return content.background(canvas)
+    }
+}
+
+/// Elevated card surface using pure `#FFFFFF` with subtle elevation shadow in Light Mode and
+/// `#212329` with crisp hairline border in Dark Mode (`V011`).
 public struct VelumPaneModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     public let cornerRadius: CGFloat
     public let padding: CGFloat
 
-    public init(cornerRadius: CGFloat = 9, padding: CGFloat = 12) {
+    public init(cornerRadius: CGFloat = 10, padding: CGFloat = 14) {
         self.cornerRadius = cornerRadius
         self.padding = padding
     }
 
     public func body(content: Content) -> some View {
-        let fillOpacity = colorScheme == .dark ? 0.048 : 0.028
-        let borderOpacity = colorScheme == .dark ? 0.11 : 0.085
+        let fillColor = colorScheme == .dark
+            ? Color(.sRGB, red: 0.129, green: 0.137, blue: 0.161, opacity: 1.0)
+            : Color.white
+        let borderColor = colorScheme == .dark
+            ? Color.white.opacity(0.085)
+            : Color.black.opacity(0.07)
+        let shadowColor = colorScheme == .dark
+            ? Color.clear
+            : Color.black.opacity(0.035)
         return content
             .padding(padding)
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color.primary.opacity(fillOpacity))
+                    .fill(fillColor)
+                    .shadow(color: shadowColor, radius: 2.5, x: 0, y: 1)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(borderOpacity), lineWidth: 0.75)
+                    .strokeBorder(borderColor, lineWidth: 0.6)
             )
     }
 }
 
-/// Recessed inset well surface for waveform canvases, code snippets, and KPI strips (`V008`).
+/// Recessed inset surface reserved strictly for code blocks and previews inside sheets (`V011`).
 public struct VelumWellModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     public let cornerRadius: CGFloat
@@ -537,23 +585,31 @@ public struct VelumWellModifier: ViewModifier {
     }
 
     public func body(content: Content) -> some View {
-        let fillOpacity = colorScheme == .dark ? 0.22 : 0.042
-        let borderOpacity = colorScheme == .dark ? 0.10 : 0.07
+        let fillColor = colorScheme == .dark
+            ? Color.black.opacity(0.24)
+            : Color(.sRGB, red: 0.965, green: 0.969, blue: 0.980, opacity: 1.0)
+        let borderColor = colorScheme == .dark
+            ? Color.white.opacity(0.07)
+            : Color.black.opacity(0.06)
         return content
             .padding(padding)
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color.black.opacity(fillOpacity))
+                    .fill(fillColor)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(borderOpacity), lineWidth: 0.75)
+                    .strokeBorder(borderColor, lineWidth: 0.6)
             )
     }
 }
 
 extension View {
-    public func velumPane(cornerRadius: CGFloat = 9, padding: CGFloat = 12) -> some View {
+    public func velumCanvasBackground() -> some View {
+        modifier(VelumCanvasBackgroundModifier())
+    }
+
+    public func velumPane(cornerRadius: CGFloat = 10, padding: CGFloat = 14) -> some View {
         modifier(VelumPaneModifier(cornerRadius: cornerRadius, padding: padding))
     }
 
@@ -572,7 +628,7 @@ extension View {
     }
 }
 
-/// Uppercase eyebrow label used for dense section headers across `Velum.app`.
+/// Clean sentence-case `13 pt` semibold card header replacing all-caps eyebrows (`V011`).
 public struct VelumSectionEyebrow: View {
     public let title: String
 
@@ -581,10 +637,237 @@ public struct VelumSectionEyebrow: View {
     }
 
     public var body: some View {
-        Text(title.uppercased())
-            .font(.system(size: 10, weight: .semibold))
-            .tracking(0.5)
-            .foregroundStyle(.secondary)
+        Text(title)
+            .font(.system(size: 13, weight: .semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(.primary)
+    }
+}
+
+/// Prominent accent pill button wrapped in `.buttonStyle(.plain)` so macOS `.unifiedCompact`
+/// `NSToolbar` preserves both icon, title, and solid accent fill instead of collapsing to a faint
+/// icon-only glyph (`V011`).
+public struct VelumToolbarPrimaryButton: View {
+    public let title: String
+    public let systemImage: String?
+    public let helpText: String?
+    public let isDisabled: Bool
+    public let action: () -> Void
+
+    public init(
+        title: String,
+        systemImage: String? = nil,
+        helpText: String? = nil,
+        isDisabled: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.helpText = helpText
+        self.isDisabled = isDisabled
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: VelumHIG.controlRadius, style: .continuous)
+                    .fill(Color.accentColor)
+            )
+            .contentShape(
+                RoundedRectangle(cornerRadius: VelumHIG.controlRadius, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.45 : 1.0)
+        .accessibilityLabel(title)
+        #if !os(tvOS)
+        .help(helpText ?? title)
+        #endif
+    }
+}
+
+/// Subtle bordered pill button wrapped in `.buttonStyle(.plain)` so macOS `.unifiedCompact`
+/// `NSToolbar` preserves icon, title, and crisp contrast beside `VelumToolbarPrimaryButton`
+/// (`V011`).
+public struct VelumToolbarSecondaryButton: View {
+    public let title: String
+    public let systemImage: String?
+    public let helpText: String?
+    public let isDestructive: Bool
+    public let isDisabled: Bool
+    public let action: () -> Void
+
+    public init(
+        title: String,
+        systemImage: String? = nil,
+        helpText: String? = nil,
+        isDestructive: Bool = false,
+        isDisabled: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.helpText = helpText
+        self.isDestructive = isDestructive
+        self.isDisabled = isDisabled
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 11, weight: .medium))
+                }
+                Text(title)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isDestructive ? Color.red : Color.primary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: VelumHIG.controlRadius, style: .continuous)
+                    .fill(Color.primary.opacity(0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: VelumHIG.controlRadius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+            )
+            .contentShape(
+                RoundedRectangle(cornerRadius: VelumHIG.controlRadius, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.45 : 1.0)
+        .accessibilityLabel(title)
+        #if !os(tvOS)
+        .help(helpText ?? title)
+        #endif
+    }
+}
+
+/// Canonical Apple HIG search and filter field pairing a leading `magnifyingglass` glyph, single-
+/// line input with optional `Cmd+F` `@FocusState` binding, and a trailing one-click clear button
+/// when non-empty (`V011`).
+public struct VelumSearchField: View {
+    public let prompt: String
+    @Binding public var text: String
+    public let width: CGFloat?
+    public let isFocused: FocusState<Bool>.Binding?
+    public let onSubmit: (() -> Void)?
+    public let onClear: (() -> Void)?
+
+    public init(
+        prompt: String,
+        text: Binding<String>,
+        width: CGFloat? = 168,
+        isFocused: FocusState<Bool>.Binding? = nil,
+        onSubmit: (() -> Void)? = nil,
+        onClear: (() -> Void)? = nil
+    ) {
+        self.prompt = prompt
+        self._text = text
+        self.width = width
+        self.isFocused = isFocused
+        self.onSubmit = onSubmit
+        self.onClear = onClear
+    }
+
+    public var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            inputField
+
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    onClear?()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear filter")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4.5)
+        .background(
+            RoundedRectangle(cornerRadius: VelumHIG.controlRadius, style: .continuous)
+                .fill(Color.primary.opacity(0.055))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: VelumHIG.controlRadius, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8)
+        )
+        .frame(width: width)
+    }
+
+    @ViewBuilder
+    private var inputField: some View {
+        let base = TextField(prompt, text: $text)
+            .font(.system(size: 12))
+            .lineLimit(1)
+            .onSubmit {
+                onSubmit?()
+            }
+        #if !os(tvOS)
+        let styled = base.textFieldStyle(.plain)
+        #else
+        let styled = base
+        #endif
+
+        if let isFocused {
+            #if os(macOS)
+            styled
+                .focused(isFocused)
+                .onExitCommand {
+                    if !text.isEmpty {
+                        text = ""
+                        onClear?()
+                    }
+                    isFocused.wrappedValue = false
+                }
+            #else
+            styled.focused(isFocused)
+            #endif
+        } else {
+            #if os(macOS)
+            styled
+                .onExitCommand {
+                    if !text.isEmpty {
+                        text = ""
+                        onClear?()
+                    }
+                }
+            #else
+            styled
+            #endif
+        }
     }
 }
 

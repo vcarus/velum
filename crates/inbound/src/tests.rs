@@ -2913,3 +2913,88 @@ async fn flow_tracker_records_dst_ip_dns_ms_first_byte_ms_and_table_counts() {
     assert_eq!(closed[0].dns_resolve_ms, Some(17));
     assert!(closed[0].first_byte_ms.is_some());
 }
+
+#[test]
+fn flow_traffic_sink_active_flushes_and_close_have_zero_double_counting() {
+    struct RecordingSink {
+        batches: std::sync::Mutex<Vec<crate::FlowTrafficDelta>>,
+    }
+
+    impl crate::FlowTrafficSink for RecordingSink {
+        fn record_deltas(&self, deltas: &[crate::FlowTrafficDelta]) {
+            self.batches
+                .lock()
+                .expect("sink lock")
+                .extend_from_slice(deltas);
+        }
+    }
+
+    let tracker = Arc::new(FlowTracker::new());
+    let sink = Arc::new(RecordingSink {
+        batches: std::sync::Mutex::new(Vec::new()),
+    });
+    tracker.set_traffic_sink(Some(sink.clone()));
+
+    let (handle, _cancel_rx) = tracker.register_flow(FlowInit {
+        protocol: TransportProtocol::Tcp,
+        inbound: InboundSource::Http,
+        src_addr: None,
+        process_pid: Some(4242),
+        process_name: Some(Arc::from("curl")),
+        process_path: Some(Arc::from("/usr/bin/curl")),
+        target: TargetAddr::from_domain("stats.example.com", 443),
+        domain_source: Some(DomainSource::ProxyLiteral),
+        rule_action: "SMART".to_owned(),
+        rule_summary: Arc::from("FINAL,SMART"),
+        rule_index: 0,
+        rule_line: 1,
+        rule_set_name: None,
+        rule_set_line: None,
+        eval_micros: 12,
+        outbound_chain: vec!["SMART".to_owned(), "EdgeHK".to_owned()],
+        handshake_ms: Some(15),
+        is_direct: false,
+    });
+
+    // First active transfer + flush.
+    handle.add_tx(100);
+    handle.add_rx(250);
+    tracker.flush_active_traffic();
+    // Second flush with no new traffic must emit nothing.
+    tracker.flush_active_traffic();
+
+    // Additional traffic before close.
+    handle.add_tx(40);
+    handle.add_rx(60);
+    tracker.flush_active_traffic();
+
+    // Final traffic right before drop.
+    handle.add_tx(10);
+    handle.add_rx(15);
+    drop(handle);
+
+    let recorded = sink.batches.lock().expect("sink lock").clone();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].tx_bytes, 100);
+    assert_eq!(recorded[0].rx_bytes, 250);
+    assert_eq!(recorded[0].requests, 0);
+    assert_eq!(recorded[1].tx_bytes, 40);
+    assert_eq!(recorded[1].rx_bytes, 60);
+    assert_eq!(recorded[1].requests, 0);
+    assert_eq!(recorded[2].tx_bytes, 10);
+    assert_eq!(recorded[2].rx_bytes, 15);
+    assert_eq!(recorded[2].requests, 1);
+
+    let sum_tx: u64 = recorded.iter().map(|d| d.tx_bytes).sum();
+    let sum_rx: u64 = recorded.iter().map(|d| d.rx_bytes).sum();
+    let sum_req: u64 = recorded.iter().map(|d| d.requests).sum();
+    assert_eq!(sum_tx, 150);
+    assert_eq!(sum_rx, 325);
+    assert_eq!(sum_req, 1);
+    assert_eq!(recorded[2].target_host, "stats.example.com");
+    assert_eq!(recorded[2].leaf_policy, "EdgeHK");
+    assert_eq!(recorded[2].rule_action, "SMART");
+    assert_eq!(recorded[2].process_name.as_deref(), Some("curl"));
+    assert_eq!(recorded[2].process_path.as_deref(), Some("/usr/bin/curl"));
+    assert!(!recorded[2].is_direct);
+}

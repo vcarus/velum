@@ -75,9 +75,9 @@ The `swift/` package separates multiplatform SwiftUI state and views from macOS 
 
 | Swift target | Platform | Role |
 |---|---|---|
-| `SharedUI` | macOS 15+, iOS 18+, tvOS 18+ | Shared control RPC and emergency helper-admin IPC clients, adaptive `VelumStore` rate and polling engine, two-domain `VelumLatencyClassifier`, Fritsch-Carlson monotone Hermite waveform canvas, unified CST sheets, flattened dashboard views (`Console`, `Policies`, `Requests`, `Processes`, `Rules`, `Profiles & Modules`, `DNS & Logs`, `Settings`), share-link parser, and iOS/tvOS adaptive views. |
-| `VelumMac` | macOS 15+ | Fixed-width archway status bar (`NSStatusItem` + 1 Hz live-refreshing interactive `NSMenu` with corner mode badge, solid latency pills, and `NSWorkspace` process icons), `NSTableView` data tables, `NSTextView` `.conf` code editor, `Cmd+K` command palette, and unified compact `NavigationSplitView` desktop shell. |
-| `VelumApp` | macOS 15+ | macOS application executable wiring `VelumAppDelegate`, dynamic Dock activation policy, and the `VelumMac` Dashboard window scene. |
+| `SharedUI` | macOS 15+, iOS 18+, tvOS 18+ | Shared control RPC and emergency helper-admin IPC clients, adaptive `VelumStore` rate and polling engine, two-domain `VelumLatencyClassifier`, Fritsch-Carlson monotone Hermite waveform canvas, elevated Light/Dark `.velumCard` design system, progressive-disclosure CST editors and Surge Import Wizard, categorized dashboard views (`Activity`, `Requests`, `Traffic`, `Policies`, `Rules`, `Profiles`, `Modules & Hosts`, `Diagnostics`), auto-applying `Settings` tabs, share-link parser, and iOS/tvOS adaptive views. |
+| `VelumMac` | macOS 15+ | Fixed-width archway status bar (`NSStatusItem` + 1 Hz live-refreshing Surge-symmetric `NSMenu` with corner mode badge, SF Symbol checkmarks, separated `Profile` submenu, solid latency pills, and `NSWorkspace` process icons), `NSTableView` data tables, `NSTextView` `.conf`/`.dconf` code editor, `Cmd+K` command palette, and categorized 3-group `NavigationSplitView` desktop shell. |
+| `VelumApp` | macOS 15+ | macOS application executable wiring `VelumAppDelegate`, dynamic Dock activation policy, the main `VelumMac` window scene, and the dedicated native `Settings` (`Cmd+,`) window scene. |
 | `VelumPacketTunnel` | macOS 15+, iOS 18+, tvOS 18+ | Reserved Milestone 4 `NEPacketTunnelProvider` network settings builder and extension scaffold. |
 
 ## Formal verification and interoperability
@@ -85,7 +85,7 @@ The `swift/` package separates multiplatform SwiftUI state and views from macOS 
 Velum verifies critical safety and state-machine invariants across two formal tiers plus live cross-stack wire interoperability in CI:
 
 - **Exhaustive BFS state-machine checkers**: workspace unit tests exhaustively explore reachable state graphs for `HelperLockdownMachine` (proving no unexpected engine crash or reboot can drop fail-closed lockdown into fail-open egress), `VirtualTcp` transitions, and two-phase DNS/rule-evaluation leak boundaries.
-- **Kani `0.69.0` bounded model checking**: `.github/workflows/kani.yml` runs `23` `#[kani::proof]` harnesses across workspace crates verifying buffer headroom/tailroom bounds, parser and packet-framing slice safety, `PF_ROUTE` header bounds, dual-clock DoQ sleep thresholds, and TCP/UDP protocol invariants without relying on probabilistic sampling.
+- **Kani `0.69.0` bounded model checking**: `.github/workflows/kani.yml` runs `24` `#[kani::proof]` harnesses across workspace crates verifying buffer headroom/tailroom bounds, parser and packet-framing slice safety, RFC 5780 STUN attribute parsing, `PF_ROUTE` header bounds, dual-clock DoQ sleep thresholds, and TCP/UDP protocol invariants without relying on probabilistic sampling.
 - **Cross-stack wire interop**: `.github/workflows/ci.yml` executes live loopback interop suites exercising `velumd` against the official Rust `shadowsocks-service` server (`velum-interop-ssserver`), pinned Go `sing-box`, and the Go `gotd/td` Telegram MTProto client.
 
 ## Further reading

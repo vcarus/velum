@@ -10,8 +10,8 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::warn;
-use velum_config_surge::{SgModuleOverlayReport, parse_sgmodule_meta};
-use velum_control::{ModuleView, redact_url_token};
+use velum_config_surge::{SgModuleOverlayReport, parse_sgmodule_meta, unescape_sgmodule_desc};
+use velum_control::{ModuleView, redact_secrets, redact_url_token};
 use velum_core_types::OutboundDialer;
 use velum_fetch::{RefreshOutcome, ResourceCache, ResourceFetcher};
 
@@ -174,12 +174,20 @@ pub fn save_module_registry(state_dir: &Path, registry: &ModuleRegistryFile) -> 
 }
 
 /// Atomically writes `<profile_dir>/modules/<id>.sgmodule` with `0o600` permissions inside a
-/// `0o700` `modules/` directory.
+/// `0o700` `modules/` directory, rejecting symlinked `modules/` directories (`V001`, `V011`).
 pub fn write_module_file(profile_dir: &Path, id: &str, content: &str) -> Result<()> {
     if !is_safe_module_id(id) {
         bail!("invalid module id '{id}'");
     }
     let modules_dir = profile_dir.join("modules");
+    if let Ok(meta) = std::fs::symlink_metadata(&modules_dir)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing to write inside symlinked modules directory '{}'",
+            modules_dir.display()
+        );
+    }
     ensure_private_dir(&modules_dir, true).with_context(|| {
         format!(
             "failed to secure modules directory '{}'",
@@ -188,6 +196,28 @@ pub fn write_module_file(profile_dir: &Path, id: &str, content: &str) -> Result<
     })?;
     let dest = module_file_path(profile_dir, id);
     atomic_write_private_file(&dest, content.as_bytes())
+}
+
+/// Reads `<profile_dir>/modules/<id>.sgmodule` after validating `id` and rejecting symlinks.
+pub fn read_module_file(profile_dir: &Path, id: &str) -> std::io::Result<String> {
+    if !is_safe_module_id(id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid module id '{id}'"),
+        ));
+    }
+    let path = module_file_path(profile_dir, id);
+    let meta = std::fs::symlink_metadata(&path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to read non-regular module file '{}'",
+                path.display()
+            ),
+        ));
+    }
+    std::fs::read_to_string(&path)
 }
 
 /// Removes `<profile_dir>/modules/<id>.sgmodule` if present.
@@ -213,10 +243,10 @@ pub fn load_enabled_modules(profile_dir: &Path, state_dir: &Path) -> Vec<LoadedM
         if !record.enabled || !is_safe_module_id(&record.id) {
             continue;
         }
-        let path = module_file_path(profile_dir, &record.id);
-        match std::fs::read_to_string(&path) {
+        match read_module_file(profile_dir, &record.id) {
             Ok(content) => out.push(LoadedModuleOverlay { record, content }),
             Err(err) => {
+                let path = module_file_path(profile_dir, &record.id);
                 warn!(
                     module = %record.id,
                     path = %path.display(),
@@ -230,9 +260,10 @@ pub fn load_enabled_modules(profile_dir: &Path, state_dir: &Path) -> Vec<LoadedM
 }
 
 /// Projects persisted [`ModuleRecord`]s and the latest compilation [`SgModuleOverlayReport`]s into
-/// secret-redacted [`ModuleView`]s for control RPC responses (`V001`).
+/// secret-redacted [`ModuleView`]s for control RPC responses (`V001`, `V010`).
 #[must_use]
 pub fn build_module_views(
+    profile_dir: &Path,
     records: &[ModuleRecord],
     reports: &[SgModuleOverlayReport],
 ) -> Vec<ModuleView> {
@@ -243,13 +274,22 @@ pub fn build_module_views(
         .iter()
         .map(|rec| {
             let report = report_map.get(rec.id.as_str()).copied();
+            let default_arguments = if is_safe_module_id(&rec.id) {
+                read_module_file(profile_dir, &rec.id)
+                    .ok()
+                    .map(|raw| parse_sgmodule_meta(&raw).default_arguments)
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
             ModuleView {
                 id: rec.id.clone(),
                 name: rec.name.clone(),
-                description: rec.description.clone(),
+                description: rec.description.as_deref().map(unescape_sgmodule_desc),
                 enabled: rec.enabled,
                 url_redacted: rec.source_url.as_deref().map(redact_url_token),
                 arguments: rec.arguments.clone(),
+                default_arguments,
                 updated_unix_secs: rec.updated_unix_secs,
                 applied: rec.enabled && report.is_some_and(|r| r.applied),
                 skipped_reason: if !rec.enabled {
@@ -328,13 +368,14 @@ pub async fn refresh_remote_modules(
             }
             Err(err) => {
                 let redacted = redact_url_token(&url);
+                let redacted_err = redact_secrets(&err.to_string());
                 warn!(
                     module = %id,
                     url = %redacted,
-                    error = %err,
+                    error = %redacted_err,
                     "failed to refresh remote .sgmodule"
                 );
-                errors.push(format!("module '{id}': {err}"));
+                errors.push(format!("module '{id}': {redacted_err}"));
             }
         }
     }
@@ -422,5 +463,61 @@ mod tests {
             derive_module_id(Some("\u{00e9}\u{00f6}"), Some("adblock-dns")),
             "adblock-dns"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn module_io_rejects_symlinked_files_and_directories() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "velum-modules-symlink-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir temp root");
+        let dir = TempDir(root);
+        let profile_dir = dir.0.join("profiles");
+        let state_dir = dir.0.join("state");
+        std::fs::create_dir_all(profile_dir.join("modules")).expect("mkdir modules");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let outside = dir.0.join("outside.sgmodule");
+        std::fs::write(&outside, "#!name=Outside\n#!arguments=k:secret\n").expect("write outside");
+        std::os::unix::fs::symlink(&outside, profile_dir.join("modules/linked.sgmodule"))
+            .expect("symlink module file");
+
+        assert!(read_module_file(&profile_dir, "linked").is_err());
+        let rec = ModuleRecord {
+            id: "linked".to_owned(),
+            name: "Linked".to_owned(),
+            description: None,
+            enabled: true,
+            source_url: None,
+            arguments: BTreeMap::new(),
+            updated_unix_secs: None,
+        };
+        save_module_registry(
+            &state_dir,
+            &ModuleRegistryFile {
+                modules: vec![rec.clone()],
+            },
+        )
+        .expect("save registry");
+        assert!(load_enabled_modules(&profile_dir, &state_dir).is_empty());
+        let views = build_module_views(&profile_dir, &[rec], &[]);
+        assert!(views[0].default_arguments.is_empty());
+
+        let symlinked_profile_dir = dir.0.join("profiles-sym");
+        std::fs::create_dir_all(&symlinked_profile_dir).expect("mkdir profiles-sym");
+        std::os::unix::fs::symlink(&dir.0, symlinked_profile_dir.join("modules"))
+            .expect("symlink modules dir");
+        assert!(write_module_file(&symlinked_profile_dir, "clean", "#!name=Clean\n").is_err());
     }
 }

@@ -298,11 +298,13 @@ impl DaemonState {
 
         let prev_skipped = {
             let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+            tel.bound_http_listen = sup.http.first().map(|l| l.bound_addr);
+            tel.bound_socks5_listen = sup.socks5.first().map(|l| l.bound_addr);
             std::mem::replace(&mut tel.skipped_listeners, skipped_listeners.clone())
         };
         if !skipped_listeners.is_empty() && skipped_listeners != prev_skipped {
             let summary = format!(
-                "listener port(s) already in use by another process (skipped until freed or changed): {}",
+                "listener port(s) already in use by another process: {}",
                 skipped_listeners.join(", ")
             );
             let _ = self.log_buffer.push(LogLevel::Warn, "listener", &summary);
@@ -326,24 +328,30 @@ async fn reconcile_multi_simple_listeners(
     is_socks5: bool,
     router: Arc<InboundRouter>,
 ) -> Result<Vec<String>> {
-    let current_keys: Vec<&SimpleListenerKey> = running.iter().map(|r| &r.key).collect();
-    let desired_refs: Vec<&SimpleListenerKey> = desired.iter().collect();
-    if current_keys == desired_refs {
+    let all_exact = running.len() == desired.len()
+        && running
+            .iter()
+            .zip(desired.iter())
+            .all(|(r, d)| &r.key == d && (d.requested.port() == 0 || r.bound_addr == d.requested));
+    if all_exact {
         return Ok(Vec::new());
     }
 
     // Phase 1: pre-bind every genuinely new socket address BEFORE stopping any existing listener
-    // so a bind failure on a secondary port leaves all currently active listeners intact. Explicit
-    // non-zero ports held by a sibling local proxy (`AddrInUse`) are skipped with a warning so
-    // `velumd.sock` remains online side by side with Surge or other local clients (V001).
+    // so a bind failure on a secondary port leaves all currently active listeners intact. When the
+    // primary (`idx == 0`) explicit HTTP or SOCKS5 port is held by a sibling proxy (`AddrInUse`),
+    // bind an ephemeral fallback port on the same IP so `SetSystemProxy` works immediately without
+    // modifying `default.conf`, automatically reclaiming the canonical port once freed (V010).
     let mut prebound: HashMap<usize, (TcpListener, SocketAddr)> = HashMap::new();
+    let mut keep_existing_fallback: HashSet<usize> = HashSet::new();
     let mut skipped_indices: HashSet<usize> = HashSet::new();
     let mut skipped: Vec<String> = Vec::new();
     for (idx, key) in desired.iter().enumerate() {
-        let already_held = running
-            .iter()
-            .any(|r| &r.key == key || r.key.requested == key.requested);
-        if already_held {
+        let already_bound_canonical = running.iter().any(|r| {
+            r.key.requested == key.requested
+                && (key.requested.port() == 0 || r.bound_addr == key.requested)
+        });
+        if already_bound_canonical {
             continue;
         }
         match TcpListener::bind(key.requested).await {
@@ -352,13 +360,44 @@ async fn reconcile_multi_simple_listeners(
                 prebound.insert(idx, (listener, bound_addr));
             }
             Err(err) if err.kind() == ErrorKind::AddrInUse && key.requested.port() != 0 => {
-                warn!(
-                    listener = label,
-                    addr = %key.requested,
-                    "proxy listener port already in use by another process; skipping until port is freed or changed"
-                );
-                skipped_indices.insert(idx);
-                skipped.push(format!("{label} {}", key.requested));
+                if idx == 0 {
+                    if let Some(existing_fb) = running.iter().find(|r| &r.key == key) {
+                        keep_existing_fallback.insert(idx);
+                        skipped.push(format!(
+                            "{label} {} (using fallback {})",
+                            key.requested, existing_fb.bound_addr
+                        ));
+                    } else {
+                        let fallback_req = SocketAddr::new(key.requested.ip(), 0);
+                        let fb_listener =
+                            TcpListener::bind(fallback_req).await.with_context(|| {
+                                format!(
+                                    "failed to bind fallback {label} on {fallback_req} after {} was in use",
+                                    key.requested
+                                )
+                            })?;
+                        let fb_addr = fb_listener.local_addr()?;
+                        warn!(
+                            listener = label,
+                            requested = %key.requested,
+                            fallback = %fb_addr,
+                            "primary proxy listener port already in use; bound ephemeral fallback port"
+                        );
+                        prebound.insert(idx, (fb_listener, fb_addr));
+                        skipped.push(format!(
+                            "{label} {} (using fallback {fb_addr})",
+                            key.requested
+                        ));
+                    }
+                } else {
+                    warn!(
+                        listener = label,
+                        addr = %key.requested,
+                        "secondary proxy listener port already in use by another process; skipping"
+                    );
+                    skipped_indices.insert(idx);
+                    skipped.push(format!("{label} {}", key.requested));
+                }
             }
             Err(err) => {
                 return Err(err)
@@ -371,15 +410,24 @@ async fn reconcile_multi_simple_listeners(
     let mut next_list: Vec<RunningListener<SimpleListenerKey>> = Vec::with_capacity(desired.len());
 
     for (idx, key) in desired.iter().enumerate() {
-        if let Some(pos) = old_list.iter().position(|r| &r.key == key) {
+        let (listener, bound_addr) = if let Some(pair) = prebound.remove(&idx) {
+            if let Some(stale_fb_pos) = old_list
+                .iter()
+                .position(|r| r.key.requested == key.requested)
+            {
+                old_list.remove(stale_fb_pos).stop().await;
+            }
+            pair
+        } else if let Some(pos) = old_list.iter().position(|r| {
+            &r.key == key
+                && (key.requested.port() == 0
+                    || r.bound_addr == key.requested
+                    || keep_existing_fallback.contains(&idx))
+        }) {
             next_list.push(old_list.remove(pos));
             continue;
-        }
-        if skipped_indices.contains(&idx) {
+        } else if skipped_indices.contains(&idx) {
             continue;
-        }
-        let (listener, bound_addr) = if let Some(pair) = prebound.remove(&idx) {
-            pair
         } else {
             // Same socket address with changed options: stop the old socket on that exact port
             // before rebinding; preserve surviving listeners if the rebind fails.
@@ -399,13 +447,24 @@ async fn reconcile_multi_simple_listeners(
                     }
                 },
                 Err(err) if err.kind() == ErrorKind::AddrInUse && key.requested.port() != 0 => {
-                    warn!(
-                        listener = label,
-                        addr = %key.requested,
-                        "proxy listener port claimed by another process during option rebind; skipping"
-                    );
-                    skipped.push(format!("{label} {}", key.requested));
-                    continue;
+                    if idx == 0 {
+                        let fallback_req = SocketAddr::new(key.requested.ip(), 0);
+                        let fb_listener = TcpListener::bind(fallback_req).await?;
+                        let fb_addr = fb_listener.local_addr()?;
+                        skipped.push(format!(
+                            "{label} {} (using fallback {fb_addr})",
+                            key.requested
+                        ));
+                        (fb_listener, fb_addr)
+                    } else {
+                        warn!(
+                            listener = label,
+                            addr = %key.requested,
+                            "secondary proxy listener port claimed during option rebind; skipping"
+                        );
+                        skipped.push(format!("{label} {}", key.requested));
+                        continue;
+                    }
                 }
                 Err(err) => {
                     next_list.extend(old_list);

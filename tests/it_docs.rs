@@ -114,6 +114,7 @@ const ALL_VELUMCTL_SUBCOMMANDS: &[&str] = &[
     "policy",
     "pcap",
     "performance",
+    "traffic-stats",
 ];
 
 const ALL_UNIX_SOCKETS: &[&str] = &[
@@ -422,8 +423,8 @@ fn operations_doc_covers_all_velumctl_subcommands_and_socket_paths() {
 
     assert_eq!(
         ALL_VELUMCTL_SUBCOMMANDS.len(),
-        35,
-        "expected exactly 35 velumctl subcommands in test list"
+        36,
+        "expected exactly 36 velumctl subcommands in test list"
     );
     for subcmd in ALL_VELUMCTL_SUBCOMMANDS {
         let needle = format!("`{subcmd}`");

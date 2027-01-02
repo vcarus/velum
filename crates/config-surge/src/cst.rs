@@ -249,6 +249,49 @@ impl ProfileDocument {
         self.append_line_to_section(sec_idx, new_text);
     }
 
+    /// Updates proxy group `name` in `[Proxy Group]` in place while preserving any existing
+    /// `policy-path=...` tokens verbatim so redacted UI edits never clobber secret subscription
+    /// URLs (`V010`). Falls back to [`Self::upsert_proxy_group_line`] when the group does not yet
+    /// exist.
+    pub fn upsert_proxy_group_line_preserving_policy_paths(&mut self, name: &str, spec_rhs: &str) {
+        let target_clean = sanitize_single_line(name);
+        let target = target_clean.trim();
+        let rhs_clean = sanitize_single_line(spec_rhs);
+        let rhs = rhs_clean.trim();
+
+        let Some((sec_idx, line_idx)) = self.find_last_kv_line("Proxy Group", target, false) else {
+            self.upsert_proxy_group_line(name, spec_rhs);
+            return;
+        };
+
+        let line = &mut self.sections[sec_idx].lines[line_idx];
+        let preserved_paths: Vec<String> = split_key_value_line(&line.text)
+            .and_then(|kv| split_csv_respecting_quotes_and_parens(kv.value).ok())
+            .map(|tokens| {
+                tokens
+                    .into_iter()
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| is_policy_path_token(t))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if preserved_paths.is_empty() {
+            line.text = replace_kv_value(&line.text, rhs);
+            return;
+        }
+
+        let mut merged_tokens: Vec<String> = split_csv_respecting_quotes_and_parens(rhs)
+            .unwrap_or_else(|_| vec![rhs.to_owned()])
+            .into_iter()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty() && !is_policy_path_token(t))
+            .collect();
+        merged_tokens.extend(preserved_paths);
+        let merged_rhs = merged_tokens.join(", ");
+        line.text = replace_kv_value(&line.text, &merged_rhs);
+    }
+
     /// Removes all active lines for proxy group `name` in `[Proxy Group]`.
     pub fn remove_proxy_group(&mut self, name: &str) -> bool {
         self.remove_kv_lines("Proxy Group", name.trim(), false)
@@ -1013,6 +1056,15 @@ fn sanitize_single_line(s: &str) -> String {
         }
     }
     out
+}
+
+/// Returns `true` when `token` is a `policy-path=...` or `policy_path=...` option
+/// (case-insensitive ASCII key, `V010`).
+fn is_policy_path_token(token: &str) -> bool {
+    token.trim().split_once('=').is_some_and(|(k, _)| {
+        let trimmed = k.trim();
+        trimmed.eq_ignore_ascii_case("policy-path") || trimmed.eq_ignore_ascii_case("policy_path")
+    })
 }
 
 /// Strips one pair of surrounding double quotes and unescapes `\"` / `\\` when quoted.

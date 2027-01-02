@@ -9,7 +9,7 @@ public struct PoliciesDashboardView: View {
     public var navigation: VelumNavigationState?
 
     private enum MemberSortOrder: String, CaseIterable, Identifiable {
-        case profile = "Profile"
+        case profile = "Order"
         case latency = "Latency"
         var id: String { rawValue }
     }
@@ -69,10 +69,26 @@ public struct PoliciesDashboardView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            #if !os(macOS)
             modeToolbar
             Divider()
+            #endif
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if store.activeOutboundMode == .direct {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.right.circle.fill")
+                                .foregroundStyle(.teal)
+                            Text("Direct Outbound mode is active. All connections bypass rules and proxy groups.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .velumPane(padding: 12)
+                    } else if store.activeOutboundMode == .global {
+                        globalProxySectionCard
+                    }
+
                     if visibleGroups.isEmpty {
                         ContentUnavailableView(
                             "No Visible Policy Groups",
@@ -95,7 +111,112 @@ public struct PoliciesDashboardView: View {
                 }
                 .padding(16)
             }
+            .velumCanvasBackground()
         }
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker(
+                    "Outbound Mode",
+                    selection: Binding(
+                        get: { store.activeOutboundMode },
+                        set: { mode in Task { await store.setOutboundMode(mode) } }
+                    )
+                ) {
+                    Text("Direct").tag(OutboundMode.direct)
+                    Text("Rule").tag(OutboundMode.rule)
+                    Text("Global").tag(OutboundMode.global)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 162)
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                Picker("Sort", selection: $sortOrder) {
+                    ForEach(MemberSortOrder.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 120)
+
+                VelumSearchField(
+                    prompt: "Filter nodes",
+                    text: $searchText,
+                    width: 162,
+                    isFocused: $isSearchFocused
+                )
+
+                Menu {
+                    Button {
+                        store.showHiddenGroups.toggle()
+                    } label: {
+                        if store.showHiddenGroups {
+                            Label("Show Hidden Groups", systemImage: "checkmark")
+                        } else {
+                            Text("Show Hidden Groups")
+                        }
+                    }
+
+                    if store.policies.groups.contains(where: { $0.kind == .smart }) {
+                        Button("Smart Decisions Log...") {
+                            smartDecisionsInitialGroup = nil
+                            showSmartDecisionsSheet = true
+                        }
+                    }
+
+                    if !store.avoidedPolicies.isEmpty {
+                        Divider()
+                        Button(
+                            "Clear Avoided Policies (\(store.avoidedPolicies.count))",
+                            role: .destructive
+                        ) {
+                            Task { await store.clearAvoidedPolicies() }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .help("Policy Options")
+
+                Menu {
+                    Button("New Policy Group...") { showAddGroupSheet = true }
+                    Button("New Proxy...") { showAddProxySheet = true }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Add")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(Color.primary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(0.07))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                    )
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Add Policy Group or Proxy")
+
+                VelumToolbarPrimaryButton(
+                    title: probingTargets.contains("all") ? "Testing..." : "Benchmark All",
+                    systemImage: "bolt.horizontal",
+                    isDisabled: probingTargets.contains("all") || visibleGroups.isEmpty
+                ) {
+                    benchmarkAllVisibleGroups()
+                }
+            }
+        }
+        #endif
         .task {
             await store.refreshPolicies()
             if store.compiledProfile == nil {
@@ -157,51 +278,16 @@ public struct PoliciesDashboardView: View {
         }
     }
 
-    // MARK: - Top Outbound Mode & Filter Bar
+    // MARK: - Top Filter & Action Toolbar
 
     private var modeToolbar: some View {
         HStack(spacing: 10) {
-            Picker(
-                "Outbound Mode",
-                selection: Binding(
-                    get: { store.activeOutboundMode },
-                    set: { mode in Task { await store.setOutboundMode(mode) } }
-                )
-            ) {
-                Text("Direct").tag(OutboundMode.direct)
-                Text("Global").tag(OutboundMode.global)
-                Text("Rule").tag(OutboundMode.rule)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(width: 195)
-
-            if store.activeOutboundMode == .global {
-                let candidates = store.globalPolicyCandidates
-                Picker(
-                    "Global Target",
-                    selection: Binding(
-                        get: { store.activeGlobalPolicy ?? candidates.first ?? "DIRECT" },
-                        set: { target in
-                            Task { await store.setOutboundMode(.global, globalPolicy: target) }
-                        }
-                    )
-                ) {
-                    ForEach(candidates, id: \.self) { name in
-                        Text(name).tag(name)
-                    }
-                }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(maxWidth: 150)
-            }
-
-            TextField("Filter policies...", text: $searchText)
-                .velumRoundedTextField()
-                .controlSize(.small)
-                .focused($isSearchFocused)
-                .frame(maxWidth: 210)
+            VelumSearchField(
+                prompt: "Filter nodes",
+                text: $searchText,
+                width: 220,
+                isFocused: $isSearchFocused
+            )
 
             Picker("Sort", selection: $sortOrder) {
                 ForEach(MemberSortOrder.allCases) { item in
@@ -211,7 +297,7 @@ public struct PoliciesDashboardView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.small)
-            .frame(width: 130)
+            .frame(width: 135)
 
             Spacer()
 
@@ -224,25 +310,36 @@ public struct PoliciesDashboardView: View {
                 .controlSize(.small)
             }
 
-            if store.policies.groups.contains(where: { $0.kind == .smart }) {
-                Button("Smart Decisions...") {
-                    smartDecisionsInitialGroup = nil
-                    showSmartDecisionsSheet = true
+            Menu {
+                Button {
+                    store.showHiddenGroups.toggle()
+                } label: {
+                    if store.showHiddenGroups {
+                        Label("Show Hidden Groups", systemImage: "checkmark")
+                    } else {
+                        Text("Show Hidden Groups")
+                    }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
 
-            Toggle("Show Hidden", isOn: $store.showHiddenGroups)
-                #if os(macOS)
-                .toggleStyle(.checkbox)
-                #endif
-                .controlSize(.small)
+                if store.policies.groups.contains(where: { $0.kind == .smart }) {
+                    Button("Smart Group Decisions...") {
+                        smartDecisionsInitialGroup = nil
+                        showSmartDecisionsSheet = true
+                    }
+                }
 
-            Button("+ Group...") {
-                showAddGroupSheet = true
+                Divider()
+
+                Button("New Policy Group...") {
+                    showAddGroupSheet = true
+                }
+
+                Button("New Proxy...") {
+                    showAddProxySheet = true
+                }
+            } label: {
+                Label("Options", systemImage: "ellipsis.circle")
             }
-            .buttonStyle(.bordered)
             .controlSize(.small)
 
             Button(probingTargets.contains("all") ? "Testing..." : "Benchmark All") {
@@ -289,6 +386,107 @@ public struct PoliciesDashboardView: View {
         return member.tcpRttMs ?? (UInt64.max - 2)
     }
 
+    private var globalProxySectionCard: some View {
+        let activeTarget = store.activeGlobalPolicy ?? "DIRECT"
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let candidates = store.globalPolicyCandidates.filter { name in
+            query.isEmpty || name.lowercased().contains(query)
+        }
+        let proxyCardByName = Dictionary(
+            uniqueKeysWithValues: store.policies.proxies.map { ($0.name, $0) }
+        )
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("Global Proxy")
+                    .font(.headline)
+                    .lineLimit(1)
+                Text("All traffic forwards through \(activeTarget)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+            }
+
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 165, maximum: 215), spacing: 10)],
+                alignment: .leading,
+                spacing: 10
+            ) {
+                ForEach(candidates, id: \.self) { candidate in
+                    let isSelected = (candidate == activeTarget)
+                    let proxy = proxyCardByName[candidate]
+                    let badgeState = VelumLatencyClassifier.classify(
+                        rttMs: proxy?.tcpRttMs,
+                        failed: proxy?.lastProbeFailed ?? false,
+                        isProbing: probingTargets.contains("policy:\(candidate)"),
+                        domain: proxyDomain
+                    )
+                    let subtitle: String = {
+                        if candidate.caseInsensitiveCompare("DIRECT") == .orderedSame {
+                            return "DIRECT"
+                        }
+                        if let kind = groupKindByName[candidate] {
+                            return kind == .smart ? "Smart Group" : "Select Group"
+                        }
+                        if let p = proxy {
+                            return formattedProtocolName(p.kind)
+                        }
+                        return "Policy"
+                    }()
+
+                    Button {
+                        Task {
+                            await store.setOutboundMode(.global, globalPolicy: candidate)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Text(candidate)
+                                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 4)
+                                VelumLatencyPillView(state: badgeState, untestedPlaceholder: nil)
+                            }
+                            Text(subtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, minHeight: 52, maxHeight: 52, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(
+                                    isSelected
+                                        ? Color.accentColor.opacity(0.11)
+                                        : Color.primary.opacity(0.03)
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(
+                                    isSelected
+                                        ? Color.accentColor.opacity(0.8)
+                                        : Color.primary.opacity(0.08),
+                                    lineWidth: isSelected ? 1.25 : 0.75
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    #if !os(tvOS)
+                    .help("\(candidate) (\(subtitle))")
+                    #endif
+                }
+            }
+        }
+        .velumPane(padding: 12)
+    }
+
     private func groupSection(_ group: ProxyGroupCard, members: [GroupMemberStatus]) -> some View {
         let strategySubtitle: String = {
             switch group.kind {
@@ -307,25 +505,46 @@ public struct PoliciesDashboardView: View {
             HStack(alignment: .center, spacing: 8) {
                 Text(group.name)
                     .font(.headline)
+                    .lineLimit(1)
                 Text(strategySubtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 if group.hidden {
                     CapabilityChip("Hidden", tint: .secondary)
                 }
 
-                // Inline green / amber / red health summary pills
+                // Inline green / amber / red health summary pills with non-color-only symbols.
                 HStack(spacing: 4) {
                     if counts.good > 0 {
-                        healthCountPill(counts.good, fill: VelumLatencyClassifier.goodFill)
+                        healthCountPill(
+                            counts.good,
+                            symbol: "checkmark",
+                            accessibilityStatus: "fast",
+                            fill: VelumLatencyClassifier.goodFill
+                        )
                     }
                     if counts.warn > 0 {
-                        healthCountPill(counts.warn, fill: VelumLatencyClassifier.warnFill)
+                        healthCountPill(
+                            counts.warn,
+                            symbol: "exclamationmark",
+                            accessibilityStatus: "moderate",
+                            fill: VelumLatencyClassifier.warnFill
+                        )
                     }
                     if counts.bad > 0 {
-                        healthCountPill(counts.bad, fill: VelumLatencyClassifier.criticalFill)
+                        healthCountPill(
+                            counts.bad,
+                            symbol: "xmark",
+                            accessibilityStatus: "slow or failed",
+                            fill: VelumLatencyClassifier.criticalFill
+                        )
                     }
                 }
+                #if !os(tvOS)
+                .help("\(counts.good) fast, \(counts.warn) moderate, \(counts.bad) slow or failed")
+                #endif
 
                 Spacer()
 
@@ -336,6 +555,7 @@ public struct PoliciesDashboardView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
 
                 if let groupView = groupViewByName[group.name] {
@@ -344,6 +564,7 @@ public struct PoliciesDashboardView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
 
                 Button(probingTargets.contains("group:\(group.name)") ? "Testing..." : "Benchmark") {
@@ -356,6 +577,7 @@ public struct PoliciesDashboardView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(probingTargets.contains("group:\(group.name)"))
             }
 
@@ -392,13 +614,24 @@ public struct PoliciesDashboardView: View {
         return (good, warn, bad)
     }
 
-    private func healthCountPill(_ count: Int, fill: VelumLatencyClassifier.SrgbColor) -> some View {
-        Text("\(count)")
-            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-            .foregroundStyle(Color.white)
-            .padding(.horizontal, 5)
-            .frame(height: 15)
-            .background(fill.swiftUIColor, in: Capsule())
+    private func healthCountPill(
+        _ count: Int,
+        symbol: String,
+        accessibilityStatus: String,
+        fill: VelumLatencyClassifier.SrgbColor
+    ) -> some View {
+        HStack(spacing: 2.5) {
+            Image(systemName: symbol)
+                .font(.system(size: 8.5, weight: .bold))
+            Text("\(count)")
+                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+        }
+        .foregroundStyle(Color.white)
+        .padding(.horizontal, 5.5)
+        .frame(height: 15)
+        .background(fill.swiftUIColor, in: Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(count) \(accessibilityStatus)")
     }
 
     private func memberTile(group: ProxyGroupCard, member: GroupMemberStatus) -> some View {
@@ -425,12 +658,23 @@ public struct PoliciesDashboardView: View {
                 Task { await probeSinglePolicy(member.name, udp: false) }
             }
         } label: {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text(member.name)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    VelumLatencyPillView(state: badgeState, untestedPlaceholder: "--")
+                }
+
                 HStack(spacing: 4) {
                     Text(subtitle)
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     Spacer(minLength: 2)
                     if member.avoided {
                         avoidedTagView
@@ -441,47 +685,34 @@ public struct PoliciesDashboardView: View {
                             .frame(width: 6, height: 6)
                     }
                 }
-
-                Text(member.name)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 0)
-
-                HStack(spacing: 6) {
-                    VelumLatencyPillView(state: badgeState, untestedPlaceholder: "--")
-                    if let udp = member.udpRttMs, !isProbing {
-                        Text("UDP \(udp) ms")
-                            .font(.system(size: 9.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .topLeading)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 52, maxHeight: 52, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(
                         isSelectHighlight
-                            ? Color.accentColor.opacity(0.14)
-                            : Color.primary.opacity(0.032)
+                            ? Color.accentColor.opacity(0.11)
+                            : Color.primary.opacity(0.03)
                     )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(
-                        (isSelectHighlight || isSmartActive)
-                            ? Color.accentColor.opacity(0.75)
-                            : Color.primary.opacity(0.09),
+                        isSelectHighlight
+                            ? Color.accentColor.opacity(0.8)
+                            : (isSmartActive
+                                ? Color.accentColor.opacity(0.5)
+                                : Color.primary.opacity(0.08)),
                         lineWidth: (isSelectHighlight || isSmartActive) ? 1.25 : 0.75
                     )
             )
         }
         .buttonStyle(.plain)
+        #if !os(tvOS)
+        .help("\(member.name) (\(subtitle))")
+        #endif
         .contextMenu {
             Button("Test TCP Latency") {
                 Task { await probeSinglePolicy(member.name, udp: false) }
@@ -703,6 +934,9 @@ public struct PoliciesDashboardView: View {
             )
         }
         .buttonStyle(.plain)
+        #if !os(tvOS)
+        .help("\(proxy.name) (\(protoText))")
+        #endif
         .contextMenu {
             Button("Test TCP Latency") {
                 Task { await probeSinglePolicy(proxy.name, udp: false) }

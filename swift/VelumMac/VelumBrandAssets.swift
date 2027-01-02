@@ -235,8 +235,41 @@ public enum VelumBrandAssets {
         return image
     }
 
-    /// Draws the 18x18 pt archway glyph plus either the emergency status dot or the corner
-    /// `R`/`G`/`D` outbound mode micro-badge inside `rect` (V008).
+    /// 7x7 Retina pixel-art glyphs (`R`, `G`, `D`) matching the 2-px stroke weight and stepped
+    /// pixel aesthetic of `TrayIconDark` / `TrayIconLight` (`V011`).
+    private static let pixelBadgeGlyphR: [StaticString] = [
+        "######.",
+        "##...##",
+        "##...##",
+        "######.",
+        "##..##.",
+        "##...##",
+        "##...##",
+    ]
+
+    private static let pixelBadgeGlyphG: [StaticString] = [
+        ".#####.",
+        "##...##",
+        "##.....",
+        "##..###",
+        "##...##",
+        "##...##",
+        ".#####.",
+    ]
+
+    private static let pixelBadgeGlyphD: [StaticString] = [
+        "#####..",
+        "##..##.",
+        "##...##",
+        "##...##",
+        "##...##",
+        "##..##.",
+        "#####..",
+    ]
+
+    /// Draws the 18x18 pt archway glyph plus either the emergency status dot or a pixel-art hollow
+    /// keycap `R`/`G`/`D` outbound mode micro-badge knocked out cleanly via `.destinationOut`
+    /// transparency so colored menu bars never show an opaque black halo (`V008`, `V011`).
     private static func drawTrayIcon(
         in rect: CGRect,
         appearanceOverride: VelumThemeMode,
@@ -253,78 +286,103 @@ public enum VelumBrandAssets {
 
         let scaleX = rect.width / trayPointSize.width
         let scaleY = rect.height / trayPointSize.height
-        let minScale = min(scaleX, scaleY)
 
         if lockdownHold || captiveBypass {
             let badgeColor: NSColor = lockdownHold ? .systemRed : .systemOrange
-            let strokeColor: NSColor = useDark
-                ? NSColor(white: 0.08, alpha: 0.9)
-                : NSColor(white: 1.0, alpha: 0.95)
             let dotRect = CGRect(
                 x: rect.minX + 12.0 * scaleX,
-                y: rect.minY + 0.5 * scaleY,
+                y: rect.minY + 1.0 * scaleY,
                 width: 5.5 * scaleX,
                 height: 5.5 * scaleY
             )
+            let moatPath = NSBezierPath(
+                ovalIn: dotRect.insetBy(dx: -1.0 * scaleX, dy: -1.0 * scaleY)
+            )
+            let savedOp = NSGraphicsContext.current?.compositingOperation
+            NSGraphicsContext.current?.compositingOperation = .destinationOut
+            NSColor.black.setFill()
+            moatPath.fill()
+            if let savedOp {
+                NSGraphicsContext.current?.compositingOperation = savedOp
+            }
             let dotPath = NSBezierPath(ovalIn: dotRect)
             badgeColor.setFill()
             dotPath.fill()
-            strokeColor.setStroke()
-            dotPath.lineWidth = 1.0 * minScale
-            dotPath.stroke()
             return
         }
 
         guard let mode = outboundModeBadge else { return }
 
-        let badgeRect = CGRect(
-            x: rect.minX + 9.5 * scaleX,
-            y: rect.minY + 0.0 * scaleY,
-            width: 8.5 * scaleX,
-            height: 8.5 * scaleY
-        )
-        let haloColor: NSColor = useDark
-            ? NSColor(white: 0.06, alpha: 0.92)
-            : NSColor(white: 1.0, alpha: 0.96)
-        let haloRect = badgeRect.insetBy(dx: -1.0 * scaleX, dy: -1.0 * scaleY)
-        let haloPath = NSBezierPath(
-            roundedRect: haloRect,
-            xRadius: 2.5 * scaleX,
-            yRadius: 2.5 * scaleY
-        )
-        haloColor.setFill()
-        haloPath.fill()
-
-        let badgeFill: NSColor = useDark
-            ? NSColor(white: 0.96, alpha: 0.96)
-            : NSColor(white: 0.12, alpha: 0.92)
-        let badgePath = NSBezierPath(
-            roundedRect: badgeRect,
-            xRadius: 2.0 * scaleX,
-            yRadius: 2.0 * scaleY
-        )
-        badgeFill.setFill()
-        badgePath.fill()
-
-        let letter: String
-        switch mode {
-        case .rule: letter = "R"
-        case .global: letter = "G"
-        case .direct: letter = "D"
+        // Operate on the 36x36 (@2x Retina, 0.5 pt cell) integer pixel grid aligned flush with the
+        // archway stone plinth baseline (`pyTop = 33`), disabling interpolation for crisp edges.
+        let savedInterpolation = NSGraphicsContext.current?.imageInterpolation
+        NSGraphicsContext.current?.imageInterpolation = .none
+        defer {
+            if let savedInterpolation {
+                NSGraphicsContext.current?.imageInterpolation = savedInterpolation
+            }
         }
-        let letterColor: NSColor = useDark ? NSColor(white: 0.08, alpha: 1.0) : NSColor.white
-        let letterFont = NSFont.systemFont(ofSize: 6.5 * minScale, weight: .heavy)
-        let letterAttr = NSAttributedString(
-            string: letter,
-            attributes: [.font: letterFont, .foregroundColor: letterColor]
-        )
-        let letterSize = letterAttr.size()
-        letterAttr.draw(
-            at: NSPoint(
-                x: badgeRect.midX - letterSize.width / 2.0,
-                y: badgeRect.midY - letterSize.height / 2.0
+
+        let cellW = 0.5 * scaleX
+        let cellH = 0.5 * scaleY
+        let inkColor: NSColor = useDark
+            ? NSColor(calibratedWhite: 1.0, alpha: 0.98)
+            : NSColor(calibratedWhite: 0.06, alpha: 0.94)
+
+        func pixelRect(_ px: Int, _ pyTop: Int) -> NSRect {
+            NSRect(
+                x: rect.minX + CGFloat(px) * cellW,
+                y: rect.maxY - CGFloat(pyTop + 1) * cellH,
+                width: cellW,
+                height: cellH
             )
-        )
+        }
+
+        // 1. Punch out a 2-px transparent moat (`px: 18..35`, `pyTop: 17..35`) via `.destinationOut`
+        // so the menu bar wallpaper shows cleanly between the archway and the pixel keycap.
+        NSColor.black.setFill()
+        for py in 17...35 {
+            for px in 18...35 {
+                let dx = min(px - 18, 35 - px)
+                let dy = min(py - 17, 35 - py)
+                if dx + dy >= 2 {
+                    pixelRect(px, py).fill(using: .destinationOut)
+                }
+            }
+        }
+
+        // 2. Draw the 15x15 hollow stepped-corner pixel keycap frame (`px: 20..34`, `pyTop: 19..33`)
+        // matching the archway's 2-px monochrome line weight.
+        inkColor.setFill()
+        for py in 19...33 {
+            for px in 20...34 {
+                let dx = min(px - 20, 34 - px)
+                let dy = min(py - 19, 33 - py)
+                if dx + dy < 2 { continue }
+                let isInterior =
+                    px >= 22 && px <= 32
+                    && py >= 21 && py <= 31
+                    && (min(px - 22, 32 - px) + min(py - 21, 31 - py) >= 1)
+                if !isInterior {
+                    pixelRect(px, py).fill(using: .sourceOver)
+                }
+            }
+        }
+
+        // 3. Draw the 7x7 pixel-art mode letter centered inside the hollow keycap (`24..30`, `23..29`).
+        let glyphRows: [StaticString]
+        switch mode {
+        case .rule: glyphRows = pixelBadgeGlyphR
+        case .global: glyphRows = pixelBadgeGlyphG
+        case .direct: glyphRows = pixelBadgeGlyphD
+        }
+        for (gy, rowStr) in glyphRows.enumerated() {
+            rowStr.withUTF8Buffer { buf in
+                for (gx, byte) in buf.enumerated() where byte == UInt8(ascii: "#") {
+                    pixelRect(24 + gx, 23 + gy).fill(using: .sourceOver)
+                }
+            }
+        }
     }
 
     /// Loads the full-color `Velum` Dock icon from the packaged `.app` bundle first, then falls

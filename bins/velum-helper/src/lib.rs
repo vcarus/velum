@@ -34,11 +34,11 @@ pub use state::{
 };
 pub use system::{
     DnsPublishSpec, IPV4_LOCKDOWN_LO0_REJECT_ROUTES, IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES,
-    IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES, LOCAL_IPV4_BYPASS_CIDRS, LOCAL_IPV6_BYPASS_CIDRS,
-    MacOsSystemBackend, MockBackendLog, MockSystemBackend, PlannedRoute, PrivilegedSystemBackend,
-    RoutePlan, SPLIT_DEFAULT_ROUTES, SystemProxySpec, UTUN_IPV4_ADDR, UTUN_IPV4_NETMASK,
-    UTUN_IPV6_ADDR, UTUN_IPV6_PREFIX_LEN, VELUM_DNS_SERVICE_KEY, build_planned_routes,
-    networksetup_proxy_matches_endpoint, render_scutil_publish_script,
+    IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES, IPV6_ROUTABLE_LO0_REJECT_ROUTES, LOCAL_IPV4_BYPASS_CIDRS,
+    LOCAL_IPV6_BYPASS_CIDRS, MacOsSystemBackend, MockBackendLog, MockSystemBackend, PlannedRoute,
+    PrivilegedSystemBackend, RoutePlan, SPLIT_DEFAULT_ROUTES, SystemProxySpec, UTUN_IPV4_ADDR,
+    UTUN_IPV4_NETMASK, UTUN_IPV6_ADDR, UTUN_IPV6_PREFIX_LEN, VELUM_DNS_SERVICE_KEY,
+    build_planned_routes, networksetup_proxy_matches_endpoint, render_scutil_publish_script,
     render_scutil_unpublish_script,
 };
 

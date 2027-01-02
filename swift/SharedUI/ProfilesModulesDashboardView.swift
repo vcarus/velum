@@ -5,14 +5,29 @@ import AppKit
 import UniformTypeIdentifiers
 #endif
 
-/// Consolidated `Profiles & Modules` section (`Cmd+6`) hosting Profile storage & management,
-/// bidirectional Raw `.conf` editing with clickable warning jump targets, and `.sgmodule` runtime
-/// overlays (`V008`).
-public struct ProfilesModulesDashboardView: View {
+/// Compatibility alias preserving pre-V011 references in `AdaptivePlatformShells` and XCTests.
+public typealias ProfilesModulesDashboardView = ProfilesDashboardView
+
+/// Dedicated `Profiles` section (`Cmd+6`) pairing a left file tree of master `.conf` profiles and
+/// detached `#!include` (`.dconf`) fragments with a right full-height syntax-highlighted
+/// `MacConfTextView` editor and one-click `Clean Surge Items` sanitization (`V008`, `V011`).
+public struct ProfilesDashboardView: View {
     @Bindable public var store: VelumStore
     @Bindable public var navigation: VelumNavigationState
 
-    @State private var selectedProfileName: String? = nil
+    private enum EditorTarget: Equatable {
+        case activeProfile
+        case detached(String)
+    }
+
+    @State private var editorTarget: EditorTarget = .activeProfile
+    @State private var detachedDraft: String = ""
+    @State private var detachedOriginal: String = ""
+    @State private var sanitizeBanner: String? = nil
+    @State private var showUnsavedSwitchAlert: Bool = false
+    @State private var pendingEditorTarget: EditorTarget? = nil
+    @State private var pendingSwitchProfileName: String? = nil
+
     @State private var showImportWizard: Bool = false
     @State private var showCreateSheet: Bool = false
     @State private var newProfileName: String = "Default"
@@ -21,54 +36,102 @@ public struct ProfilesModulesDashboardView: View {
     @State private var remoteProfileName: String = ""
     @State private var activateInstalledProfile: Bool = true
 
-    @State private var preferences = VelumPreferences.shared
-    @State private var selectedModuleId: String? = nil
-    @State private var showInstallModuleSheet: Bool = false
-
     public init(store: VelumStore, navigation: VelumNavigationState) {
         self.store = store
         self.navigation = navigation
     }
 
-    private var selectedProfile: ProfileInfo? {
-        guard let selectedProfileName else { return nil }
-        return store.profiles.first(where: { $0.name == selectedProfileName })
+    private var isDetachedDirty: Bool {
+        if case .detached = editorTarget {
+            return detachedDraft != detachedOriginal
+        }
+        return false
     }
 
-    private var selectedModule: ModuleView? {
-        guard let selectedModuleId else { return store.modules.first }
-        return store.modules.first(where: { $0.id == selectedModuleId }) ?? store.modules.first
+    private var isCurrentEditorDirty: Bool {
+        switch editorTarget {
+        case .activeProfile:
+            return store.rawProfileDirty
+        case .detached:
+            return isDetachedDirty
+        }
+    }
+
+    private var currentFilenameLabel: String {
+        switch editorTarget {
+        case .activeProfile:
+            return store.rawProfileName.isEmpty ? "Active Profile" : "\(store.rawProfileName).conf"
+        case let .detached(filename):
+            return filename
+        }
+    }
+
+    private var currentEditorIdentity: String {
+        switch editorTarget {
+        case .activeProfile:
+            return "master:\(store.rawProfileName)"
+        case let .detached(filename):
+            return "detached:\(filename)"
+        }
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            topBar
+        HStack(spacing: 0) {
+            leftFileTree
+                .frame(width: 245)
             Divider()
-            Group {
-                switch navigation.profilesModulesTab {
-                case .profiles:
-                    profilesTabView
-                case .rawConf:
-                    rawEditorTabView
-                case .modules:
-                    modulesTabView
+            rightCodeEditorPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        #if os(macOS)
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                VelumToolbarSecondaryButton(title: "New Profile...", systemImage: "plus") {
+                    newProfileName = suggestedProfileName()
+                    showCreateSheet = true
+                }
+
+                VelumToolbarSecondaryButton(title: "Import Surge...") {
+                    showImportWizard = true
+                }
+
+                VelumToolbarSecondaryButton(title: "From URL...") {
+                    remoteProfileUrl = ""
+                    remoteProfileName = ""
+                    activateInstalledProfile = true
+                    showInstallUrlSheet = true
+                }
+
+                VelumToolbarSecondaryButton(
+                    title: "Clean Surge Items",
+                    isDisabled: store.isBusy
+                ) {
+                    runSanitize(name: nil)
+                }
+
+                VelumToolbarSecondaryButton(
+                    title: "Revert",
+                    isDisabled: !isCurrentEditorDirty || store.isBusy
+                ) {
+                    revertCurrentEditor()
+                }
+
+                VelumToolbarPrimaryButton(
+                    title: "Save & Reload",
+                    systemImage: "checkmark.circle",
+                    isDisabled: store.isBusy
+                ) {
+                    saveCurrentEditor()
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        #endif
         .task {
             await store.refreshDaemonSettings()
             await store.refreshProfiles()
+            await store.refreshDetachedConfigs()
             await store.refreshCompiledProfile()
             await store.refreshRawProfile(force: !store.rawProfileDirty)
-            await store.refreshModules()
-            if selectedProfileName == nil {
-                selectedProfileName = store.profiles.first(where: { $0.active })?.name
-                    ?? store.profiles.first?.name
-            }
-            if selectedModuleId == nil {
-                selectedModuleId = store.modules.first?.id
-            }
         }
         .sheet(isPresented: $showImportWizard) {
             SurgeImportWizardSheet(store: store, isPresented: $showImportWizard)
@@ -79,178 +142,243 @@ public struct ProfilesModulesDashboardView: View {
         .sheet(isPresented: $showInstallUrlSheet) {
             installFromUrlSheet
         }
-        .sheet(isPresented: $showInstallModuleSheet) {
-            InstallSgModuleSheet(store: store, isPresented: $showInstallModuleSheet)
+        .alert("Unsaved Changes in \(currentFilenameLabel)", isPresented: $showUnsavedSwitchAlert) {
+            Button("Save & Switch") {
+                Task {
+                    if await saveCurrentEditorAsync() {
+                        performPendingSwitch()
+                    }
+                }
+            }
+            Button("Discard Changes", role: .destructive) {
+                revertCurrentEditor()
+                performPendingSwitch()
+            }
+            Button("Cancel", role: .cancel) {
+                pendingEditorTarget = nil
+                pendingSwitchProfileName = nil
+            }
+        } message: {
+            Text("Save or discard your edits before switching files.")
         }
     }
 
-    // MARK: - Top Bar
+    // MARK: - Left Column: Master Profiles (.conf) + Detached Files (.dconf) + Folder Footer
 
-    private var topBar: some View {
-        HStack(spacing: 10) {
-            Picker("Tab", selection: $navigation.profilesModulesTab) {
-                ForEach(ProfilesModulesTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(maxWidth: 300)
-
-            Spacer()
-
-            switch navigation.profilesModulesTab {
-            case .profiles:
-                Button("Import Surge.conf...") {
-                    showImportWizard = true
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button("Install from URL...") {
-                    remoteProfileUrl = ""
-                    remoteProfileName = ""
-                    activateInstalledProfile = true
-                    showInstallUrlSheet = true
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button {
-                    Task { await store.reloadProfile() }
-                } label: {
-                    Label("Reload", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(store.isBusy)
-
-            case .rawConf:
-                Button("Revert") {
-                    Task { await store.refreshRawProfile(force: true) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!store.rawProfileDirty)
-
-                Button("Validate & Save") {
-                    Task { _ = await store.saveRawProfile() }
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(store.isBusy)
-
-            case .modules:
-                Button {
-                    showInstallModuleSheet = true
-                } label: {
-                    Label("Install .sgmodule...", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                Button {
-                    Task { await store.refreshModules() }
-                } label: {
-                    Label("Reload", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-    }
-
-    // MARK: - Tab 1: Profiles
-
-    private var profilesTabView: some View {
+    private var leftFileTree: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    profileStorageCard
-                    profilesListCard
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("MASTER PROFILES (.CONF)")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                            Text("\(store.profiles.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 6)
+
+                        if store.profiles.isEmpty {
+                            Text("No profiles found")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                        } else {
+                            ForEach(store.profiles) { profile in
+                                profileTreeRow(profile)
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("DETACHED FILES (.DCONF)")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                            Text("\(store.detachedConfigs.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 6)
+
+                        if store.detachedConfigs.isEmpty {
+                            Text("No #!include .dconf files")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                        } else {
+                            ForEach(store.detachedConfigs) { item in
+                                detachedTreeRow(item)
+                            }
+                        }
+                    }
                 }
-                .padding(16)
+                .padding(10)
             }
 
             Divider()
 
-            HStack(spacing: 8) {
-                Button {
-                    newProfileName = suggestedProfileName()
-                    showCreateSheet = true
-                } label: {
-                    Label("New", systemImage: "plus")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(store.isBusy)
+            profileFolderFooter
+        }
+        .velumCanvasBackground()
+    }
 
-                Button(role: .destructive) {
-                    if let target = selectedProfile, !target.active {
-                        Task {
-                            if await store.deleteProfile(name: target.name) {
-                                selectedProfileName = store.profiles.first(where: { $0.active })?.name
-                            }
-                        }
-                    }
-                } label: {
-                    Label("Delete", systemImage: "minus")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(store.isBusy || selectedProfile == nil || selectedProfile?.active == true)
+    private func profileTreeRow(_ profile: ProfileInfo) -> some View {
+        let isEditingActive = profile.active && editorTarget == .activeProfile
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(profile.active ? Color.green : Color.secondary.opacity(0.35))
+                .frame(width: 7, height: 7)
 
-                Spacer()
+            VStack(alignment: .leading, spacing: 1) {
+                Text(profile.name)
+                    .font(.system(size: 12.5, weight: isEditingActive ? .semibold : .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("\(profile.proxyCount) proxies \u{00B7} \(profile.ruleCount) rules")
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+
+            Spacer(minLength: 4)
+
+            if !profile.active {
+                Button("Activate") {
+                    requestSwitchToProfile(profile)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
+                .disabled(store.isBusy)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isEditingActive ? Color.accentColor.opacity(0.14) : Color.clear)
+        )
+        .contentShape(Rectangle())
+        #if !os(tvOS)
+        .help("\(profile.name).conf (\(profile.proxyCount) proxies, \(profile.ruleCount) rules)")
+        #endif
+        .onTapGesture {
+            requestSwitchToProfile(profile)
+        }
+        .contextMenu {
+            Button("Clean Unsupported Surge Items") {
+                runSanitize(name: profile.name)
+            }
+            #if os(macOS)
+            if let dir = store.daemonSettings?.profileDir, !dir.isEmpty {
+                Button("Reveal in Finder") {
+                    let path = (dir as NSString).appendingPathComponent("\(profile.name).conf")
+                    VelumPlatformBridge.revealFileInFinder?(path)
+                }
+            }
+            #endif
+            if !profile.active {
+                Divider()
+                Button("Delete Profile", role: .destructive) {
+                    Task { _ = await store.deleteProfile(name: profile.name) }
+                }
+            }
         }
     }
 
-    private var profileStorageCard: some View {
+    private func detachedTreeRow(_ item: DetachedConfigInfo) -> some View {
+        let isSelected = editorTarget == .detached(item.filename)
+        return HStack(spacing: 8) {
+            Image(systemName: "doc.plaintext")
+                .font(.caption)
+                .foregroundStyle(item.referencedByActive ? Color.accentColor : Color.secondary)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.filename)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular).monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(spacing: 5) {
+                    Text(VelumFormatters.bytes(item.sizeBytes))
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if item.referencedByActive {
+                        Text("Included")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if !item.referencedByActive {
+                Button {
+                    Task {
+                        if await store.deleteDetachedConfig(filename: item.filename),
+                           isSelected
+                        {
+                            editorTarget = .activeProfile
+                        }
+                    }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Delete unreferenced .dconf file")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+        )
+        .contentShape(Rectangle())
+        #if !os(tvOS)
+        .help(item.filename)
+        #endif
+        .onTapGesture {
+            requestOpenDetachedFile(item.filename)
+        }
+    }
+
+    private var profileFolderFooter: some View {
         let profileDir = store.daemonSettings?.profileDir ?? ""
         let autoReload = store.daemonSettings?.autoReloadProfile ?? true
 
-        return VStack(alignment: .leading, spacing: 10) {
-            VelumSectionEyebrow("Profile Storage")
-
-            HStack(spacing: 8) {
-                Text("Folder")
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "folder")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .frame(width: 60, alignment: .leading)
-                Text(profileDir.isEmpty ? "--" : profileDir)
+                Text(profileDir.isEmpty ? "Default folder" : (profileDir as NSString).lastPathComponent)
                     .font(.caption.monospaced())
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    #if !os(tvOS)
-                    .textSelection(.enabled)
-                    #endif
+                    .help(profileDir)
                 Spacer()
                 #if os(macOS)
-                Button("Reveal in Finder") {
-                    if !profileDir.isEmpty {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: profileDir))
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(profileDir.isEmpty)
-
-                Button("Change Folder...") {
+                Button("Change...") {
                     chooseProfileFolder()
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(store.isBusy)
                 #endif
             }
 
             Toggle(
-                "Automatically reload when modified externally",
+                "Auto-Reload",
                 isOn: Binding(
                     get: { autoReload },
                     set: { next in
@@ -262,103 +390,81 @@ public struct ProfilesModulesDashboardView: View {
                     }
                 )
             )
+            #if os(macOS)
+            .toggleStyle(.checkbox)
+            #endif
             .controlSize(.small)
             .disabled(store.isBusy)
         }
-        .velumPane()
+        .padding(10)
     }
 
-    private var profilesListCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VelumSectionEyebrow("Installed Profiles (\(store.profiles.count))")
+    // MARK: - Right Column: Syntax-Highlighted Editor + Warnings + Sanitize Banner
 
-            if store.profiles.isEmpty {
-                ContentUnavailableView("No Profiles Found", systemImage: "doc.text")
-                    .padding(.vertical, 24)
-            } else {
-                ForEach(store.profiles) { profile in
-                    let isSelected = selectedProfileName == profile.name
-                    HStack(spacing: 12) {
-                        Image(systemName: profile.active ? "checkmark.circle.fill" : "circle")
-                            .foregroundStyle(profile.active ? Color.green : Color.secondary.opacity(0.45))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(profile.name)
-                                .font(.subheadline.weight(.semibold))
-                            Text("\(profile.proxyCount) proxies · \(profile.ruleCount) rules")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if profile.active {
-                            Text("Active")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.green)
-                        } else {
-                            Button("Activate") {
-                                Task {
-                                    await store.switchProfile(name: profile.name)
-                                    selectedProfileName = profile.name
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(store.isBusy)
-                        }
-                    }
-                    .padding(10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(
-                                isSelected
-                                    ? Color.accentColor.opacity(0.12)
-                                    : Color.primary.opacity(0.03)
-                            )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(
-                                isSelected
-                                    ? Color.accentColor.opacity(0.55)
-                                    : Color.primary.opacity(0.08),
-                                lineWidth: isSelected ? 1 : 0.75
-                            )
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        selectedProfileName = profile.name
-                    }
-                }
-            }
-        }
-        .velumPane()
-    }
-
-    // MARK: - Tab 2: Raw .conf
-
-    private var rawEditorTabView: some View {
+    private var rightCodeEditorPane: some View {
         let warnings = store.compiledProfile?.warnings ?? []
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text(store.rawProfileName.isEmpty ? "Active Profile" : "\(store.rawProfileName).conf")
+                Text(currentFilenameLabel)
                     .font(.subheadline.monospaced().weight(.semibold))
-                if store.rawProfileDirty {
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    #if !os(tvOS)
+                    .help(currentFilenameLabel)
+                    #endif
+                if isCurrentEditorDirty {
                     CapabilityChip("Unsaved", tint: .orange)
                 }
                 Spacer()
-                if let targetLine = navigation.rawEditorTargetLine {
+                if editorTarget == .activeProfile, let targetLine = navigation.rawEditorTargetLine {
                     Text("Line \(targetLine)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+                #if !os(macOS)
+                Button("Clean Surge") { runSanitize(name: nil) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("Save") { saveCurrentEditor() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                #endif
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+
+            if let sanitizeBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(.green)
+                    Text(sanitizeBanner)
+                        .font(.caption)
+                    Spacer()
+                    Button {
+                        self.sanitizeBanner = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
             }
 
-            if !warnings.isEmpty {
+            if editorTarget == .activeProfile && !warnings.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        Label("\(warnings.count) warnings", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.orange)
+                        Label(
+                            "\(warnings.count) warnings",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
                         ForEach(warnings) { warning in
                             Button {
                                 if let line = warning.line {
@@ -375,210 +481,182 @@ public struct ProfilesModulesDashboardView: View {
                         }
                     }
                 }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
             }
 
+            Divider()
+
+            editorBody
+                .id(currentEditorIdentity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var editorBody: some View {
+        switch editorTarget {
+        case .activeProfile:
             if let builder = VelumPlatformBridge.rawConfEditorBuilder {
                 builder(store, navigation)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
-                    )
             } else {
-                #if !os(tvOS)
-                TextEditor(
+                fallbackTextEditor(
                     text: Binding(
                         get: { store.rawProfileText },
                         set: { store.updateRawProfileDraft($0) }
                     )
                 )
-                .font(.system(.caption, design: .monospaced))
-                .autocorrectionDisabled()
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
-                )
-                #else
-                ScrollView {
-                    Text(store.rawProfileText)
-                        .font(.system(.caption, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                #endif
             }
-        }
-        .padding(14)
-    }
-
-    // MARK: - Tab 3: Modules
-
-    private var modulesTabView: some View {
-        VStack(spacing: 0) {
-            if store.modules.isEmpty {
-                ContentUnavailableView(
-                    "No Installed Modules",
-                    systemImage: "puzzlepiece.extension"
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                HStack(spacing: 0) {
-                    moduleListPane
-                        .frame(minWidth: 230, maxWidth: 290)
-                    Divider()
-                    moduleDetailPane
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-
-            Divider()
-
-            HStack(spacing: 12) {
-                Toggle(
-                    "Show modules menu in menu bar",
-                    isOn: $preferences.showModulesMenuInMenuBar
-                )
-                #if os(macOS)
-                .toggleStyle(.checkbox)
-                #endif
-                .controlSize(.small)
-                Spacer()
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-        }
-    }
-
-    private var moduleListPane: some View {
-        ScrollView {
-            VStack(spacing: 4) {
-                ForEach(store.modules) { mod in
-                    let isSelected = selectedModule?.id == mod.id
-                    HStack(spacing: 8) {
-                        Toggle(
-                            mod.name,
-                            isOn: Binding(
-                                get: { mod.enabled },
-                                set: { next in
-                                    Task { await store.setModuleEnabled(id: mod.id, enabled: next) }
-                                }
-                            )
-                        )
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .disabled(store.isBusy)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(mod.name)
-                                .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                                .lineLimit(1)
-                            Text("\(mod.rulesAdded) rules · \(mod.hostsAdded) hosts")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+        case let .detached(filename):
+            if let builder = VelumPlatformBridge.detachedConfEditorBuilder {
+                builder($detachedDraft) {
+                    Task {
+                        if await store.saveDetachedConfig(filename: filename, content: detachedDraft) {
+                            detachedOriginal = detachedDraft
                         }
-                        Spacer()
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        selectedModuleId = mod.id
                     }
                 }
+            } else {
+                fallbackTextEditor(text: $detachedDraft)
             }
-            .padding(10)
         }
     }
 
     @ViewBuilder
-    private var moduleDetailPane: some View {
-        if let mod = selectedModule {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(mod.name)
-                                .font(.title3.weight(.semibold))
-                            Text(mod.id)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Remove", role: .destructive) {
-                            Task {
-                                await store.removeModule(id: mod.id)
-                                selectedModuleId = store.modules.first?.id
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(store.isBusy)
-                    }
+    private func fallbackTextEditor(text: Binding<String>) -> some View {
+        #if !os(tvOS)
+        TextEditor(text: text)
+            .font(.system(.caption, design: .monospaced))
+            .autocorrectionDisabled()
+            .padding(6)
+        #else
+        ScrollView {
+            Text(text.wrappedValue)
+                .font(.system(.caption, design: .monospaced))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+        }
+        #endif
+    }
 
-                    if let desc = mod.description, !desc.isEmpty {
-                        Text(desc)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
+    // MARK: - Actions
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        let statusText: String = {
-                            if let reason = mod.skippedReason, !reason.isEmpty {
-                                return "Skipped (\(reason))"
-                            }
-                            return mod.applied ? "Applied" : "Disabled"
-                        }()
-                        detailRow("Status", value: statusText)
-                        detailRow(
-                            "Overlay Summary",
-                            value: "\(mod.rulesAdded) rules, \(mod.generalKeysApplied) general keys, \(mod.hostsAdded) hosts"
-                        )
-                        if let url = mod.urlRedacted, !url.isEmpty {
-                            detailRow("Source", value: url)
-                        }
-                        if !mod.ignoredSections.isEmpty {
-                            detailRow(
-                                "Ignored Sections",
-                                value: mod.ignoredSections.joined(separator: ", ")
-                            )
-                        }
-                    }
-                    .velumPane()
-
-                    if !mod.arguments.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            VelumSectionEyebrow("Arguments")
-                            ForEach(mod.arguments.keys.sorted(), id: \.self) { key in
-                                detailRow(key, value: mod.arguments[key] ?? "")
-                            }
-                        }
-                        .velumPane()
-                    }
-                }
-                .padding(16)
-            }
+    private func requestSwitchToProfile(_ profile: ProfileInfo) {
+        if profile.active && editorTarget == .activeProfile {
+            return
+        }
+        if isCurrentEditorDirty {
+            pendingEditorTarget = .activeProfile
+            pendingSwitchProfileName = profile.active ? nil : profile.name
+            showUnsavedSwitchAlert = true
+            return
+        }
+        if profile.active {
+            editorTarget = .activeProfile
         } else {
-            ContentUnavailableView("Select a Module", systemImage: "puzzlepiece.extension")
+            Task {
+                await store.switchProfile(name: profile.name)
+                await store.refreshDetachedConfigs()
+                editorTarget = .activeProfile
+            }
         }
     }
 
-    private func detailRow(_ label: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 115, alignment: .leading)
-            Text(value)
-                .font(.caption.monospaced())
-                #if !os(tvOS)
-                .textSelection(.enabled)
-                #endif
-            Spacer()
+    private func requestOpenDetachedFile(_ filename: String) {
+        if editorTarget == .detached(filename) {
+            return
+        }
+        if isCurrentEditorDirty {
+            pendingEditorTarget = .detached(filename)
+            pendingSwitchProfileName = nil
+            showUnsavedSwitchAlert = true
+            return
+        }
+        openDetachedFile(filename)
+    }
+
+    private func performPendingSwitch() {
+        let nextTarget = pendingEditorTarget
+        let switchProfile = pendingSwitchProfileName
+        pendingEditorTarget = nil
+        pendingSwitchProfileName = nil
+
+        if let switchProfile {
+            Task {
+                await store.switchProfile(name: switchProfile)
+                await store.refreshDetachedConfigs()
+                editorTarget = .activeProfile
+            }
+            return
+        }
+        guard let nextTarget else { return }
+        switch nextTarget {
+        case .activeProfile:
+            editorTarget = .activeProfile
+        case let .detached(filename):
+            openDetachedFile(filename)
+        }
+    }
+
+    private func openDetachedFile(_ filename: String) {
+        Task {
+            if let text = await store.loadDetachedConfig(filename: filename) {
+                detachedDraft = text
+                detachedOriginal = text
+                editorTarget = .detached(filename)
+            }
+        }
+    }
+
+    private func revertCurrentEditor() {
+        switch editorTarget {
+        case .activeProfile:
+            Task { await store.refreshRawProfile(force: true) }
+        case .detached:
+            detachedDraft = detachedOriginal
+        }
+    }
+
+    private func saveCurrentEditor() {
+        Task { _ = await saveCurrentEditorAsync() }
+    }
+
+    private func saveCurrentEditorAsync() async -> Bool {
+        switch editorTarget {
+        case .activeProfile:
+            return await store.saveRawProfile()
+        case let .detached(filename):
+            let ok = await store.saveDetachedConfig(filename: filename, content: detachedDraft)
+            if ok {
+                detachedOriginal = detachedDraft
+            }
+            return ok
+        }
+    }
+
+    private func runSanitize(name: String?) {
+        Task {
+            if let summary = await store.sanitizeProfile(name: name) {
+                if case let .detached(filename) = editorTarget {
+                    if let refreshed = await store.loadDetachedConfig(filename: filename) {
+                        detachedDraft = refreshed
+                        detachedOriginal = refreshed
+                    } else {
+                        editorTarget = .activeProfile
+                    }
+                }
+                if summary.totalChanges == 0 {
+                    sanitizeBanner = "Profile is already clean (0 unsupported Surge items found)."
+                } else {
+                    sanitizeBanner =
+                        "Cleaned \(summary.removedSections.count) sections, "
+                        + "\(summary.removedProxies.count) proxies, "
+                        + "\(summary.removedRules) rules"
+                        + (summary.removedGeneralKeys.isEmpty
+                            ? ""
+                            : ", \(summary.removedGeneralKeys.count) keys")
+                }
+            }
         }
     }
 
@@ -598,7 +676,6 @@ public struct ProfilesModulesDashboardView: View {
                     let trimmed = newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
                         if await store.createProfile(name: trimmed) {
-                            selectedProfileName = trimmed
                             showCreateSheet = false
                         }
                     }
@@ -685,12 +762,10 @@ public struct ProfilesModulesDashboardView: View {
             _ = await store.updateDaemonSettings(
                 DaemonSettingsPatch(profileDir: chosenPath)
             )
+            await store.refreshDetachedConfigs()
         }
     }
 
-    /// Best-effort ACL grant allowing the unprivileged `_velum` daemon user to read and update
-    /// `.conf` profiles stored inside the user's home directory; ignores `chmod` failures cleanly
-    /// in dev environments where `_velum` does not exist.
     private func grantVelumAclIfInsideHome(directoryPath: String) {
         let home = NSHomeDirectory()
         guard directoryPath == home || directoryPath.hasPrefix(home + "/") else { return }
@@ -703,7 +778,7 @@ public struct ProfilesModulesDashboardView: View {
         let fileAcl =
             "user:_velum allow read,write,readattr,writeattr,readextattr,writeextattr,readsecurity"
         if let items = try? FileManager.default.contentsOfDirectory(atPath: directoryPath) {
-            for item in items where item.hasSuffix(".conf") {
+            for item in items where item.hasSuffix(".conf") || item.hasSuffix(".dconf") {
                 let fullPath = (directoryPath as NSString).appendingPathComponent(item)
                 runBestEffortChmod(acl: fileAcl, path: fullPath)
             }
@@ -724,6 +799,801 @@ public struct ProfilesModulesDashboardView: View {
         }
     }
     #endif
+}
+
+// MARK: - Modules & Hosts Section (Cmd+7, V011)
+
+/// Dedicated `Modules & Hosts` section (`Cmd+7`) separating runtime `.sgmodule` overlays (with
+/// interactive `{{{arg}}}` editors) and local `[Host]` mappings cleanly from raw profile editing
+/// (`V011`).
+public struct ModulesAndHostsDashboardView: View {
+    @Bindable public var store: VelumStore
+    @Bindable public var navigation: VelumNavigationState
+
+    private enum SubSection: String, CaseIterable, Identifiable {
+        case modules = "Modules"
+        case hosts = "Host Mappings"
+        var id: String { rawValue }
+    }
+
+    @State private var subSection: SubSection = .modules
+    @State private var preferences = VelumPreferences.shared
+    @State private var selectedModuleId: String? = nil
+    @State private var showInstallModuleSheet: Bool = false
+    @State private var draftModuleId: String? = nil
+    @State private var draftModuleArgs: [String: String] = [:]
+    @State private var newArgKey: String = ""
+    @State private var newArgValue: String = ""
+    @State private var showAddArgRow: Bool = false
+
+    // Module source (.sgmodule) viewer/editor & remote refresh state
+    @State private var loadedModuleSourceId: String? = nil
+    @State private var moduleSourceDraft: String = ""
+    @State private var moduleSourceOriginal: String = ""
+    @State private var isLoadingModuleSource: Bool = false
+    @State private var moduleSourceSavedNotice: Bool = false
+    @State private var updatingModuleTarget: String? = nil
+
+    // Local [Host] state
+    @State private var showAddHostSheet: Bool = false
+    @State private var editingOriginalHost: String? = nil
+    @State private var newHostPattern: String = ""
+    @State private var newHostValue: String = ""
+
+    public init(store: VelumStore, navigation: VelumNavigationState) {
+        self.store = store
+        self.navigation = navigation
+    }
+
+    private var selectedModule: ModuleView? {
+        guard let selectedModuleId else { return store.modules.first }
+        return store.modules.first(where: { $0.id == selectedModuleId }) ?? store.modules.first
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            #if !os(macOS)
+            HStack {
+                Picker("Section", selection: $subSection) {
+                    ForEach(SubSection.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Spacer()
+                if subSection == .modules {
+                    if hasRemoteModules {
+                        Button(updatingModuleTarget == "__all__" ? "Updating..." : "Update All") {
+                            triggerRemoteModuleRefresh(id: nil)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.isBusy || updatingModuleTarget != nil)
+                    }
+                    Button("+ Install .sgmodule...") { showInstallModuleSheet = true }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                } else {
+                    Button("+ Add Host...") { openAddHost() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            Divider()
+            #endif
+
+            Group {
+                switch subSection {
+                case .modules:
+                    modulesBody
+                case .hosts:
+                    hostsBody
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("Section", selection: $subSection) {
+                    ForEach(SubSection.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 220)
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                if subSection == .modules {
+                    VelumToolbarSecondaryButton(
+                        title: updatingModuleTarget == "__all__" ? "Updating..." : "Update All",
+                        systemImage: "arrow.clockwise",
+                        helpText: "Refresh all remote HTTP(S) modules (also auto-checked every 12h)",
+                        isDisabled: store.isBusy || updatingModuleTarget != nil || !hasRemoteModules
+                    ) {
+                        triggerRemoteModuleRefresh(id: nil)
+                    }
+                }
+
+                VelumToolbarPrimaryButton(
+                    title: subSection == .modules ? "Install Module..." : "Add Host...",
+                    systemImage: "plus"
+                ) {
+                    if subSection == .modules {
+                        showInstallModuleSheet = true
+                    } else {
+                        openAddHost()
+                    }
+                }
+            }
+        }
+        #endif
+        .task {
+            await store.refreshModules()
+            await store.refreshCompiledProfile()
+            if selectedModuleId == nil {
+                selectedModuleId = store.modules.first?.id
+            }
+        }
+        .sheet(isPresented: $showInstallModuleSheet) {
+            InstallSgModuleSheet(store: store, isPresented: $showInstallModuleSheet)
+        }
+        .sheet(isPresented: $showAddHostSheet) {
+            hostEditorSheet
+        }
+    }
+
+    // MARK: - Modules View
+
+    private var modulesBody: some View {
+        Group {
+            if store.modules.isEmpty {
+                ContentUnavailableView(
+                    "No Installed Modules",
+                    systemImage: "puzzlepiece.extension"
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .velumCanvasBackground()
+            } else {
+                HStack(spacing: 0) {
+                    moduleListPane
+                        .frame(minWidth: 235, maxWidth: 285)
+                    Divider()
+                    moduleDetailPane
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .velumCanvasBackground()
+                }
+            }
+        }
+    }
+
+    public struct ModuleOverlayPresentation: Equatable, Sendable {
+        public let listSubtitle: String
+        public let statusText: String
+        public let overlaySummary: String
+        public let isUnsupportedWarning: Bool
+
+        public init(
+            listSubtitle: String,
+            statusText: String,
+            overlaySummary: String,
+            isUnsupportedWarning: Bool
+        ) {
+            self.listSubtitle = listSubtitle
+            self.statusText = statusText
+            self.overlaySummary = overlaySummary
+            self.isUnsupportedWarning = isUnsupportedWarning
+        }
+    }
+
+    /// Formats truthful, non-zero module overlay summaries so `[General]`-only modules, native
+    /// raw-TCP HTTP-engine modules, and unsupported MITM/Rewrite modules never display misleading
+    /// `"0 rules · 0 hosts"` counters (`V011`).
+    public static func describeOverlay(for mod: ModuleView) -> ModuleOverlayPresentation {
+        if !mod.enabled {
+            return ModuleOverlayPresentation(
+                listSubtitle: "Disabled",
+                statusText: "Disabled",
+                overlaySummary: "Enable this module to apply its runtime overlay",
+                isUnsupportedWarning: false
+            )
+        }
+        if !mod.applied, let reason = mod.skippedReason, !reason.isEmpty {
+            return ModuleOverlayPresentation(
+                listSubtitle: "Skipped",
+                statusText: "Skipped (\(reason))",
+                overlaySummary: reason,
+                isUnsupportedWarning: true
+            )
+        }
+
+        var listParts: [String] = []
+        var detailParts: [String] = []
+        if mod.generalKeysApplied > 0 {
+            let n = mod.generalKeysApplied
+            listParts.append("\(n) \(n == 1 ? "setting" : "settings")")
+            detailParts.append("\(n) general \(n == 1 ? "key" : "keys")")
+        }
+        if mod.rulesAdded > 0 {
+            let n = mod.rulesAdded
+            let text = "\(n) \(n == 1 ? "rule" : "rules")"
+            listParts.append(text)
+            detailParts.append(text)
+        }
+        if mod.hostsAdded > 0 {
+            let n = mod.hostsAdded
+            let text = "\(n) \(n == 1 ? "host" : "hosts")"
+            listParts.append(text)
+            detailParts.append(text)
+        }
+
+        if !listParts.isEmpty {
+            var summary = detailParts.joined(separator: ", ")
+            if !mod.ignoredSections.isEmpty {
+                summary += " (skipped: \(mod.ignoredSections.joined(separator: ", ")))"
+            }
+            return ModuleOverlayPresentation(
+                listSubtitle: listParts.joined(separator: " \u{00B7} "),
+                statusText: "Applied",
+                overlaySummary: summary,
+                isUnsupportedWarning: false
+            )
+        }
+
+        if !mod.ignoredSections.isEmpty {
+            let joined = mod.ignoredSections.joined(separator: ", ")
+            return ModuleOverlayPresentation(
+                listSubtitle: "Unsupported (\(joined))",
+                statusText: "Skipped (unsupported Surge sections)",
+                overlaySummary: "Out-of-scope sections ignored: \(joined)",
+                isUnsupportedWarning: true
+            )
+        }
+
+        return ModuleOverlayPresentation(
+            listSubtitle: "Native default",
+            statusText: "Active (built-in default)",
+            overlaySummary: "No extra overlay needed (Velum forwards raw TCP natively without an L7 HTTP engine)",
+            isUnsupportedWarning: false
+        )
+    }
+
+    private var hasRemoteModules: Bool {
+        store.modules.contains { ($0.urlRedacted ?? "").isEmpty == false }
+    }
+
+    private func triggerRemoteModuleRefresh(id: String?) {
+        let marker = id ?? "__all__"
+        updatingModuleTarget = marker
+        Task {
+            defer { updatingModuleTarget = nil }
+            let ok = await store.refreshRemoteModules(id: id)
+            if ok, let curId = selectedModule?.id, id == nil || id == curId {
+                loadedModuleSourceId = nil
+                await loadModuleSource(for: curId)
+            }
+        }
+    }
+
+    private var moduleListPane: some View {
+        List(store.modules, selection: $selectedModuleId) { mod in
+            let isSelected = selectedModule?.id == mod.id
+            let info = Self.describeOverlay(for: mod)
+            let subtitleWithTime: String = {
+                guard let ts = mod.updatedUnixSecs else { return info.listSubtitle }
+                return "\(info.listSubtitle) \u{00B7} \(VelumFormatters.unixSeconds(ts))"
+            }()
+            HStack(spacing: 8) {
+                Toggle(
+                    mod.name,
+                    isOn: Binding(
+                        get: { mod.enabled },
+                        set: { next in
+                            Task { await store.setModuleEnabled(id: mod.id, enabled: next) }
+                        }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .disabled(store.isBusy)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(mod.name)
+                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                        .lineLimit(1)
+                    Text(subtitleWithTime)
+                        .font(.caption2)
+                        .foregroundStyle(info.isUnsupportedWarning ? Color.orange : Color.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 2)
+            .tag(mod.id)
+            #if !os(tvOS)
+            .help(
+                "\(mod.name) (\(mod.id))\n\(info.overlaySummary)\nUpdated: \(VelumFormatters.unixSeconds(mod.updatedUnixSecs))"
+            )
+            #endif
+        }
+        #if os(macOS)
+        .listStyle(.inset)
+        #endif
+    }
+
+    @ViewBuilder
+    private var moduleDetailPane: some View {
+        if let mod = selectedModule {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(mod.name)
+                                .font(.title3.weight(.semibold))
+                                #if !os(tvOS)
+                                .help(mod.name)
+                                #endif
+                            Text(mod.id)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if let url = mod.urlRedacted, !url.isEmpty {
+                            let isUpdatingThis =
+                                updatingModuleTarget == mod.id || updatingModuleTarget == "__all__"
+                            Button {
+                                triggerRemoteModuleRefresh(id: mod.id)
+                            } label: {
+                                Label(
+                                    isUpdatingThis ? "Updating..." : "Update",
+                                    systemImage: "arrow.clockwise"
+                                )
+                                .lineLimit(1)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .disabled(store.isBusy || updatingModuleTarget != nil)
+                            #if !os(tvOS)
+                            .help("Fetch latest module from \(url)")
+                            #endif
+                        }
+                        Button("Remove", role: .destructive) {
+                            Task {
+                                await store.removeModule(id: mod.id)
+                                selectedModuleId = store.modules.first?.id
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(store.isBusy)
+                    }
+
+                    if let desc = mod.description, !desc.isEmpty {
+                        Text(desc.replacingOccurrences(of: "\\n", with: "\n"))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        let info = Self.describeOverlay(for: mod)
+                        let hasRemoteUrl = (mod.urlRedacted ?? "").isEmpty == false
+                        let updatedSummary: String = {
+                            let tsText = VelumFormatters.unixSeconds(mod.updatedUnixSecs)
+                            return hasRemoteUrl
+                                ? "\(tsText) (auto-refresh every 12h)"
+                                : "\(tsText) (local file)"
+                        }()
+                        detailRow("Status", value: info.statusText)
+                        detailRow("Effect", value: info.overlaySummary)
+                        detailRow("Updated", value: updatedSummary)
+                        if let url = mod.urlRedacted, !url.isEmpty {
+                            detailRow("Source", value: url)
+                        }
+                    }
+                    .velumPane()
+
+                    moduleArgumentsCard(for: mod)
+
+                    moduleSourceEditorCard(for: mod)
+                }
+                .padding(16)
+            }
+            .onAppear {
+                syncDraftModuleArgs(for: mod)
+            }
+            .onChange(of: mod.id) { _, _ in
+                syncDraftModuleArgs(for: mod)
+            }
+            .onChange(of: mod.arguments) { _, _ in
+                syncDraftModuleArgs(for: mod)
+            }
+            .task(id: mod.id) {
+                await loadModuleSource(for: mod.id)
+            }
+            .onChange(of: moduleSourceDraft) { _, next in
+                if next != moduleSourceOriginal {
+                    moduleSourceSavedNotice = false
+                }
+            }
+        } else {
+            ContentUnavailableView("Select a Module", systemImage: "puzzlepiece.extension")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func syncDraftModuleArgs(for mod: ModuleView) {
+        draftModuleId = mod.id
+        draftModuleArgs = mod.arguments
+        showAddArgRow = false
+        newArgKey = ""
+        newArgValue = ""
+    }
+
+    private func loadModuleSource(for id: String) async {
+        guard loadedModuleSourceId != id else { return }
+        isLoadingModuleSource = true
+        moduleSourceSavedNotice = false
+        let content = await store.loadModuleContent(id: id)
+        guard selectedModule?.id == id else {
+            isLoadingModuleSource = false
+            return
+        }
+        let text = content ?? ""
+        loadedModuleSourceId = id
+        moduleSourceOriginal = text
+        moduleSourceDraft = text
+        isLoadingModuleSource = false
+    }
+
+    private func saveModuleSource(for id: String) {
+        let draft = moduleSourceDraft
+        Task {
+            if await store.saveModuleContent(id: id, content: draft) {
+                moduleSourceOriginal = draft
+                moduleSourceSavedNotice = true
+            }
+        }
+    }
+
+    private func moduleSourceEditorCard(for mod: ModuleView) -> some View {
+        let isEdited = loadedModuleSourceId == mod.id && moduleSourceDraft != moduleSourceOriginal
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                VelumSectionEyebrow("Module Source (.sgmodule)")
+                Text("\(mod.id).sgmodule")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    #if !os(tvOS)
+                    .help("\(mod.id).sgmodule")
+                    #endif
+                if isEdited {
+                    CapabilityChip("Edited", tint: .orange)
+                } else if moduleSourceSavedNotice && loadedModuleSourceId == mod.id {
+                    CapabilityChip("Saved & Applied", tint: .green)
+                }
+                Spacer()
+                Button("Revert") {
+                    moduleSourceDraft = moduleSourceOriginal
+                    moduleSourceSavedNotice = false
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
+                .disabled(!isEdited || store.isBusy || isLoadingModuleSource)
+
+                Button("Save & Apply") {
+                    saveModuleSource(for: mod.id)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
+                .disabled(store.isBusy || isLoadingModuleSource || loadedModuleSourceId != mod.id)
+            }
+
+            if isLoadingModuleSource && loadedModuleSourceId != mod.id {
+                ProgressView("Loading module source...")
+                    .frame(maxWidth: .infinity, minHeight: 300)
+            } else if let builder = VelumPlatformBridge.detachedConfEditorBuilder {
+                builder($moduleSourceDraft) {
+                    saveModuleSource(for: mod.id)
+                }
+                .id("sgmodule-source:\(mod.id):\(loadedModuleSourceId ?? "")")
+                .frame(maxWidth: .infinity, minHeight: 300)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.7)
+                )
+            } else {
+                #if !os(tvOS)
+                TextEditor(text: $moduleSourceDraft)
+                    .font(.system(.caption, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .frame(maxWidth: .infinity, minHeight: 300)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.7)
+                    )
+                #else
+                ScrollView {
+                    Text(moduleSourceDraft)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
+                .frame(maxWidth: .infinity, minHeight: 300)
+                #endif
+            }
+        }
+        .velumPane()
+    }
+
+    private func moduleArgumentsCard(for mod: ModuleView) -> some View {
+        let allKeys = Array(
+            Set(mod.defaultArguments.keys)
+                .union(mod.arguments.keys)
+                .union(draftModuleId == mod.id ? Array(draftModuleArgs.keys) : [])
+        ).sorted()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VelumSectionEyebrow("Module Arguments")
+                Spacer()
+                Button("+ Add Argument") {
+                    showAddArgRow.toggle()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
+
+                Button("Save Arguments") {
+                    var payload: [String: String] = [:]
+                    for (k, v) in draftModuleArgs {
+                        let keyTrim = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let valTrim = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !keyTrim.isEmpty && !valTrim.isEmpty {
+                            payload[keyTrim] = valTrim
+                        }
+                    }
+                    Task {
+                        _ = await store.setModuleArguments(id: mod.id, arguments: payload)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
+                .disabled(store.isBusy)
+            }
+
+            if allKeys.isEmpty && !showAddArgRow {
+                Text("No template arguments declared. Add an argument override for {{{key}}} placeholders.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(allKeys, id: \.self) { key in
+                        let defaultVal = mod.defaultArguments[key]
+                        let hasOverride = draftModuleArgs[key] != nil
+                        HStack(spacing: 8) {
+                            Text(key)
+                                .font(.caption.monospaced().weight(.medium))
+                                .frame(width: 130, alignment: .leading)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                #if !os(tvOS)
+                                .help(key)
+                                #endif
+
+                            TextField(
+                                defaultVal.map { "Default: \($0)" } ?? "Value",
+                                text: Binding(
+                                    get: { draftModuleArgs[key] ?? "" },
+                                    set: { next in
+                                        if next.isEmpty {
+                                            draftModuleArgs.removeValue(forKey: key)
+                                        } else {
+                                            draftModuleArgs[key] = next
+                                        }
+                                    }
+                                )
+                            )
+                            .velumRoundedTextField()
+                            .controlSize(.small)
+                            .font(.caption.monospaced())
+
+                            if hasOverride {
+                                Button {
+                                    draftModuleArgs.removeValue(forKey: key)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove override")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if showAddArgRow {
+                HStack(spacing: 8) {
+                    TextField("Argument key", text: $newArgKey)
+                        .velumRoundedTextField()
+                        .controlSize(.small)
+                        .font(.caption.monospaced())
+                        .frame(width: 130)
+                    TextField("Override value", text: $newArgValue)
+                        .velumRoundedTextField()
+                        .controlSize(.small)
+                        .font(.caption.monospaced())
+                    Button("Add") {
+                        let k = newArgKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let v = newArgValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !k.isEmpty && !v.isEmpty {
+                            draftModuleArgs[k] = v
+                            newArgKey = ""
+                            newArgValue = ""
+                            showAddArgRow = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(
+                        newArgKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || newArgValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+            }
+        }
+        .velumPane()
+    }
+
+    private func detailRow(_ label: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 115, alignment: .leading)
+            Text(value)
+                .font(.caption.monospaced())
+                #if !os(tvOS)
+                .textSelection(.enabled)
+                #endif
+            Spacer()
+        }
+    }
+
+    // MARK: - Local [Host] Mappings View
+
+    private var hostsBody: some View {
+        let hosts = store.compiledProfile?.hosts ?? []
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if hosts.isEmpty {
+                    ContentUnavailableView(
+                        "No Local [Host] Mappings",
+                        systemImage: "list.bullet.rectangle"
+                    )
+                    .padding(.vertical, 40)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(hosts.enumerated()), id: \.element.id) { idx, entry in
+                            HStack(spacing: 12) {
+                                Text(entry.host)
+                                    .font(.system(size: 12.5, weight: .medium).monospaced())
+                                    .frame(minWidth: 200, alignment: .leading)
+                                Text(entry.value.surgeText)
+                                    .font(.system(size: 12.5).monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    #if !os(tvOS)
+                                    .help("\(entry.host) = \(entry.value.surgeText)")
+                                    #endif
+                                Spacer()
+                                Button("Edit") {
+                                    editingOriginalHost = entry.host
+                                    newHostPattern = entry.host
+                                    newHostValue = entry.value.surgeText
+                                    showAddHostSheet = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+
+                                Button(role: .destructive) {
+                                    Task {
+                                        _ = await store.applyMutations([
+                                            .removeHost(host: entry.host)
+                                        ])
+                                    }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+
+                            if idx < hosts.count - 1 {
+                                Divider()
+                            }
+                        }
+                    }
+                    .velumPane(padding: 0)
+                }
+            }
+            .padding(16)
+        }
+        .velumCanvasBackground()
+    }
+
+    private func openAddHost() {
+        editingOriginalHost = nil
+        newHostPattern = ""
+        newHostValue = ""
+        showAddHostSheet = true
+    }
+
+    private var hostEditorSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(editingOriginalHost == nil ? "Add [Host] Mapping" : "Edit [Host] Mapping")
+                .font(.headline)
+            TextField("Host pattern (e.g. *.lan or router.local)", text: $newHostPattern)
+                .velumRoundedTextField()
+                .font(.caption.monospaced())
+            TextField("Target (IP, alias, or server:1.1.1.1)", text: $newHostValue)
+                .velumRoundedTextField()
+                .font(.caption.monospaced())
+            HStack {
+                Spacer()
+                Button("Cancel") { showAddHostSheet = false }
+                    .buttonStyle(.bordered)
+                Button("Save") {
+                    saveHostMapping()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(
+                    store.isBusy
+                        || newHostPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || newHostValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+        }
+        .padding(18)
+        #if os(macOS)
+        .frame(minWidth: 420)
+        #endif
+    }
+
+    private func saveHostMapping() {
+        let pattern = newHostPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = newHostValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pattern.isEmpty, !value.isEmpty else { return }
+        var muts: [ConfigMutation] = []
+        if let orig = editingOriginalHost, orig != pattern {
+            muts.append(.removeHost(host: orig))
+        }
+        muts.append(.upsertHost(host: pattern, value: value))
+        Task {
+            if await store.applyMutations(muts) {
+                showAddHostSheet = false
+            }
+        }
+    }
 }
 
 private struct InstallSgModuleSheet: View {
@@ -774,16 +1644,31 @@ private struct InstallSgModuleSheet: View {
                 TextField("https://example.com/module.sgmodule", text: $remoteUrl)
                     .velumRoundedTextField()
             } else {
-                #if os(macOS)
-                HStack {
+                HStack(spacing: 8) {
+                    #if os(macOS)
                     Button("Choose .sgmodule File...") {
                         showFileImporter = true
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    #endif
+                    Button("Use Starter Template") {
+                        rawContent = """
+                        #!name=Custom Module
+                        #!desc=Custom runtime overlay
+                        #!system=mac
+
+                        [General]
+
+                        [Host]
+
+                        [Rule]
+                        """
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     Spacer()
                 }
-                #endif
                 #if !os(tvOS)
                 TextEditor(text: $rawContent)
                     .font(.system(.caption, design: .monospaced))

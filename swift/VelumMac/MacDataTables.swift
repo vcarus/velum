@@ -27,6 +27,9 @@ public enum MacNativeComponentsRegistrar {
         VelumPlatformBridge.rawConfEditorBuilder = { store, navigation in
             AnyView(MacConfTextView(store: store, navigation: navigation))
         }
+        VelumPlatformBridge.detachedConfEditorBuilder = { textBinding, onSave in
+            AnyView(MacConfTextView(text: textBinding, onSave: onSave))
+        }
     }
 }
 
@@ -82,6 +85,8 @@ private func policyColor(for policy: String) -> NSColor {
 @MainActor
 private func makeBaseScrollView(documentView: NSView) -> NSScrollView {
     let scrollView = NSScrollView()
+    scrollView.automaticallyAdjustsContentInsets = false
+    scrollView.contentInsets = NSEdgeInsetsZero
     scrollView.hasVerticalScroller = true
     scrollView.hasHorizontalScroller = false
     scrollView.autohidesScrollers = true
@@ -159,11 +164,13 @@ private func reusableTextCell(
 
 // MARK: - 1. High-Density Requests NSTableView (V008)
 
-/// Subclass intercepting Space to pause or resume live request stream updates without interfering
-/// with standard Up/Down arrow row selection (`V008`).
+/// Subclass intercepting Space to pause/resume live request stream updates and Escape to clear
+/// selection and dismiss the trailing inspector without interfering with arrow navigation (`V008`,
+/// `V011`).
 @MainActor
 private final class RequestsKeyHandlingTableView: NSTableView {
     var onSpacePressed: (() -> Void)?
+    var onEscapePressed: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
         let disallowed: NSEvent.ModifierFlags = [.command, .control, .option]
@@ -171,6 +178,12 @@ private final class RequestsKeyHandlingTableView: NSTableView {
            event.modifierFlags.intersection(disallowed).isEmpty
         {
             onSpacePressed?()
+            return
+        }
+        if event.keyCode == 53,
+           event.modifierFlags.intersection(disallowed).isEmpty
+        {
+            onEscapePressed?()
             return
         }
         super.keyDown(with: event)
@@ -197,79 +210,96 @@ public struct MacRequestsTableView: NSViewRepresentable {
     public func makeNSView(context: Context) -> NSScrollView {
         let tableView = RequestsKeyHandlingTableView()
         configureDenseTableView(tableView, rowHeight: 23)
+        // Proportional column autoresizing keeps all 9 columns (including Up, Down, and Traffic)
+        // visible simultaneously across window widths without horizontal clipping (`V011`).
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.intercellSpacing = NSSize(width: 6, height: 0)
         tableView.dataSource = context.coordinator
         tableView.delegate = context.coordinator
         tableView.onSpacePressed = { [weak coordinator = context.coordinator] in
             coordinator?.togglePause()
+        }
+        tableView.onEscapePressed = { [weak coordinator = context.coordinator] in
+            coordinator?.clearSelection()
         }
 
         let columns: [NSTableColumn] = [
             makeColumn(
                 id: "id",
                 title: "ID",
-                width: 58,
-                minWidth: 48,
-                maxWidth: 76,
+                width: 50,
+                minWidth: 46,
+                maxWidth: 68,
                 sortKey: "flowId",
                 ascending: false
             ),
             makeColumn(
                 id: "client",
                 title: "Client",
-                width: 128,
-                minWidth: 92,
-                maxWidth: 240,
+                width: 104,
+                minWidth: 82,
+                maxWidth: 185,
                 sortKey: "client",
                 ascending: true
             ),
             makeColumn(
                 id: "target",
                 title: "Target",
-                width: 220,
-                minWidth: 140,
-                maxWidth: 960,
+                width: 188,
+                minWidth: 126,
+                maxWidth: 640,
                 sortKey: "target",
                 ascending: true
             ),
             makeColumn(
                 id: "proto",
                 title: "Proto",
-                width: 48,
-                minWidth: 42,
-                maxWidth: 64
+                width: 44,
+                minWidth: 40,
+                maxWidth: 54
             ),
             makeColumn(
                 id: "policy",
                 title: "Policy",
-                width: 105,
-                minWidth: 76,
-                maxWidth: 200,
+                width: 88,
+                minWidth: 68,
+                maxWidth: 165,
                 sortKey: "policy",
                 ascending: true
             ),
             makeColumn(
                 id: "rule",
                 title: "Rule",
-                width: 160,
-                minWidth: 100,
-                maxWidth: 420
+                width: 128,
+                minWidth: 90,
+                maxWidth: 360
             ),
             makeColumn(
-                id: "rate",
-                title: "Rate",
-                width: 82,
-                minWidth: 68,
-                maxWidth: 112,
+                id: "up_rate",
+                title: "Up",
+                width: 72,
+                minWidth: 60,
+                maxWidth: 98,
                 alignment: .right,
-                sortKey: "rate",
+                sortKey: "upRate",
+                ascending: false
+            ),
+            makeColumn(
+                id: "down_rate",
+                title: "Down",
+                width: 72,
+                minWidth: 60,
+                maxWidth: 98,
+                alignment: .right,
+                sortKey: "downRate",
                 ascending: false
             ),
             makeColumn(
                 id: "traffic",
                 title: "Traffic",
-                width: 112,
-                minWidth: 88,
-                maxWidth: 160,
+                width: 74,
+                minWidth: 66,
+                maxWidth: 116,
                 alignment: .right,
                 sortKey: "traffic",
                 ascending: false
@@ -326,6 +356,10 @@ public struct MacRequestsTableView: NSViewRepresentable {
             store.isRequestsPaused.toggle()
         }
 
+        func clearSelection() {
+            store.selectedFlowId = nil
+        }
+
         func update(rows: [ConnectionSnapshot], selectedFlowId: UInt64?) {
             rawRows = rows
             rebuildSortedRows()
@@ -358,6 +392,14 @@ public struct MacRequestsTableView: NSViewRepresentable {
                 case "policy":
                     let cmp = a.ruleAction.localizedCaseInsensitiveCompare(b.ruleAction)
                     return cmp == .orderedSame ? lhs.flowId > rhs.flowId : cmp == .orderedAscending
+                case "upRate":
+                    let aRate = rates[a.flowId]?.txBps ?? 0
+                    let bRate = rates[b.flowId]?.txBps ?? 0
+                    return aRate == bRate ? lhs.flowId > rhs.flowId : aRate < bRate
+                case "downRate":
+                    let aRate = rates[a.flowId]?.rxBps ?? 0
+                    let bRate = rates[b.flowId]?.rxBps ?? 0
+                    return aRate == bRate ? lhs.flowId > rhs.flowId : aRate < bRate
                 case "rate":
                     let aRate = rates[a.flowId]?.totalBps ?? 0
                     let bRate = rates[b.flowId]?.totalBps ?? 0
@@ -456,6 +498,9 @@ public struct MacRequestsTableView: NSViewRepresentable {
                 let cell = reusableTextCell(in: tableView, id: colId, font: mediumFont)
                 cell.textField?.stringValue = conn.ruleAction
                 cell.textField?.textColor = policyColor(for: conn.ruleAction)
+                cell.toolTip = conn.outboundChain.isEmpty
+                    ? conn.ruleAction
+                    : conn.outboundChain.joined(separator: " -> ")
                 return cell
             case "rule":
                 let cell = reusableTextCell(in: tableView, id: colId, font: monoRegular)
@@ -463,21 +508,39 @@ public struct MacRequestsTableView: NSViewRepresentable {
                 cell.textField?.textColor = .secondaryLabelColor
                 cell.toolTip = conn.ruleSummary
                 return cell
-            case "rate":
+            case "up_rate":
                 let cell = reusableTextCell(
                     in: tableView,
                     id: colId,
                     font: monoDigit,
                     alignment: .right
                 )
-                let rate = store.flowRates[conn.flowId]?.totalBps ?? 0
-                if rate > 0 {
-                    cell.textField?.stringValue = VelumFormatters.compactRate(rate)
+                let upBps = store.flowRates[conn.flowId]?.txBps ?? 0
+                if upBps > 0 {
+                    cell.textField?.stringValue = VelumFormatters.compactRate(upBps)
                     cell.textField?.textColor = .labelColor
                 } else {
                     cell.textField?.stringValue = "-"
                     cell.textField?.textColor = .tertiaryLabelColor
                 }
+                cell.toolTip = "Upload: \(VelumFormatters.rate(upBps))"
+                return cell
+            case "down_rate":
+                let cell = reusableTextCell(
+                    in: tableView,
+                    id: colId,
+                    font: monoDigit,
+                    alignment: .right
+                )
+                let downBps = store.flowRates[conn.flowId]?.rxBps ?? 0
+                if downBps > 0 {
+                    cell.textField?.stringValue = VelumFormatters.compactRate(downBps)
+                    cell.textField?.textColor = .labelColor
+                } else {
+                    cell.textField?.stringValue = "-"
+                    cell.textField?.textColor = .tertiaryLabelColor
+                }
+                cell.toolTip = "Download: \(VelumFormatters.rate(downBps))"
                 return cell
             case "traffic":
                 let cell = reusableTextCell(
@@ -538,6 +601,7 @@ public struct MacRequestsTableView: NSViewRepresentable {
             }
             cell.textField?.stringValue = "\(conn.flowId)"
             cell.textField?.textColor = conn.active ? .labelColor : .secondaryLabelColor
+            cell.toolTip = "Flow #\(conn.flowId) (\(conn.active ? "Active" : "Closed"))"
             return cell
         }
 
@@ -583,7 +647,11 @@ public struct MacRequestsTableView: NSViewRepresentable {
             let name = conn.processName ?? "System"
             cell.textField?.stringValue = name
             cell.textField?.textColor = .labelColor
-            cell.toolTip = conn.processPath ?? name
+            if let path = conn.processPath, !path.isEmpty {
+                cell.toolTip = "\(name)\n\(path)"
+            } else {
+                cell.toolTip = name
+            }
             return cell
         }
 
@@ -888,6 +956,8 @@ public struct MacRulesTableView: NSViewRepresentable {
         menu.autoenablesItems = false
         menu.delegate = context.coordinator
         tableView.menu = menu
+        tableView.target = context.coordinator
+        tableView.doubleAction = #selector(Coordinator.handleDoubleClick)
 
         let scrollView = makeBaseScrollView(documentView: tableView)
         context.coordinator.tableView = tableView
@@ -1039,6 +1109,7 @@ public struct MacRulesTableView: NSViewRepresentable {
                 let cell = reusableTextCell(in: tableView, id: colId, font: monoSemibold)
                 cell.textField?.stringValue = item.typeLabel
                 cell.textField?.textColor = item.enabled ? .labelColor : .tertiaryLabelColor
+                cell.toolTip = item.typeLabel
                 return cell
             case "match":
                 let cell = reusableTextCell(
@@ -1073,6 +1144,7 @@ public struct MacRulesTableView: NSViewRepresentable {
                 cell.textField?.textColor = item.enabled
                     ? policyColor(for: item.policy)
                     : .tertiaryLabelColor
+                cell.toolTip = item.policy
                 return cell
             case "options":
                 let cell = reusableTextCell(in: tableView, id: colId, font: monoRegular)
@@ -1084,10 +1156,12 @@ public struct MacRulesTableView: NSViewRepresentable {
                     let modName = item.parsed.sourceModule ?? item.sourceLabel
                     parts.append("module:\(modName)")
                 }
-                cell.textField?.stringValue = parts.isEmpty ? "-" : parts.joined(separator: " ")
+                let joined = parts.joined(separator: " ")
+                cell.textField?.stringValue = parts.isEmpty ? "-" : joined
                 cell.textField?.textColor = parts.isEmpty
                     ? .tertiaryLabelColor
                     : .secondaryLabelColor
+                cell.toolTip = parts.isEmpty ? nil : joined
                 return cell
             case "hits":
                 let cell = reusableTextCell(
@@ -1163,6 +1237,15 @@ public struct MacRulesTableView: NSViewRepresentable {
             let item = displayedRows[targetRow]
             contextRow = item
 
+            let editItem = NSMenuItem(
+                title: "Edit Rule...",
+                action: #selector(editRule),
+                keyEquivalent: ""
+            )
+            editItem.target = self
+            editItem.isEnabled = !item.isModuleRule
+            menu.addItem(editItem)
+
             let toggleItem = NSMenuItem(
                 title: item.enabled ? "Disable Rule" : "Enable Rule",
                 action: #selector(toggleRuleEnabled),
@@ -1218,6 +1301,20 @@ public struct MacRulesTableView: NSViewRepresentable {
             menu.addItem(deleteItem)
         }
 
+        @objc func handleDoubleClick() {
+            guard let tableView else { return }
+            let row = tableView.clickedRow
+            guard displayedRows.indices.contains(row) else { return }
+            let item = displayedRows[row]
+            guard !item.isModuleRule else { return }
+            presentRuleEditor(for: item, editing: true)
+        }
+
+        @objc private func editRule() {
+            guard let item = contextRow, !item.isModuleRule else { return }
+            presentRuleEditor(for: item, editing: true)
+        }
+
         @objc private func toggleRuleEnabled() {
             guard let item = contextRow, !item.isModuleRule else { return }
             Task { _ = await store.setRuleEnabled(item.parsed, enabled: !item.enabled) }
@@ -1235,6 +1332,10 @@ public struct MacRulesTableView: NSViewRepresentable {
 
         @objc private func duplicateIntoEditor() {
             guard let item = contextRow else { return }
+            presentRuleEditor(for: item, editing: false)
+        }
+
+        private func presentRuleEditor(for item: CompiledRuleTableRow, editing: Bool) {
             let kind: RuleKind
             let pattern: String
             if case let .leaf(leafKind, leafPattern, _) = item.parsed.expr {
@@ -1250,7 +1351,11 @@ public struct MacRulesTableView: NSViewRepresentable {
                     pattern: pattern,
                     suggestedPolicy: item.policy,
                     noResolve: item.parsed.options.noResolve,
-                    temporary: false
+                    temporary: false,
+                    editingCstIndex: editing ? item.parsed.cstIndex : nil,
+                    rawRuleLine: item.parsed.renderedRuleLine,
+                    preMatching: item.parsed.options.preMatching,
+                    dnsFailed: item.parsed.options.dnsFailed
                 )
             )
         }
@@ -1401,6 +1506,7 @@ public struct MacLogsTableView: NSViewRepresentable {
                 let cell = reusableTextCell(in: tableView, id: colId, font: monoRegular)
                 cell.textField?.stringValue = entry.subsystem
                 cell.textField?.textColor = .secondaryLabelColor
+                cell.toolTip = entry.subsystem
                 return cell
             case "message":
                 let cell = reusableTextCell(in: tableView, id: colId, font: monoRegular)

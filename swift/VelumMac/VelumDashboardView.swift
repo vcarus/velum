@@ -2,9 +2,10 @@
 import SharedUI
 import SwiftUI
 
-/// Primary macOS dashboard shell featuring a flattened 7-section `NavigationSplitView` sidebar,
-/// pinned `Settings` footer, top-right status pills, unified `RuleEditorSheet`, and `Cmd+K` Quick
-/// Command Palette overlay (`V001`, `V008`).
+/// Primary macOS dashboard shell featuring a 3-category `NavigationSplitView` sidebar (`MONITOR`,
+/// `PROXY`, `SYSTEM`), subtle `Settings` footer launching the dedicated native Preferences window,
+/// unified toolbar, `RuleEditorSheet`, and `Cmd+K` Quick Command Palette overlay (`V001`, `V008`,
+/// `V011`).
 public struct VelumDashboardView: View {
     @Bindable public var store: VelumStore
     @Bindable public var navigation: VelumNavigationState
@@ -33,13 +34,21 @@ public struct VelumDashboardView: View {
         ZStack {
             NavigationSplitView {
                 List(selection: sidebarSelection) {
-                    ForEach(DashboardSection.primarySidebarSections) { section in
-                        sidebarRow(section)
-                            .tag(section)
+                    ForEach(SidebarCategory.allCases) { category in
+                        Section {
+                            ForEach(category.sections) { section in
+                                sidebarRow(section)
+                                    .tag(section)
+                            }
+                        } header: {
+                            Text(category.rawValue)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                 }
                 .listStyle(.sidebar)
-                .navigationSplitViewColumnWidth(min: 192, ideal: 208, max: 226)
+                .navigationSplitViewColumnWidth(min: 204, ideal: 218, max: 236)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     sidebarSettingsFooter
                 }
@@ -51,7 +60,7 @@ public struct VelumDashboardView: View {
                 }
                 .navigationTitle(navigation.selectedSection.rawValue)
                 .toolbar {
-                    ToolbarItem(placement: .automatic) {
+                    ToolbarItem(placement: .navigation) {
                         statusIndicatorsStrip
                     }
                 }
@@ -102,26 +111,13 @@ public struct VelumDashboardView: View {
     @ViewBuilder
     private func sidebarTrailingIndicator(for section: DashboardSection) -> some View {
         switch section {
-        case .requests:
-            let activeCount = (store.overview?.activeTcpFlows ?? 0) + (store.overview?.activeUdpFlows ?? 0)
-            if activeCount > 0 {
-                compactCountPill(activeCount)
-            } else {
-                shortcutHint(section.shortcutKey)
-            }
-        case .profilesAndModules:
-            let enabledModules = store.modules.filter(\.enabled).count
-            if enabledModules > 0 {
-                compactCountPill(enabledModules)
-            } else {
-                shortcutHint(section.shortcutKey)
-            }
-        case .dnsAndLogs:
-            if let reloadErr = store.overview?.lastReloadError, !reloadErr.isEmpty {
-                Circle()
-                    .fill(Color.orange)
-                    .frame(width: 6.5, height: 6.5)
-            } else {
+        case .diagnostics:
+            HStack(spacing: 5) {
+                if let reloadErr = store.overview?.lastReloadError, !reloadErr.isEmpty {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 6.5, height: 6.5)
+                }
                 shortcutHint(section.shortcutKey)
             }
         default:
@@ -132,6 +128,8 @@ public struct VelumDashboardView: View {
     private func compactCountPill(_ count: Int) -> some View {
         Text("\(count)")
             .font(.system(size: 10, weight: .semibold).monospacedDigit())
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 5.5)
             .padding(.vertical, 1)
@@ -140,7 +138,9 @@ public struct VelumDashboardView: View {
 
     private func shortcutHint(_ key: Character) -> some View {
         Text(verbatim: "\u{2318}\(key)")
-            .font(.system(size: 10, weight: .medium).monospaced())
+            .font(.system(size: 10.5, weight: .medium).monospaced())
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(.tertiary)
     }
 
@@ -154,38 +154,72 @@ public struct VelumDashboardView: View {
 
         return VStack(spacing: 0) {
             Divider()
-            Button {
-                navigation.openSettings(navigation.settingsTab)
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: DashboardSection.settings.symbolName)
-                        .font(.system(size: 13))
-                        .frame(width: 18)
-                    Text("Settings")
-                        .font(.system(size: 12.5, weight: isSettingsSelected ? .semibold : .regular))
-                    Spacer(minLength: 4)
-                    Circle()
-                        .fill(daemonDotColor)
-                        .frame(width: 6.5, height: 6.5)
-                        .help(
-                            store.isInLockdownHold
-                                ? "Traffic locked (Lockdown Hold)"
-                                : (store.daemonReachable ? "velumd online" : "velumd offline")
-                        )
-                    Text("\u{2318},")
-                        .font(.system(size: 10, weight: .medium).monospaced())
-                        .foregroundStyle(.tertiary)
+            VStack(spacing: 2) {
+                Button {
+                    navigation.openRequests(client: nil)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "list.bullet.rectangle")
+                            .font(.system(size: 13))
+                            .frame(width: 18)
+                        Text("Dashboard")
+                            .font(.system(size: 12.5))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 4)
+                        Image(systemName: "arrow.up.forward.square")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                        Text("\u{2318}D")
+                            .font(.system(size: 10.5, weight: .medium).monospaced())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isSettingsSelected ? Color.accentColor.opacity(0.18) : Color.clear)
-                )
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+
+                Button {
+                    navigation.openSettings(navigation.settingsTab)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: DashboardSection.settings.symbolName)
+                            .font(.system(size: 13))
+                            .frame(width: 18)
+                        Text("Settings")
+                            .font(.system(size: 12.5, weight: isSettingsSelected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 4)
+                        Circle()
+                            .fill(daemonDotColor)
+                            .frame(width: 6.5, height: 6.5)
+                            .help(
+                                store.isInLockdownHold
+                                    ? "Traffic locked (Lockdown Hold)"
+                                    : (store.daemonReachable ? "velumd online" : "velumd offline")
+                            )
+                        Text("\u{2318},")
+                            .font(.system(size: 10.5, weight: .medium).monospaced())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(isSettingsSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
         }
@@ -197,19 +231,21 @@ public struct VelumDashboardView: View {
     @ViewBuilder
     private var detailPanel: some View {
         switch navigation.selectedSection {
-        case .console:
+        case .activity:
             ConsoleDashboardView(store: store, navigation: navigation)
-        case .policies:
-            PoliciesDashboardView(store: store, navigation: navigation)
         case .requests:
             ActivityDashboardView(store: store, navigation: navigation)
-        case .processes:
+        case .traffic:
             ProcessTrafficView(store: store, navigation: navigation)
+        case .policies:
+            PoliciesDashboardView(store: store, navigation: navigation)
         case .rules:
             RulesDashboardView(store: store, navigation: navigation)
-        case .profilesAndModules:
-            ProfilesModulesDashboardView(store: store, navigation: navigation)
-        case .dnsAndLogs:
+        case .profiles:
+            ProfilesDashboardView(store: store, navigation: navigation)
+        case .modulesAndHosts:
+            ModulesAndHostsDashboardView(store: store, navigation: navigation)
+        case .diagnostics:
             DnsLogsDashboardView(store: store, navigation: navigation)
         case .settings:
             SettingsDashboardView(store: store, navigation: navigation)
@@ -219,42 +255,23 @@ public struct VelumDashboardView: View {
     // MARK: - Top Toolbar Status Pills & Quick Switcher Trigger
 
     private var statusIndicatorsStrip: some View {
-        let sysOn = store.overview?.systemProxyEnabled ?? false
-        let enhOn = store.overview?.enhancedModeEnabled ?? false
         let lockdown = store.effectiveLockdownState
-        let showLockdownPill: Bool = {
+        let showEmergencyPill: Bool = {
             switch lockdown {
-            case .armedLockdown, .lockdownHold, .captivePortalBypass: return true
-            case .disarmed, .armedFailOpen: return false
+            case .lockdownHold, .captivePortalBypass: return true
+            case .disarmed, .armedFailOpen, .armedLockdown: return false
             }
         }()
 
         return HStack(spacing: 8) {
-            statusPill(
-                label: "System Proxy",
-                color: sysOn ? .green : .secondary.opacity(0.45),
-                active: sysOn
-            )
-            statusPill(
-                label: "Enhanced Mode",
-                color: enhOn ? .green : .secondary.opacity(0.45),
-                active: enhOn
-            )
-            if showLockdownPill {
+            if showEmergencyPill {
                 let lockColor: Color = {
-                    switch lockdown {
-                    case .armedLockdown: return .green
-                    case .lockdownHold: return .red
-                    case .captivePortalBypass: return .orange
-                    default: return .secondary
-                    }
+                    if case .lockdownHold = lockdown { return .red }
+                    return .orange
                 }()
                 let lockLabel: String = {
-                    switch lockdown {
-                    case .lockdownHold: return "Locked"
-                    case .captivePortalBypass: return "Bypass"
-                    default: return "Lockdown"
-                    }
+                    if case .lockdownHold = lockdown { return "Traffic Locked" }
+                    return "Wi-Fi Bypass"
                 }()
                 statusPill(label: lockLabel, color: lockColor, active: true)
             }
@@ -269,9 +286,9 @@ public struct VelumDashboardView: View {
                         .font(.system(size: 10.5, weight: .medium).monospaced())
                 }
                 .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
             }
             .buttonStyle(.plain)
             .help("Open Quick Switcher (Cmd+K)")
@@ -285,8 +302,10 @@ public struct VelumDashboardView: View {
                 .frame(width: 6.5, height: 6.5)
             Text(label)
                 .font(.system(size: 11, weight: active ? .medium : .regular))
+                .lineLimit(1)
                 .foregroundStyle(active ? .primary : .secondary)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
         .background(Color.primary.opacity(active ? 0.06 : 0.03), in: Capsule())
@@ -359,6 +378,7 @@ public struct VelumDashboardView: View {
                 Button(actionTitle, action: action)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)

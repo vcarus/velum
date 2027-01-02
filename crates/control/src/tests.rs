@@ -199,30 +199,97 @@ impl ControlHandler for MockControlHandler {
                 ControlRequest::PreviewSurgeImport {
                     surge_conf,
                     bauta_tomls,
-                } => match import_surge_profile_with_raw_toml(&surge_conf, &bauta_tomls) {
-                    Ok((doc, report)) => ControlResponse::SurgeImportPreview(SurgeImportPreview {
-                        converted_conf: doc.to_string(),
-                        report,
-                    }),
-                    Err(err) => ControlResponse::Error {
-                        code: ControlErrorCode::InvalidRequest,
-                        message: err.to_string(),
-                    },
-                },
+                    detached_files,
+                } => {
+                    if detached_files.is_empty() {
+                        match import_surge_profile_with_raw_toml(&surge_conf, &bauta_tomls) {
+                            Ok((doc, report)) => {
+                                ControlResponse::SurgeImportPreview(SurgeImportPreview {
+                                    converted_conf: doc.to_string(),
+                                    report,
+                                    converted_detached_files: BTreeMap::new(),
+                                })
+                            }
+                            Err(err) => ControlResponse::Error {
+                                code: ControlErrorCode::InvalidRequest,
+                                message: err.to_string(),
+                            },
+                        }
+                    } else {
+                        match velum_config_surge::import_surge_detached_bundle(
+                            &surge_conf,
+                            &detached_files,
+                            &bauta_tomls,
+                        ) {
+                            Ok((doc, converted_detached_files, report)) => {
+                                ControlResponse::SurgeImportPreview(SurgeImportPreview {
+                                    converted_conf: doc.to_string(),
+                                    report,
+                                    converted_detached_files,
+                                })
+                            }
+                            Err(err) => ControlResponse::Error {
+                                code: ControlErrorCode::InvalidRequest,
+                                message: err.to_string(),
+                            },
+                        }
+                    }
+                }
                 ControlRequest::ApplySurgeImport {
                     profile_name,
                     surge_conf,
                     bauta_tomls,
-                } => match import_surge_profile_with_raw_toml(&surge_conf, &bauta_tomls) {
-                    Ok((_doc, report)) => ControlResponse::SurgeImportApplied {
-                        profile_name,
-                        report,
-                    },
-                    Err(err) => ControlResponse::Error {
-                        code: ControlErrorCode::InvalidRequest,
-                        message: err.to_string(),
-                    },
+                    detached_files,
+                } => {
+                    if detached_files.is_empty() {
+                        match import_surge_profile_with_raw_toml(&surge_conf, &bauta_tomls) {
+                            Ok((_doc, report)) => ControlResponse::SurgeImportApplied {
+                                profile_name,
+                                report,
+                            },
+                            Err(err) => ControlResponse::Error {
+                                code: ControlErrorCode::InvalidRequest,
+                                message: err.to_string(),
+                            },
+                        }
+                    } else {
+                        match velum_config_surge::import_surge_detached_bundle(
+                            &surge_conf,
+                            &detached_files,
+                            &bauta_tomls,
+                        ) {
+                            Ok((_doc, _detached, report)) => ControlResponse::SurgeImportApplied {
+                                profile_name,
+                                report,
+                            },
+                            Err(err) => ControlResponse::Error {
+                                code: ControlErrorCode::InvalidRequest,
+                                message: err.to_string(),
+                            },
+                        }
+                    }
+                }
+                ControlRequest::SanitizeProfile { name } => ControlResponse::ProfileSanitized {
+                    profile_name: name.unwrap_or_else(|| "default".to_owned()),
+                    summary: crate::SanitizeSummary::default(),
                 },
+                ControlRequest::ListDetachedConfigs
+                | ControlRequest::DeleteDetachedConfig { .. } => {
+                    ControlResponse::DetachedConfigs(vec![crate::DetachedConfigInfo {
+                        filename: "nodes.dconf".to_owned(),
+                        size_bytes: 64,
+                        referenced_by_active: true,
+                    }])
+                }
+                ControlRequest::GetDetachedConfig { filename } => ControlResponse::DetachedConfig {
+                    filename,
+                    content: "[Proxy]\n".to_owned(),
+                },
+                ControlRequest::SaveDetachedConfig { .. } => {
+                    let doc = ProfileDocument::parse(sample_profile_conf()).expect("parse");
+                    let compiled = doc.compile().expect("compile");
+                    ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled))
+                }
                 ControlRequest::ListExternalResources
                 | ControlRequest::RefreshExternalResources { .. } => {
                     ControlResponse::ExternalResources(vec![ExternalResourceStatus {
@@ -300,6 +367,28 @@ impl ControlHandler for MockControlHandler {
                     })
                 }
                 ControlRequest::SetModuleEnabled { .. } => ControlResponse::Ok,
+                ControlRequest::GetModuleContent { id } => ControlResponse::ModuleContent {
+                    id,
+                    content: "#!name=Test Module\n[Rule]\n".to_owned(),
+                },
+                ControlRequest::SaveModuleContent { id, .. } => ControlResponse::ModuleInstalled {
+                    module: crate::ModuleView {
+                        id,
+                        name: "Test Module".to_owned(),
+                        description: None,
+                        enabled: true,
+                        url_redacted: None,
+                        arguments: BTreeMap::new(),
+                        default_arguments: BTreeMap::new(),
+                        updated_unix_secs: Some(1_700_000_000),
+                        applied: true,
+                        skipped_reason: None,
+                        general_keys_applied: 0,
+                        hosts_added: 0,
+                        rules_added: 0,
+                        ignored_sections: Vec::new(),
+                    },
+                },
                 ControlRequest::InstallModule { id, enabled, .. } => {
                     ControlResponse::ModuleInstalled {
                         module: crate::ModuleView {
@@ -309,6 +398,7 @@ impl ControlHandler for MockControlHandler {
                             enabled,
                             url_redacted: None,
                             arguments: BTreeMap::new(),
+                            default_arguments: BTreeMap::new(),
                             updated_unix_secs: Some(1_700_000_000),
                             applied: enabled,
                             skipped_reason: None,
@@ -479,6 +569,75 @@ impl ControlHandler for MockControlHandler {
                         retained_logs: 10,
                         geoip_loaded: true,
                         pcap_active: false,
+                    })
+                }
+                ControlRequest::SetModuleArguments { .. } => {
+                    ControlResponse::Modules { modules: Vec::new() }
+                }
+                ControlRequest::GetTrafficStats { period } => {
+                    ControlResponse::TrafficStats(crate::TrafficStatsReport {
+                        period,
+                        today_summary: crate::TrafficPeriodSummary {
+                            label: "2026-04-12".to_owned(),
+                            direct_tx: 0,
+                            direct_rx: 0,
+                            proxy_tx: 0,
+                            proxy_rx: 0,
+                            requests: 0,
+                        },
+                        this_month_summary: crate::TrafficPeriodSummary {
+                            label: "2026-04".to_owned(),
+                            direct_tx: 0,
+                            direct_rx: 0,
+                            proxy_tx: 0,
+                            proxy_rx: 0,
+                            requests: 0,
+                        },
+                        last_month_summary: crate::TrafficPeriodSummary {
+                            label: "2026-03".to_owned(),
+                            direct_tx: 0,
+                            direct_rx: 0,
+                            proxy_tx: 0,
+                            proxy_rx: 0,
+                            requests: 0,
+                        },
+                        today_hourly: Vec::new(),
+                        by_policy: Vec::new(),
+                        by_process: Vec::new(),
+                        by_host: Vec::new(),
+                    })
+                }
+                ControlRequest::ResetTrafficStats => {
+                    ControlResponse::TrafficStats(crate::TrafficStatsReport {
+                        period: crate::TrafficStatPeriod::Today,
+                        today_summary: crate::TrafficPeriodSummary {
+                            label: "2026-04-12".to_owned(),
+                            direct_tx: 0,
+                            direct_rx: 0,
+                            proxy_tx: 0,
+                            proxy_rx: 0,
+                            requests: 0,
+                        },
+                        this_month_summary: crate::TrafficPeriodSummary {
+                            label: "2026-04".to_owned(),
+                            direct_tx: 0,
+                            direct_rx: 0,
+                            proxy_tx: 0,
+                            proxy_rx: 0,
+                            requests: 0,
+                        },
+                        last_month_summary: crate::TrafficPeriodSummary {
+                            label: "2026-03".to_owned(),
+                            direct_tx: 0,
+                            direct_rx: 0,
+                            proxy_tx: 0,
+                            proxy_rx: 0,
+                            requests: 0,
+                        },
+                        today_hourly: Vec::new(),
+                        by_policy: Vec::new(),
+                        by_process: Vec::new(),
+                        by_host: Vec::new(),
                     })
                 }
             }
@@ -676,6 +835,7 @@ async fn unix_socket_rpc_round_trip_and_peer_verifier() {
         .request(ControlRequest::PreviewSurgeImport {
             surge_conf: sample_profile_conf().to_owned(),
             bauta_tomls: BTreeMap::new(),
+            detached_files: BTreeMap::new(),
         })
         .await
         .expect("preview");
@@ -793,6 +953,7 @@ fn cst_mutations_preserve_comments_and_profile_view_redacts_all_secrets() {
         ConfigMutation::UpsertProxyGroup {
             name: "Manual".to_owned(),
             spec_rhs: "select, EdgeBauta, DIRECT".to_owned(),
+            preserve_policy_paths: false,
         },
         ConfigMutation::SetProxyGroupMembers {
             group: "SMART".to_owned(),
@@ -1279,4 +1440,224 @@ fn v009_diagnostics_and_telemetry_requests_and_responses_round_trip() {
     let res_back: ExternalResourceStatus =
         serde_json::from_str(&res_json).expect("decode resource status");
     assert_eq!(res_back, res);
+}
+
+#[test]
+fn v010_traffic_stats_module_args_and_extended_profile_views_round_trip() {
+    let mut args = BTreeMap::new();
+    args.insert("DNS".to_owned(), "223.5.5.5".to_owned());
+    let reqs = vec![
+        ControlRequest::SetModuleArguments {
+            id: "dns-boost".to_owned(),
+            arguments: args.clone(),
+        },
+        ControlRequest::GetTrafficStats {
+            period: crate::TrafficStatPeriod::ThisMonth,
+        },
+        ControlRequest::ResetTrafficStats,
+    ];
+    for req in reqs {
+        let encoded = serde_json::to_string(&req).expect("encode v010 req");
+        let decoded: ControlRequest = serde_json::from_str(&encoded).expect("decode v010 req");
+        assert_eq!(decoded, req);
+    }
+
+    // Legacy GetTrafficStats without `period` defaults to Today.
+    let legacy_stats: ControlRequest =
+        serde_json::from_str(r#"{"method":"get_traffic_stats","params":{}}"#)
+            .expect("decode default period");
+    assert_eq!(
+        legacy_stats,
+        ControlRequest::GetTrafficStats {
+            period: crate::TrafficStatPeriod::Today,
+        }
+    );
+
+    let report = crate::TrafficStatsReport {
+        period: crate::TrafficStatPeriod::Today,
+        today_summary: crate::TrafficPeriodSummary {
+            label: "2026-04-12".to_owned(),
+            direct_tx: 100,
+            direct_rx: 200,
+            proxy_tx: 300,
+            proxy_rx: 400,
+            requests: 5,
+        },
+        this_month_summary: crate::TrafficPeriodSummary {
+            label: "2026-04".to_owned(),
+            direct_tx: 1_000,
+            direct_rx: 2_000,
+            proxy_tx: 3_000,
+            proxy_rx: 4_000,
+            requests: 50,
+        },
+        last_month_summary: crate::TrafficPeriodSummary {
+            label: "2026-03".to_owned(),
+            direct_tx: 0,
+            direct_rx: 0,
+            proxy_tx: 0,
+            proxy_rx: 0,
+            requests: 0,
+        },
+        today_hourly: vec![crate::HourlyTrafficBucket {
+            hour: 14,
+            direct_tx: 100,
+            direct_rx: 200,
+            proxy_tx: 300,
+            proxy_rx: 400,
+        }],
+        by_policy: vec![crate::TrafficDimensionEntry {
+            name: "EdgeHK".to_owned(),
+            path: None,
+            tx_bytes: 300,
+            rx_bytes: 400,
+            requests: 3,
+        }],
+        by_process: vec![crate::TrafficDimensionEntry {
+            name: "curl".to_owned(),
+            path: Some("/usr/bin/curl".to_owned()),
+            tx_bytes: 300,
+            rx_bytes: 400,
+            requests: 3,
+        }],
+        by_host: vec![crate::TrafficDimensionEntry {
+            name: "example.com".to_owned(),
+            path: None,
+            tx_bytes: 300,
+            rx_bytes: 400,
+            requests: 3,
+        }],
+    };
+    let resp = ControlResponse::TrafficStats(report);
+    let resp_json = serde_json::to_string(&resp).expect("encode traffic stats resp");
+    let resp_back: ControlResponse =
+        serde_json::from_str(&resp_json).expect("decode traffic stats resp");
+    assert_eq!(resp_back, resp);
+
+    // Extended GeneralView, ProxyView, ProxyGroupView fields and preserve_policy_paths mutation.
+    let conf = "\
+[General]
+mtproto-ipv6 = true
+loglevel = warning
+proxy-test-udp = 1.1.1.1:53
+
+[Proxy]
+SS22 = ss, 198.51.100.1, 443, encrypt-method=2022-blake3-aes-128-gcm, password=QUFBQUFBQUFBQUFBQUFBQQ==, eih=eih-key-1:eih-key-2, block-quic=on
+
+[Proxy Group]
+SMART = smart, SS22, include-all-proxies=true, update-interval=3600, policy-priority=\"SS:0.8\", policy-path=https://sub.example.com/list?token=keepme
+";
+    let mut doc = ProfileDocument::parse(conf).expect("parse");
+    let compiled = doc.compile().expect("compile");
+    let view = ProfileView::from_profile(&compiled);
+    assert_eq!(view.general.mtproto_ipv6, Some(true));
+    assert_eq!(view.general.loglevel.as_deref(), Some("warning"));
+    assert_eq!(view.general.proxy_test_udp.as_deref(), Some("1.1.1.1:53"));
+    assert_eq!(view.proxies[0].block_quic, Some(crate::ProxyBlockQuic::On));
+    assert!(view.proxies[0].has_eih);
+    assert_eq!(
+        view.proxy_groups[0].policy_priority.as_deref(),
+        Some("SS:0.8")
+    );
+    assert!(view.proxy_groups[0].include_all_proxies);
+    assert_eq!(view.proxy_groups[0].update_interval_secs, Some(3600));
+
+    apply_config_mutations(
+        &mut doc,
+        &[ConfigMutation::UpsertProxyGroup {
+            name: "SMART".to_owned(),
+            spec_rhs: "smart, SS22, hidden=true".to_owned(),
+            preserve_policy_paths: true,
+        }],
+    )
+    .expect("apply preserve_policy_paths");
+    assert!(
+        doc.to_string()
+            .contains("policy-path=https://sub.example.com/list?token=keepme")
+    );
+}
+
+#[test]
+fn v011_sanitize_and_detached_config_rpc_serde_round_trip() {
+    let mut detached = BTreeMap::new();
+    detached.insert("nodes.dconf".to_owned(), "[Proxy]\n".to_owned());
+
+    let requests = vec![
+        ControlRequest::PreviewSurgeImport {
+            surge_conf: "[General]\n".to_owned(),
+            bauta_tomls: BTreeMap::new(),
+            detached_files: detached.clone(),
+        },
+        ControlRequest::ApplySurgeImport {
+            profile_name: "migrated".to_owned(),
+            surge_conf: "[General]\n".to_owned(),
+            bauta_tomls: BTreeMap::new(),
+            detached_files: detached.clone(),
+        },
+        ControlRequest::SanitizeProfile { name: None },
+        ControlRequest::SanitizeProfile {
+            name: Some("work".to_owned()),
+        },
+        ControlRequest::ListDetachedConfigs,
+        ControlRequest::GetDetachedConfig {
+            filename: "nodes.dconf".to_owned(),
+        },
+        ControlRequest::SaveDetachedConfig {
+            filename: "nodes.dconf".to_owned(),
+            content: "NodeA = direct\n".to_owned(),
+        },
+        ControlRequest::DeleteDetachedConfig {
+            filename: "unused.dconf".to_owned(),
+        },
+    ];
+
+    for req in requests {
+        let encoded = serde_json::to_string(&req).expect("encode V011 request");
+        let decoded: ControlRequest = serde_json::from_str(&encoded).expect("decode V011 request");
+        assert_eq!(decoded, req);
+    }
+
+    // Legacy PreviewSurgeImport JSON without `detached_files` deserializes cleanly.
+    let legacy_preview_json = r#"{"method":"preview_surge_import","params":{"surge_conf":"[General]\n","bauta_tomls":{}}}"#;
+    let legacy_req: ControlRequest =
+        serde_json::from_str(legacy_preview_json).expect("decode legacy preview");
+    assert!(matches!(
+        legacy_req,
+        ControlRequest::PreviewSurgeImport { detached_files, .. } if detached_files.is_empty()
+    ));
+
+    let responses = vec![
+        ControlResponse::SurgeImportPreview(SurgeImportPreview {
+            converted_conf: "[General]\n".to_owned(),
+            report: velum_config_surge::ImportReport::default(),
+            converted_detached_files: detached,
+        }),
+        ControlResponse::ProfileSanitized {
+            profile_name: "default".to_owned(),
+            summary: crate::SanitizeSummary {
+                removed_sections: vec!["MITM".to_owned()],
+                removed_general_keys: vec!["wifi-assist".to_owned()],
+                removed_proxies: vec!["OldSnell".to_owned()],
+                removed_groups: vec!["WifiGroup".to_owned()],
+                pruned_group_members: 2,
+                removed_rules: 3,
+            },
+        },
+        ControlResponse::DetachedConfigs(vec![crate::DetachedConfigInfo {
+            filename: "nodes.dconf".to_owned(),
+            size_bytes: 128,
+            referenced_by_active: true,
+        }]),
+        ControlResponse::DetachedConfig {
+            filename: "nodes.dconf".to_owned(),
+            content: "NodeA = direct\n".to_owned(),
+        },
+    ];
+
+    for resp in responses {
+        let encoded = serde_json::to_string(&resp).expect("encode V011 response");
+        let decoded: ControlResponse =
+            serde_json::from_str(&encoded).expect("decode V011 response");
+        assert_eq!(decoded, resp);
+    }
 }

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use velum_config_surge::{
     BautaDatapath, BlockQuicMode, BuiltInPolicy, ConfigError, HostEntry, ImportReport,
     IpVersionPref, MlDsaAlgorithm, MtProtoSecretMode, ParsedRuleLine, ProfileDocument,
-    ProfileWarning, ProxyConfig, ProxyGroupKind, ShadowsocksCipher, UdpUnsupportedBehaviour,
-    VelumProfile,
+    ProfileWarning, ProxyBlockQuic, ProxyConfig, ProxyGroupKind, SanitizeSummary,
+    ShadowsocksCipher, UdpUnsupportedBehaviour, VelumProfile,
 };
 use velum_core_types::{DomainSource, InboundSource, OutboundMode, TransportProtocol};
 
@@ -342,6 +342,10 @@ pub enum ConfigMutation {
         name: String,
         /// Right-hand-side Surge specification string.
         spec_rhs: String,
+        /// When `true`, preserve existing `policy-path=...` tokens verbatim so redacted UI edits
+        /// never clobber secret subscription URLs (`V010`).
+        #[serde(default)]
+        preserve_policy_paths: bool,
     },
     /// Remove proxy group `name` from `[Proxy Group]`.
     RemoveProxyGroup {
@@ -424,8 +428,16 @@ pub fn apply_config_mutations(
                 doc.remove_proxy(name);
             }
             ConfigMutation::ReorderProxies { ordered_names } => doc.reorder_proxies(ordered_names),
-            ConfigMutation::UpsertProxyGroup { name, spec_rhs } => {
-                doc.upsert_proxy_group_line(name, spec_rhs);
+            ConfigMutation::UpsertProxyGroup {
+                name,
+                spec_rhs,
+                preserve_policy_paths,
+            } => {
+                if *preserve_policy_paths {
+                    doc.upsert_proxy_group_line_preserving_policy_paths(name, spec_rhs);
+                } else {
+                    doc.upsert_proxy_group_line(name, spec_rhs);
+                }
             }
             ConfigMutation::RemoveProxyGroup { name } => {
                 doc.remove_proxy_group(name);
@@ -475,6 +487,10 @@ pub struct GeneralView {
     pub mtproto_mode: Option<MtProtoSecretMode>,
     /// Fake-TLS cover domain when in `ee` mode.
     pub mtproto_cover_domain: Option<String>,
+    /// Optional IPv6 override dedicated to the local Telegram MTProto inbound (`mtproto-ipv6`,
+    /// `V010`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtproto_ipv6: Option<bool>,
     /// Allow LAN devices to connect (`allow-wifi-access`).
     pub allow_wifi_access: bool,
     /// IPv6 outbound toggle (`ipv6`).
@@ -511,6 +527,9 @@ pub struct GeneralView {
     pub block_quic: BlockQuicMode,
     /// UDP fallback behaviour (`udp-policy-not-supported-behaviour`).
     pub udp_policy_not_supported_behaviour: UdpUnsupportedBehaviour,
+    /// Optional profile log verbosity (`loglevel`, `V010`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loglevel: Option<String>,
     /// Optional MaxMind GeoIP MMDB URL (`geoip-maxmind-url`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geoip_maxmind_url: Option<String>,
@@ -520,6 +539,9 @@ pub struct GeneralView {
     /// Optional proxy HTTP latency probe URL (`proxy-test-url`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_test_url: Option<String>,
+    /// Optional UDP latency probe target (`proxy-test-udp`, `V010`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_test_udp: Option<String>,
     /// Latency test timeout in seconds.
     pub test_timeout_secs: u64,
 }
@@ -571,6 +593,12 @@ pub struct ProxyView {
     pub interface: Option<String>,
     /// Optional `underlying-proxy` chain hop name.
     pub underlying_proxy: Option<String>,
+    /// Optional per-proxy QUIC blocking override (`bauta`, `masque`, and `ss`, `V010`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_quic: Option<ProxyBlockQuic>,
+    /// Whether SS-2022 Extensible Identity Header keys are configured (`V010`).
+    #[serde(default)]
+    pub has_eih: bool,
 }
 
 /// Redacted UI-safe view of one `[Proxy Group]` entry (redacts subscription URL tokens).
@@ -588,14 +616,23 @@ pub struct ProxyGroupView {
     pub policy_paths_redacted: Vec<String>,
     /// Optional `policy-regex-filter`.
     pub policy_regex_filter: Option<String>,
+    /// Optional `smart` priority multipliers formatted as `"pattern:mult;..."` (`V010`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_priority: Option<String>,
     /// Included other proxy group names.
     pub include_other_groups: Vec<String>,
+    /// Whether `include-all-proxies` is enabled on this group (`V010`).
+    #[serde(default)]
+    pub include_all_proxies: bool,
     /// Hidden flag.
     pub hidden: bool,
     /// Optional probe URL.
     pub test_url: Option<String>,
     /// Optional probe interval in seconds.
     pub interval_secs: Option<u64>,
+    /// Optional subscription refresh interval in seconds (`update-interval`, `V010`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_interval_secs: Option<u64>,
     /// Optional switching tolerance in milliseconds.
     pub tolerance_ms: Option<u64>,
 }
@@ -651,6 +688,7 @@ impl ProfileView {
                 .mtproto_secret
                 .as_ref()
                 .and_then(|s| s.cover_domain().map(str::to_owned)),
+            mtproto_ipv6: g.mtproto_ipv6,
             allow_wifi_access: g.allow_wifi_access,
             ipv6: g.ipv6,
             ipv6_vif: g.ipv6_vif,
@@ -669,9 +707,11 @@ impl ProfileView {
             use_local_host_item_for_proxy: g.use_local_host_item_for_proxy,
             block_quic: g.block_quic,
             udp_policy_not_supported_behaviour: g.udp_policy_not_supported_behaviour,
+            loglevel: g.loglevel.clone(),
             geoip_maxmind_url: g.geoip_maxmind_url.clone(),
             internet_test_url: g.internet_test_url.clone(),
             proxy_test_url: g.proxy_test_url.clone(),
+            proxy_test_udp: g.proxy_test_udp.clone(),
             test_timeout_secs: g.test_timeout_secs,
         };
 
@@ -706,6 +746,8 @@ impl ProfileView {
                     datapath: None,
                     interface: None,
                     underlying_proxy: None,
+                    block_quic: None,
+                    has_eih: false,
                 },
                 ProxyConfig::Bauta(cfg) => ProxyView {
                     name: p.name.clone(),
@@ -730,6 +772,8 @@ impl ProfileView {
                     datapath: Some(cfg.datapath),
                     interface: cfg.interface.clone(),
                     underlying_proxy: cfg.underlying_proxy.clone(),
+                    block_quic: Some(cfg.block_quic),
+                    has_eih: false,
                 },
                 ProxyConfig::Masque(cfg) => ProxyView {
                     name: p.name.clone(),
@@ -754,6 +798,8 @@ impl ProfileView {
                     datapath: Some(cfg.datapath),
                     interface: cfg.interface.clone(),
                     underlying_proxy: cfg.underlying_proxy.clone(),
+                    block_quic: Some(cfg.block_quic),
+                    has_eih: false,
                 },
                 ProxyConfig::Shadowsocks(cfg) => ProxyView {
                     name: p.name.clone(),
@@ -777,6 +823,8 @@ impl ProfileView {
                     datapath: None,
                     interface: cfg.interface.clone(),
                     underlying_proxy: cfg.underlying_proxy.clone(),
+                    block_quic: Some(cfg.block_quic),
+                    has_eih: !cfg.eih.is_empty(),
                 },
             })
             .collect();
@@ -795,10 +843,23 @@ impl ProfileView {
                     .map(|url| redact_url_token(url))
                     .collect(),
                 policy_regex_filter: grp.policy_regex_filter.clone(),
+                policy_priority: if grp.policy_priorities.is_empty() {
+                    None
+                } else {
+                    Some(
+                        grp.policy_priorities
+                            .iter()
+                            .map(|(pat, mult)| format!("{pat}:{mult}"))
+                            .collect::<Vec<_>>()
+                            .join(";"),
+                    )
+                },
                 include_other_groups: grp.include_other_groups.clone(),
+                include_all_proxies: grp.include_all_proxies,
                 hidden: grp.hidden,
                 test_url: grp.test_url.clone(),
                 interval_secs: grp.interval_secs,
+                update_interval_secs: grp.update_interval_secs,
                 tolerance_ms: grp.tolerance_ms,
             })
             .collect();
@@ -896,6 +957,9 @@ pub struct ModuleView {
     /// Configured argument overrides for `{{{arg}}}` substitution.
     #[serde(default)]
     pub arguments: BTreeMap<String, String>,
+    /// Default arguments declared by `#!arguments` in the `.sgmodule` header (`V010`).
+    #[serde(default)]
+    pub default_arguments: BTreeMap<String, String>,
     /// Last install or remote refresh timestamp in Unix epoch seconds.
     pub updated_unix_secs: Option<u64>,
     /// `true` when applied on this OS (`false` when disabled or skipped by `#!system`).
@@ -931,6 +995,20 @@ pub struct SurgeImportPreview {
     pub converted_conf: String,
     /// Detailed migration report and warnings.
     pub report: ImportReport,
+    /// Converted companion detached `.dconf` files keyed by filename (`V011`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub converted_detached_files: BTreeMap<String, String>,
+}
+
+/// Metadata for one detached `.dconf` fragment stored in the active profile directory (`V011`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedConfigInfo {
+    /// Detached filename ending in `.dconf` (for example `"nodes.dconf"`).
+    pub filename: String,
+    /// File size in bytes on disk.
+    pub size_bytes: u64,
+    /// `true` when the active `.conf` profile references this file via `#!include`.
+    pub referenced_by_active: bool,
 }
 
 /// Single notable skipped or near-miss rule recorded by [`ControlRequest::ExplainRule`].
@@ -1491,6 +1569,89 @@ pub struct EnginePerformanceReport {
     pub pcap_active: bool,
 }
 
+/// Reporting window selected for persistent Surge-style traffic statistics (`V010`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficStatPeriod {
+    /// Local calendar day (`YYYY-MM-DD`).
+    #[default]
+    Today,
+    /// Current local calendar month (`YYYY-MM`).
+    ThisMonth,
+    /// Immediately preceding local calendar month (`YYYY-MM`).
+    LastMonth,
+}
+
+/// One local-hour (`0..=23`) traffic bucket for today's stacked direct/proxy chart (`V010`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HourlyTrafficBucket {
+    /// Local hour of day (`0..=23`).
+    pub hour: u8,
+    /// Direct transmitted bytes during this hour.
+    pub direct_tx: u64,
+    /// Direct received bytes during this hour.
+    pub direct_rx: u64,
+    /// Proxied transmitted bytes during this hour.
+    pub proxy_tx: u64,
+    /// Proxied received bytes during this hour.
+    pub proxy_rx: u64,
+}
+
+/// Aggregated traffic row for one policy, process, or host dimension (`V010`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficDimensionEntry {
+    /// Leaf policy name, process short name, or destination host.
+    pub name: String,
+    /// Optional local executable path populated for `by_process` rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Cumulative transmitted bytes in the selected period.
+    pub tx_bytes: u64,
+    /// Cumulative received bytes in the selected period.
+    pub rx_bytes: u64,
+    /// Completed request count in the selected period.
+    pub requests: u64,
+}
+
+/// Summary totals for one calendar period (`Today`, `ThisMonth`, or `LastMonth`, `V010`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficPeriodSummary {
+    /// Calendar label (`"YYYY-MM-DD"` or `"YYYY-MM"`).
+    pub label: String,
+    /// Cumulative direct transmitted bytes.
+    pub direct_tx: u64,
+    /// Cumulative direct received bytes.
+    pub direct_rx: u64,
+    /// Cumulative proxied transmitted bytes.
+    pub proxy_tx: u64,
+    /// Cumulative proxied received bytes.
+    pub proxy_rx: u64,
+    /// Completed request count.
+    pub requests: u64,
+}
+
+/// Persistent Surge-style traffic statistics report returned by [`ControlRequest::GetTrafficStats`]
+/// and [`ControlRequest::ResetTrafficStats`] (`V010`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficStatsReport {
+    /// Selected reporting period represented in `by_policy`, `by_process`, and `by_host`.
+    pub period: TrafficStatPeriod,
+    /// Summary totals for today.
+    pub today_summary: TrafficPeriodSummary,
+    /// Summary totals for the current calendar month.
+    pub this_month_summary: TrafficPeriodSummary,
+    /// Summary totals for the previous calendar month (zeroed when unavailable).
+    pub last_month_summary: TrafficPeriodSummary,
+    /// 24 local-hour buckets (`0..=23`) for today.
+    pub today_hourly: Vec<HourlyTrafficBucket>,
+    /// Top leaf policies sorted by total bytes descending.
+    pub by_policy: Vec<TrafficDimensionEntry>,
+    /// Top originating local processes sorted by total bytes descending.
+    pub by_process: Vec<TrafficDimensionEntry>,
+    /// Top destination hosts sorted by total bytes descending.
+    pub by_host: Vec<TrafficDimensionEntry>,
+}
+
 /// Structured machine-readable RPC error category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1620,6 +1781,9 @@ pub enum ControlRequest {
         surge_conf: String,
         /// Companion `bauta.toml` contents keyed by `--config` path.
         bauta_tomls: BTreeMap<String, String>,
+        /// Optional companion detached `.dconf` files keyed by filename (`V011`).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        detached_files: BTreeMap<String, String>,
     },
     /// Convert and save an imported Surge `.conf` as a new Velum profile.
     ApplySurgeImport {
@@ -1629,6 +1793,36 @@ pub enum ControlRequest {
         surge_conf: String,
         /// Companion `bauta.toml` contents keyed by `--config` path.
         bauta_tomls: BTreeMap<String, String>,
+        /// Optional companion detached `.dconf` files keyed by filename (`V011`).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        detached_files: BTreeMap<String, String>,
+    },
+    /// Physically strip incompatible Surge directives from a stored profile and any referenced
+    /// detached `.dconf` fragments, backing up `.prev` and hot-reloading if active (`V011`).
+    SanitizeProfile {
+        /// Target profile name (defaults to the currently active profile when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// List detached `*.dconf` files in the active profile directory (`V011`).
+    ListDetachedConfigs,
+    /// Read the raw text of a detached `.dconf` file in the active profile directory (`V011`).
+    GetDetachedConfig {
+        /// Detached filename ending in `.dconf`.
+        filename: String,
+    },
+    /// Atomically save a detached `.dconf` file (with `.prev` backup), validate, and hot-reload
+    /// the active profile (`V011`).
+    SaveDetachedConfig {
+        /// Detached filename ending in `.dconf`.
+        filename: String,
+        /// Replacement raw `.dconf` file content.
+        content: String,
+    },
+    /// Delete an unreferenced detached `.dconf` file from the active profile directory (`V011`).
+    DeleteDetachedConfig {
+        /// Detached filename ending in `.dconf`.
+        filename: String,
     },
     /// List cached remote `RULE-SET`, `DOMAIN-SET`, `policy-path`, and MMDB statuses.
     ListExternalResources,
@@ -1662,6 +1856,26 @@ pub enum ControlRequest {
     RemoveModule {
         /// Stable module identifier.
         id: String,
+    },
+    /// Replace argument overrides for an installed `.sgmodule` overlay and hot-reload (`V010`).
+    SetModuleArguments {
+        /// Stable module identifier.
+        id: String,
+        /// Replacement argument overrides keyed by template parameter name.
+        arguments: BTreeMap<String, String>,
+    },
+    /// Read the raw `.sgmodule` file text of an installed runtime module (`V011`).
+    GetModuleContent {
+        /// Stable module identifier.
+        id: String,
+    },
+    /// Atomically update the raw `.sgmodule` file text of an installed runtime module, refresh
+    /// `#!name`/`#!desc` metadata, validate against the active profile, and hot-reload (`V011`).
+    SaveModuleContent {
+        /// Stable module identifier.
+        id: String,
+        /// Replacement raw `.sgmodule` file content.
+        content: String,
     },
     /// List active in-memory ephemeral rules (`velumctl rule temp list`).
     ListTempRules,
@@ -1834,6 +2048,15 @@ pub enum ControlRequest {
     /// Query daemon physical memory footprint (`phys_footprint`, RSS) and internal table counts
     /// (`V009`).
     GetEnginePerformance,
+    /// Query persistent Surge-style traffic statistics for `period` (`V010`).
+    GetTrafficStats {
+        /// Reporting window (`today`, `this_month`, or `last_month`).
+        #[serde(default)]
+        period: TrafficStatPeriod,
+    },
+    /// Zero all persistent traffic statistics immediately and return the fresh empty report
+    /// (`V010`).
+    ResetTrafficStats,
 }
 
 /// Tagged RPC response enum paired with [`ControlRequest`] (V001).
@@ -1892,6 +2115,23 @@ pub enum ControlResponse {
         /// Migration report and warnings.
         report: ImportReport,
     },
+    /// Response to [`ControlRequest::SanitizeProfile`] (`V011`).
+    ProfileSanitized {
+        /// Cleaned profile name.
+        profile_name: String,
+        /// Summary of stripped Surge sections, keys, proxies, groups, members, and rules.
+        summary: SanitizeSummary,
+    },
+    /// Response to [`ControlRequest::ListDetachedConfigs`] or
+    /// [`ControlRequest::DeleteDetachedConfig`] (`V011`).
+    DetachedConfigs(Vec<DetachedConfigInfo>),
+    /// Response to [`ControlRequest::GetDetachedConfig`] (`V011`).
+    DetachedConfig {
+        /// Detached filename ending in `.dconf`.
+        filename: String,
+        /// Raw `.dconf` file content.
+        content: String,
+    },
     /// Response to [`ControlRequest::ListExternalResources`] or
     /// [`ControlRequest::RefreshExternalResources`].
     ExternalResources(Vec<ExternalResourceStatus>),
@@ -1900,10 +2140,17 @@ pub enum ControlResponse {
         /// Ordered list of installed runtime `.sgmodule` overlays.
         modules: Vec<ModuleView>,
     },
-    /// Response to [`ControlRequest::InstallModule`].
+    /// Response to [`ControlRequest::InstallModule`] or [`ControlRequest::SaveModuleContent`].
     ModuleInstalled {
         /// Installed or updated module summary.
         module: ModuleView,
+    },
+    /// Response to [`ControlRequest::GetModuleContent`] (`V011`).
+    ModuleContent {
+        /// Stable module identifier.
+        id: String,
+        /// Raw `.sgmodule` file text.
+        content: String,
     },
     /// Response to [`ControlRequest::ListTempRules`], [`ControlRequest::AddTempRule`],
     /// [`ControlRequest::RemoveTempRule`], or [`ControlRequest::ClearTempRules`].
@@ -1965,6 +2212,9 @@ pub enum ControlResponse {
     PcapStatus(PcapCaptureStatus),
     /// Response to [`ControlRequest::GetEnginePerformance`] (`V009`).
     EnginePerformance(EnginePerformanceReport),
+    /// Response to [`ControlRequest::GetTrafficStats`] or [`ControlRequest::ResetTrafficStats`]
+    /// (`V010`).
+    TrafficStats(TrafficStatsReport),
     /// Structured error response.
     Error {
         /// Machine-readable error category.

@@ -62,12 +62,12 @@ public final class VelumPreferences {
 
     nonisolated public static let defaultProxyGoodRttMs: UInt64 = 200
     nonisolated public static let defaultProxyWarnRttMs: UInt64 = 500
-    nonisolated public static let connectivityGoodRttMs: UInt64 = 30
-    nonisolated public static let connectivityWarnRttMs: UInt64 = 100
+    nonisolated public static let connectivityGoodRttMs: UInt64 = 35
+    nonisolated public static let connectivityWarnRttMs: UInt64 = 150
 
     private static let themeKey = "velum.appearance.theme"
     private static let showSpeedKey = "velum.menubar.showSpeed"
-    private static let showOutboundModeKey = "velum.menubar.showOutboundMode"
+    private static let showOutboundModeKey = "velum.menubar.showOutboundModeBadge"
     private static let grayOutInactiveKey = "velum.menubar.grayOutInactive"
     private static let showConnectivityQualityKey = "velum.menubar.showConnectivityQuality"
     private static let showModulesMenuKey = "velum.menubar.showModulesMenu"
@@ -182,8 +182,17 @@ public final class VelumPreferences {
             self.showSpeedInMenuBar = defaults.bool(forKey: Self.showSpeedKey)
         }
 
-        self.showOutboundModeInMenuBar = defaults.bool(forKey: Self.showOutboundModeKey)
-        self.grayOutWhenInactive = defaults.bool(forKey: Self.grayOutInactiveKey)
+        if defaults.object(forKey: Self.showOutboundModeKey) == nil {
+            self.showOutboundModeInMenuBar = true
+        } else {
+            self.showOutboundModeInMenuBar = defaults.bool(forKey: Self.showOutboundModeKey)
+        }
+
+        if defaults.object(forKey: Self.grayOutInactiveKey) == nil {
+            self.grayOutWhenInactive = true
+        } else {
+            self.grayOutWhenInactive = defaults.bool(forKey: Self.grayOutInactiveKey)
+        }
 
         if defaults.object(forKey: Self.showConnectivityQualityKey) == nil {
             self.showConnectivityQualityInMenu = true
@@ -224,18 +233,42 @@ public final class VelumPreferences {
         proxyWarnRttMs = Self.defaultProxyWarnRttMs
     }
 
-    /// Applies the persisted light, dark, or system theme directly to `NSApp.appearance`.
+    /// Applies the persisted light, dark, or system theme strictly to standard app content windows
+    /// while leaving `NSApp.appearance = nil` so macOS status bar items and system-themed `NSMenu`
+    /// popups never inherit a mismatched Light appearance over a Dark system menu backdrop (`V011`).
     public func applyAppearance() {
         #if os(macOS)
         guard let app = NSApp else { return }
-        switch themeMode {
-        case .auto:
-            app.appearance = nil
-        case .light:
-            app.appearance = NSAppearance(named: .aqua)
-        case .dark:
-            app.appearance = NSAppearance(named: .darkAqua)
+        app.appearance = nil
+        for window in app.windows where Self.isStandardContentWindow(window) {
+            applyToWindow(window)
         }
         #endif
     }
+
+    #if os(macOS)
+    public func resolvedWindowAppearance() -> NSAppearance? {
+        switch themeMode {
+        case .auto:
+            return nil
+        case .light:
+            return NSAppearance(named: .aqua)
+        case .dark:
+            return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    public func applyToWindow(_ window: NSWindow) {
+        window.appearance = resolvedWindowAppearance()
+    }
+
+    private static func isStandardContentWindow(_ window: NSWindow) -> Bool {
+        if let id = window.identifier?.rawValue,
+           id == "main" || id == "dashboard" || id == "settings"
+        {
+            return true
+        }
+        return window.title == "Velum" || window.title == "Velum Dashboard"
+    }
+    #endif
 }

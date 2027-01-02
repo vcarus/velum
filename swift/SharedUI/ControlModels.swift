@@ -182,6 +182,21 @@ public enum ProxyGroupKind: String, Codable, Sendable, Equatable, Hashable, Case
     }
 }
 
+/// Per-proxy QUIC blocking override matching `velum_config_surge::ProxyBlockQuic` (`V010`).
+public enum ProxyBlockQuic: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case adaptive = "Adaptive"
+    case on = "On"
+    case off = "Off"
+
+    public var surgeValue: String {
+        switch self {
+        case .adaptive: return "auto"
+        case .on: return "on"
+        case .off: return "off"
+        }
+    }
+}
+
 /// QUIC blocking mode matching `velum_config_surge::BlockQuicMode` (Surge 6.13.1 parity).
 public enum BlockQuicMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case off = "Off"
@@ -729,6 +744,66 @@ public struct ConvertedProxy: Codable, Sendable, Equatable, Hashable, Identifiab
     }
 }
 
+/// Summary of out-of-scope or incompatible Surge directives physically stripped from a profile
+/// matching `velum_config_surge::SanitizeSummary` (`V011`).
+public struct SanitizeSummary: Codable, Sendable, Equatable {
+    public var removedSections: [String]
+    public var removedGeneralKeys: [String]
+    public var removedProxies: [String]
+    public var removedGroups: [String]
+    public var prunedGroupMembers: Int
+    public var removedRules: Int
+
+    public var totalChanges: Int {
+        removedSections.count
+            + removedGeneralKeys.count
+            + removedProxies.count
+            + removedGroups.count
+            + prunedGroupMembers
+            + removedRules
+    }
+
+    public init(
+        removedSections: [String] = [],
+        removedGeneralKeys: [String] = [],
+        removedProxies: [String] = [],
+        removedGroups: [String] = [],
+        prunedGroupMembers: Int = 0,
+        removedRules: Int = 0
+    ) {
+        self.removedSections = removedSections
+        self.removedGeneralKeys = removedGeneralKeys
+        self.removedProxies = removedProxies
+        self.removedGroups = removedGroups
+        self.prunedGroupMembers = prunedGroupMembers
+        self.removedRules = removedRules
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case removedSections = "removed_sections"
+        case removedGeneralKeys = "removed_general_keys"
+        case removedProxies = "removed_proxies"
+        case removedGroups = "removed_groups"
+        case prunedGroupMembers = "pruned_group_members"
+        case removedRules = "removed_rules"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.removedSections =
+            try container.decodeIfPresent([String].self, forKey: .removedSections) ?? []
+        self.removedGeneralKeys =
+            try container.decodeIfPresent([String].self, forKey: .removedGeneralKeys) ?? []
+        self.removedProxies =
+            try container.decodeIfPresent([String].self, forKey: .removedProxies) ?? []
+        self.removedGroups =
+            try container.decodeIfPresent([String].self, forKey: .removedGroups) ?? []
+        self.prunedGroupMembers =
+            try container.decodeIfPresent(Int.self, forKey: .prunedGroupMembers) ?? 0
+        self.removedRules = try container.decodeIfPresent(Int.self, forKey: .removedRules) ?? 0
+    }
+}
+
 /// Surge migration report matching `velum_config_surge::ImportReport`.
 public struct ImportReport: Codable, Sendable, Equatable {
     public var convertedProxies: [ConvertedProxy]
@@ -736,19 +811,22 @@ public struct ImportReport: Codable, Sendable, Equatable {
     public var addedUdpRejectDefault: Bool
     public var warnings: [ProfileWarning]
     public var notes: [String]
+    public var sanitize: SanitizeSummary
 
     public init(
         convertedProxies: [ConvertedProxy] = [],
         skippedSections: [String] = [],
         addedUdpRejectDefault: Bool = false,
         warnings: [ProfileWarning] = [],
-        notes: [String] = []
+        notes: [String] = [],
+        sanitize: SanitizeSummary = SanitizeSummary()
     ) {
         self.convertedProxies = convertedProxies
         self.skippedSections = skippedSections
         self.addedUdpRejectDefault = addedUdpRejectDefault
         self.warnings = warnings
         self.notes = notes
+        self.sanitize = sanitize
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -757,6 +835,7 @@ public struct ImportReport: Codable, Sendable, Equatable {
         case addedUdpRejectDefault = "added_udp_reject_default"
         case warnings
         case notes
+        case sanitize
     }
 
     public init(from decoder: Decoder) throws {
@@ -766,6 +845,9 @@ public struct ImportReport: Codable, Sendable, Equatable {
         self.addedUdpRejectDefault = try container.decode(Bool.self, forKey: .addedUdpRejectDefault)
         self.warnings = try container.decode([ProfileWarning].self, forKey: .warnings)
         self.notes = try container.decodeIfPresent([String].self, forKey: .notes) ?? []
+        self.sanitize =
+            try container.decodeIfPresent(SanitizeSummary.self, forKey: .sanitize)
+            ?? SanitizeSummary()
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -775,6 +857,7 @@ public struct ImportReport: Codable, Sendable, Equatable {
         try container.encode(addedUdpRejectDefault, forKey: .addedUdpRejectDefault)
         try container.encode(warnings, forKey: .warnings)
         try container.encode(notes, forKey: .notes)
+        try container.encode(sanitize, forKey: .sanitize)
     }
 }
 
@@ -1598,6 +1681,7 @@ public struct GeneralView: Codable, Sendable, Equatable {
     public var mtprotoSecretConfigured: Bool
     public var mtprotoMode: MtProtoSecretMode?
     public var mtprotoCoverDomain: String?
+    public var mtprotoIpv6: Bool?
     public var allowWifiAccess: Bool
     public var ipv6: Bool
     public var ipv6Vif: Bool
@@ -1616,9 +1700,11 @@ public struct GeneralView: Codable, Sendable, Equatable {
     public var useLocalHostItemForProxy: Bool
     public var blockQuic: BlockQuicMode
     public var udpPolicyNotSupportedBehaviour: UdpUnsupportedBehaviour
+    public var loglevel: String?
     public var geoipMaxmindUrl: String?
     public var internetTestUrl: String?
     public var proxyTestUrl: String?
+    public var proxyTestUdp: String?
     public var testTimeoutSecs: UInt64
 
     public init(
@@ -1628,6 +1714,7 @@ public struct GeneralView: Codable, Sendable, Equatable {
         mtprotoSecretConfigured: Bool = false,
         mtprotoMode: MtProtoSecretMode? = nil,
         mtprotoCoverDomain: String? = nil,
+        mtprotoIpv6: Bool? = nil,
         allowWifiAccess: Bool = false,
         ipv6: Bool = false,
         ipv6Vif: Bool = false,
@@ -1646,9 +1733,11 @@ public struct GeneralView: Codable, Sendable, Equatable {
         useLocalHostItemForProxy: Bool = false,
         blockQuic: BlockQuicMode = .adaptive,
         udpPolicyNotSupportedBehaviour: UdpUnsupportedBehaviour = .reject,
+        loglevel: String? = nil,
         geoipMaxmindUrl: String? = nil,
         internetTestUrl: String? = nil,
         proxyTestUrl: String? = nil,
+        proxyTestUdp: String? = nil,
         testTimeoutSecs: UInt64 = 5
     ) {
         self.httpListen = httpListen
@@ -1657,6 +1746,7 @@ public struct GeneralView: Codable, Sendable, Equatable {
         self.mtprotoSecretConfigured = mtprotoSecretConfigured
         self.mtprotoMode = mtprotoMode
         self.mtprotoCoverDomain = mtprotoCoverDomain
+        self.mtprotoIpv6 = mtprotoIpv6
         self.allowWifiAccess = allowWifiAccess
         self.ipv6 = ipv6
         self.ipv6Vif = ipv6Vif
@@ -1675,9 +1765,11 @@ public struct GeneralView: Codable, Sendable, Equatable {
         self.useLocalHostItemForProxy = useLocalHostItemForProxy
         self.blockQuic = blockQuic
         self.udpPolicyNotSupportedBehaviour = udpPolicyNotSupportedBehaviour
+        self.loglevel = loglevel
         self.geoipMaxmindUrl = geoipMaxmindUrl
         self.internetTestUrl = internetTestUrl
         self.proxyTestUrl = proxyTestUrl
+        self.proxyTestUdp = proxyTestUdp
         self.testTimeoutSecs = testTimeoutSecs
     }
 
@@ -1688,6 +1780,7 @@ public struct GeneralView: Codable, Sendable, Equatable {
         case mtprotoSecretConfigured = "mtproto_secret_configured"
         case mtprotoMode = "mtproto_mode"
         case mtprotoCoverDomain = "mtproto_cover_domain"
+        case mtprotoIpv6 = "mtproto_ipv6"
         case allowWifiAccess = "allow_wifi_access"
         case ipv6
         case ipv6Vif = "ipv6_vif"
@@ -1706,9 +1799,11 @@ public struct GeneralView: Codable, Sendable, Equatable {
         case useLocalHostItemForProxy = "use_local_host_item_for_proxy"
         case blockQuic = "block_quic"
         case udpPolicyNotSupportedBehaviour = "udp_policy_not_supported_behaviour"
+        case loglevel
         case geoipMaxmindUrl = "geoip_maxmind_url"
         case internetTestUrl = "internet_test_url"
         case proxyTestUrl = "proxy_test_url"
+        case proxyTestUdp = "proxy_test_udp"
         case testTimeoutSecs = "test_timeout_secs"
     }
 }
@@ -1736,6 +1831,8 @@ public struct ProxyView: Codable, Sendable, Equatable, Identifiable {
     public var datapath: BautaDatapath?
     public var interface: String?
     public var underlyingProxy: String?
+    public var blockQuic: ProxyBlockQuic?
+    public var hasEih: Bool
 
     public var id: String { "\(line)-\(name)" }
 
@@ -1760,7 +1857,9 @@ public struct ProxyView: Codable, Sendable, Equatable, Identifiable {
         ipVersion: IpVersionPref? = nil,
         datapath: BautaDatapath? = nil,
         interface: String? = nil,
-        underlyingProxy: String? = nil
+        underlyingProxy: String? = nil,
+        blockQuic: ProxyBlockQuic? = nil,
+        hasEih: Bool = false
     ) {
         self.name = name
         self.line = line
@@ -1783,6 +1882,35 @@ public struct ProxyView: Codable, Sendable, Equatable, Identifiable {
         self.datapath = datapath
         self.interface = interface
         self.underlyingProxy = underlyingProxy
+        self.blockQuic = blockQuic
+        self.hasEih = hasEih
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.line = try c.decode(Int.self, forKey: .line)
+        self.kind = try c.decode(String.self, forKey: .kind)
+        self.host = try c.decodeIfPresent(String.self, forKey: .host)
+        self.port = try c.decodeIfPresent(UInt16.self, forKey: .port)
+        self.sni = try c.decodeIfPresent(String.self, forKey: .sni)
+        self.hasCredentials = try c.decode(Bool.self, forKey: .hasCredentials)
+        self.hasObfuscationKey = try c.decode(Bool.self, forKey: .hasObfuscationKey)
+        self.hasCertPin = try c.decode(Bool.self, forKey: .hasCertPin)
+        self.mlDsaAlgorithm = try c.decodeIfPresent(MlDsaAlgorithm.self, forKey: .mlDsaAlgorithm)
+        self.hasEch = try c.decode(Bool.self, forKey: .hasEch)
+        self.fec = try c.decode(Bool.self, forKey: .fec)
+        self.fecBurstMb = try c.decodeIfPresent(UInt32.self, forKey: .fecBurstMb)
+        self.fecRateMbps = try c.decodeIfPresent(UInt32.self, forKey: .fecRateMbps)
+        self.initialRttMs = try c.decodeIfPresent(UInt64.self, forKey: .initialRttMs)
+        self.cipher = try c.decodeIfPresent(ShadowsocksCipher.self, forKey: .cipher)
+        self.udpRelay = try c.decodeIfPresent(Bool.self, forKey: .udpRelay)
+        self.ipVersion = try c.decodeIfPresent(IpVersionPref.self, forKey: .ipVersion)
+        self.datapath = try c.decodeIfPresent(BautaDatapath.self, forKey: .datapath)
+        self.interface = try c.decodeIfPresent(String.self, forKey: .interface)
+        self.underlyingProxy = try c.decodeIfPresent(String.self, forKey: .underlyingProxy)
+        self.blockQuic = try c.decodeIfPresent(ProxyBlockQuic.self, forKey: .blockQuic)
+        self.hasEih = try c.decodeIfPresent(Bool.self, forKey: .hasEih) ?? false
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1807,6 +1935,8 @@ public struct ProxyView: Codable, Sendable, Equatable, Identifiable {
         case datapath
         case interface
         case underlyingProxy = "underlying_proxy"
+        case blockQuic = "block_quic"
+        case hasEih = "has_eih"
     }
 }
 
@@ -1818,10 +1948,13 @@ public struct ProxyGroupView: Codable, Sendable, Equatable, Identifiable {
     public var members: [String]
     public var policyPathsRedacted: [String]
     public var policyRegexFilter: String?
+    public var policyPriority: String?
     public var includeOtherGroups: [String]
+    public var includeAllProxies: Bool
     public var hidden: Bool
     public var testUrl: String?
     public var intervalSecs: UInt64?
+    public var updateIntervalSecs: UInt64?
     public var toleranceMs: UInt64?
 
     public var id: String { "\(line)-\(name)" }
@@ -1833,10 +1966,13 @@ public struct ProxyGroupView: Codable, Sendable, Equatable, Identifiable {
         members: [String] = [],
         policyPathsRedacted: [String] = [],
         policyRegexFilter: String? = nil,
+        policyPriority: String? = nil,
         includeOtherGroups: [String] = [],
+        includeAllProxies: Bool = false,
         hidden: Bool = false,
         testUrl: String? = nil,
         intervalSecs: UInt64? = nil,
+        updateIntervalSecs: UInt64? = nil,
         toleranceMs: UInt64? = nil
     ) {
         self.name = name
@@ -1845,11 +1981,32 @@ public struct ProxyGroupView: Codable, Sendable, Equatable, Identifiable {
         self.members = members
         self.policyPathsRedacted = policyPathsRedacted
         self.policyRegexFilter = policyRegexFilter
+        self.policyPriority = policyPriority
         self.includeOtherGroups = includeOtherGroups
+        self.includeAllProxies = includeAllProxies
         self.hidden = hidden
         self.testUrl = testUrl
         self.intervalSecs = intervalSecs
+        self.updateIntervalSecs = updateIntervalSecs
         self.toleranceMs = toleranceMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.line = try c.decode(Int.self, forKey: .line)
+        self.kind = try c.decode(ProxyGroupKind.self, forKey: .kind)
+        self.members = try c.decode([String].self, forKey: .members)
+        self.policyPathsRedacted = try c.decode([String].self, forKey: .policyPathsRedacted)
+        self.policyRegexFilter = try c.decodeIfPresent(String.self, forKey: .policyRegexFilter)
+        self.policyPriority = try c.decodeIfPresent(String.self, forKey: .policyPriority)
+        self.includeOtherGroups = try c.decode([String].self, forKey: .includeOtherGroups)
+        self.includeAllProxies = try c.decodeIfPresent(Bool.self, forKey: .includeAllProxies) ?? false
+        self.hidden = try c.decode(Bool.self, forKey: .hidden)
+        self.testUrl = try c.decodeIfPresent(String.self, forKey: .testUrl)
+        self.intervalSecs = try c.decodeIfPresent(UInt64.self, forKey: .intervalSecs)
+        self.updateIntervalSecs = try c.decodeIfPresent(UInt64.self, forKey: .updateIntervalSecs)
+        self.toleranceMs = try c.decodeIfPresent(UInt64.self, forKey: .toleranceMs)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1859,10 +2016,13 @@ public struct ProxyGroupView: Codable, Sendable, Equatable, Identifiable {
         case members
         case policyPathsRedacted = "policy_paths_redacted"
         case policyRegexFilter = "policy_regex_filter"
+        case policyPriority = "policy_priority"
         case includeOtherGroups = "include_other_groups"
+        case includeAllProxies = "include_all_proxies"
         case hidden
         case testUrl = "test_url"
         case intervalSecs = "interval_secs"
+        case updateIntervalSecs = "update_interval_secs"
         case toleranceMs = "tolerance_ms"
     }
 }
@@ -2047,6 +2207,7 @@ public struct ModuleView: Codable, Sendable, Equatable, Identifiable {
     public var enabled: Bool
     public var urlRedacted: String?
     public var arguments: [String: String]
+    public var defaultArguments: [String: String]
     public var updatedUnixSecs: UInt64?
     public var applied: Bool
     public var skippedReason: String?
@@ -2062,6 +2223,7 @@ public struct ModuleView: Codable, Sendable, Equatable, Identifiable {
         enabled: Bool = true,
         urlRedacted: String? = nil,
         arguments: [String: String] = [:],
+        defaultArguments: [String: String] = [:],
         updatedUnixSecs: UInt64? = nil,
         applied: Bool = true,
         skippedReason: String? = nil,
@@ -2076,6 +2238,7 @@ public struct ModuleView: Codable, Sendable, Equatable, Identifiable {
         self.enabled = enabled
         self.urlRedacted = urlRedacted
         self.arguments = arguments
+        self.defaultArguments = defaultArguments
         self.updatedUnixSecs = updatedUnixSecs
         self.applied = applied
         self.skippedReason = skippedReason
@@ -2085,6 +2248,26 @@ public struct ModuleView: Codable, Sendable, Equatable, Identifiable {
         self.ignoredSections = ignoredSections
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.description = try c.decodeIfPresent(String.self, forKey: .description)
+        self.enabled = try c.decode(Bool.self, forKey: .enabled)
+        self.urlRedacted = try c.decodeIfPresent(String.self, forKey: .urlRedacted)
+        self.arguments = try c.decodeIfPresent([String: String].self, forKey: .arguments) ?? [:]
+        self.defaultArguments =
+            try c.decodeIfPresent([String: String].self, forKey: .defaultArguments) ?? [:]
+        self.updatedUnixSecs = try c.decodeIfPresent(UInt64.self, forKey: .updatedUnixSecs)
+        self.applied = try c.decode(Bool.self, forKey: .applied)
+        self.skippedReason = try c.decodeIfPresent(String.self, forKey: .skippedReason)
+        self.generalKeysApplied = try c.decode(Int.self, forKey: .generalKeysApplied)
+        self.hostsAdded = try c.decode(Int.self, forKey: .hostsAdded)
+        self.rulesAdded = try c.decode(Int.self, forKey: .rulesAdded)
+        self.ignoredSections =
+            try c.decodeIfPresent([String].self, forKey: .ignoredSections) ?? []
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id
         case name
@@ -2092,6 +2275,7 @@ public struct ModuleView: Codable, Sendable, Equatable, Identifiable {
         case enabled
         case urlRedacted = "url_redacted"
         case arguments
+        case defaultArguments = "default_arguments"
         case updatedUnixSecs = "updated_unix_secs"
         case applied
         case skippedReason = "skipped_reason"
@@ -2125,15 +2309,273 @@ public struct TelegramLinksResponse: Codable, Sendable, Equatable {
 public struct SurgeImportPreview: Codable, Sendable, Equatable {
     public var convertedConf: String
     public var report: ImportReport
+    public var convertedDetachedFiles: [String: String]
 
-    public init(convertedConf: String, report: ImportReport) {
+    public init(
+        convertedConf: String,
+        report: ImportReport,
+        convertedDetachedFiles: [String: String] = [:]
+    ) {
         self.convertedConf = convertedConf
         self.report = report
+        self.convertedDetachedFiles = convertedDetachedFiles
     }
 
     private enum CodingKeys: String, CodingKey {
         case convertedConf = "converted_conf"
         case report
+        case convertedDetachedFiles = "converted_detached_files"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.convertedConf = try container.decode(String.self, forKey: .convertedConf)
+        self.report = try container.decode(ImportReport.self, forKey: .report)
+        self.convertedDetachedFiles =
+            try container.decodeIfPresent([String: String].self, forKey: .convertedDetachedFiles)
+            ?? [:]
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(convertedConf, forKey: .convertedConf)
+        try container.encode(report, forKey: .report)
+        if !convertedDetachedFiles.isEmpty {
+            try container.encode(convertedDetachedFiles, forKey: .convertedDetachedFiles)
+        }
+    }
+}
+
+/// Metadata for one detached `.dconf` fragment stored in the active profile directory matching
+/// `velum_control::DetachedConfigInfo` (`V011`).
+public struct DetachedConfigInfo: Codable, Sendable, Equatable, Identifiable {
+    public var filename: String
+    public var sizeBytes: UInt64
+    public var referencedByActive: Bool
+
+    public var id: String { filename }
+
+    public init(filename: String, sizeBytes: UInt64, referencedByActive: Bool) {
+        self.filename = filename
+        self.sizeBytes = sizeBytes
+        self.referencedByActive = referencedByActive
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case filename
+        case sizeBytes = "size_bytes"
+        case referencedByActive = "referenced_by_active"
+    }
+}
+
+/// Aggregate health classification matching `velum_control::DoctorOverallStatus` (`V006`).
+public enum DoctorOverallStatus: String, Codable, Sendable, Equatable, Hashable {
+    case healthy
+    case degraded
+    case unhealthy
+}
+
+/// Outcome of a single diagnostic check matching `velum_control::DoctorCheckStatus` (`V006`).
+public enum DoctorCheckStatus: String, Codable, Sendable, Equatable, Hashable {
+    case pass
+    case warn
+    case fail
+}
+
+/// Single deterministic health check entry matching `velum_control::DoctorCheck` (`V006`).
+public struct DoctorCheck: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var status: DoctorCheckStatus
+    public var summary: String
+
+    public init(id: String, status: DoctorCheckStatus, summary: String) {
+        self.id = id
+        self.status = status
+        self.summary = summary
+    }
+}
+
+/// Compact health summary of one `[Proxy Group]` matching `velum_control::DoctorGroupSummary`.
+public struct DoctorGroupSummary: Codable, Sendable, Equatable, Identifiable {
+    public var name: String
+    public var kind: String
+    public var selected: String?
+    public var memberCount: Int
+    public var aliveCount: Int
+    public var latencyMs: UInt64?
+
+    public var id: String { name }
+
+    public init(
+        name: String,
+        kind: String,
+        selected: String? = nil,
+        memberCount: Int,
+        aliveCount: Int,
+        latencyMs: UInt64? = nil
+    ) {
+        self.name = name
+        self.kind = kind
+        self.selected = selected
+        self.memberCount = memberCount
+        self.aliveCount = aliveCount
+        self.latencyMs = latencyMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case kind
+        case selected
+        case memberCount = "member_count"
+        case aliveCount = "alive_count"
+        case latencyMs = "latency_ms"
+    }
+}
+
+/// Structured one-command health report matching `velum_control::DoctorReport` (`V006`).
+public struct DoctorReport: Codable, Sendable, Equatable {
+    public var overallStatus: DoctorOverallStatus
+    public var daemonOnline: Bool
+    public var version: String?
+    public var uptimeSecs: UInt64?
+    public var activeProfile: String?
+    public var profileDir: String?
+    public var outboundMode: String?
+    public var effectiveLogLevel: String?
+    public var lastReloadError: String?
+    public var primaryInterface: String?
+    public var networkGeneration: UInt64?
+    public var enhancedMode: Bool?
+    public var utunName: String?
+    public var utunMtu: UInt16?
+    public var systemProxy: Bool?
+    public var lockdownState: String?
+    public var ipv6Underlay: Bool?
+    public var ipv6Vif: Bool?
+    public var fakeIpAllocated: Int?
+    public var fakeIpCapacity: Int?
+    public var tier1DnsServers: [String]
+    public var tier2DnsConfigured: Bool?
+    public var tier2DnsPolicy: String?
+    public var lastDnsRttMs: UInt64?
+    public var policyGroups: [DoctorGroupSummary]
+    public var resourcesTotal: Int
+    public var resourcesCached: Int
+    public var resourcesMissing: Int
+    public var geoipLoaded: Bool
+    public var enabledModules: Int
+    public var recentWarnCount: Int
+    public var recentErrorCount: Int
+    public var recentAlerts: [String]
+    public var checks: [DoctorCheck]
+
+    public init(
+        overallStatus: DoctorOverallStatus,
+        daemonOnline: Bool,
+        version: String? = nil,
+        uptimeSecs: UInt64? = nil,
+        activeProfile: String? = nil,
+        profileDir: String? = nil,
+        outboundMode: String? = nil,
+        effectiveLogLevel: String? = nil,
+        lastReloadError: String? = nil,
+        primaryInterface: String? = nil,
+        networkGeneration: UInt64? = nil,
+        enhancedMode: Bool? = nil,
+        utunName: String? = nil,
+        utunMtu: UInt16? = nil,
+        systemProxy: Bool? = nil,
+        lockdownState: String? = nil,
+        ipv6Underlay: Bool? = nil,
+        ipv6Vif: Bool? = nil,
+        fakeIpAllocated: Int? = nil,
+        fakeIpCapacity: Int? = nil,
+        tier1DnsServers: [String] = [],
+        tier2DnsConfigured: Bool? = nil,
+        tier2DnsPolicy: String? = nil,
+        lastDnsRttMs: UInt64? = nil,
+        policyGroups: [DoctorGroupSummary] = [],
+        resourcesTotal: Int = 0,
+        resourcesCached: Int = 0,
+        resourcesMissing: Int = 0,
+        geoipLoaded: Bool = false,
+        enabledModules: Int = 0,
+        recentWarnCount: Int = 0,
+        recentErrorCount: Int = 0,
+        recentAlerts: [String] = [],
+        checks: [DoctorCheck] = []
+    ) {
+        self.overallStatus = overallStatus
+        self.daemonOnline = daemonOnline
+        self.version = version
+        self.uptimeSecs = uptimeSecs
+        self.activeProfile = activeProfile
+        self.profileDir = profileDir
+        self.outboundMode = outboundMode
+        self.effectiveLogLevel = effectiveLogLevel
+        self.lastReloadError = lastReloadError
+        self.primaryInterface = primaryInterface
+        self.networkGeneration = networkGeneration
+        self.enhancedMode = enhancedMode
+        self.utunName = utunName
+        self.utunMtu = utunMtu
+        self.systemProxy = systemProxy
+        self.lockdownState = lockdownState
+        self.ipv6Underlay = ipv6Underlay
+        self.ipv6Vif = ipv6Vif
+        self.fakeIpAllocated = fakeIpAllocated
+        self.fakeIpCapacity = fakeIpCapacity
+        self.tier1DnsServers = tier1DnsServers
+        self.tier2DnsConfigured = tier2DnsConfigured
+        self.tier2DnsPolicy = tier2DnsPolicy
+        self.lastDnsRttMs = lastDnsRttMs
+        self.policyGroups = policyGroups
+        self.resourcesTotal = resourcesTotal
+        self.resourcesCached = resourcesCached
+        self.resourcesMissing = resourcesMissing
+        self.geoipLoaded = geoipLoaded
+        self.enabledModules = enabledModules
+        self.recentWarnCount = recentWarnCount
+        self.recentErrorCount = recentErrorCount
+        self.recentAlerts = recentAlerts
+        self.checks = checks
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case overallStatus = "overall_status"
+        case daemonOnline = "daemon_online"
+        case version
+        case uptimeSecs = "uptime_secs"
+        case activeProfile = "active_profile"
+        case profileDir = "profile_dir"
+        case outboundMode = "outbound_mode"
+        case effectiveLogLevel = "effective_log_level"
+        case lastReloadError = "last_reload_error"
+        case primaryInterface = "primary_interface"
+        case networkGeneration = "network_generation"
+        case enhancedMode = "enhanced_mode"
+        case utunName = "utun_name"
+        case utunMtu = "utun_mtu"
+        case systemProxy = "system_proxy"
+        case lockdownState = "lockdown_state"
+        case ipv6Underlay = "ipv6_underlay"
+        case ipv6Vif = "ipv6_vif"
+        case fakeIpAllocated = "fake_ip_allocated"
+        case fakeIpCapacity = "fake_ip_capacity"
+        case tier1DnsServers = "tier1_dns_servers"
+        case tier2DnsConfigured = "tier2_dns_configured"
+        case tier2DnsPolicy = "tier2_dns_policy"
+        case lastDnsRttMs = "last_dns_rtt_ms"
+        case policyGroups = "policy_groups"
+        case resourcesTotal = "resources_total"
+        case resourcesCached = "resources_cached"
+        case resourcesMissing = "resources_missing"
+        case geoipLoaded = "geoip_loaded"
+        case enabledModules = "enabled_modules"
+        case recentWarnCount = "recent_warn_count"
+        case recentErrorCount = "recent_error_count"
+        case recentAlerts = "recent_alerts"
+        case checks
     }
 }
 
@@ -2398,7 +2840,7 @@ public enum ConfigMutation: Sendable, Equatable {
     case upsertProxy(name: String, specRhs: String)
     case removeProxy(name: String)
     case reorderProxies(orderedNames: [String])
-    case upsertProxyGroup(name: String, specRhs: String)
+    case upsertProxyGroup(name: String, specRhs: String, preservePolicyPaths: Bool = false)
     case removeProxyGroup(name: String)
     case setProxyGroupMembers(group: String, members: [String])
     case reorderProxyGroups(orderedNames: [String])
@@ -2418,6 +2860,7 @@ extension ConfigMutation: Codable {
         case value
         case name
         case specRhs = "spec_rhs"
+        case preservePolicyPaths = "preserve_policy_paths"
         case orderedNames = "ordered_names"
         case group
         case members
@@ -2453,7 +2896,9 @@ extension ConfigMutation: Codable {
         case "upsert_proxy_group":
             self = .upsertProxyGroup(
                 name: try container.decode(String.self, forKey: .name),
-                specRhs: try container.decode(String.self, forKey: .specRhs)
+                specRhs: try container.decode(String.self, forKey: .specRhs),
+                preservePolicyPaths:
+                    try container.decodeIfPresent(Bool.self, forKey: .preservePolicyPaths) ?? false
             )
         case "remove_proxy_group":
             self = .removeProxyGroup(name: try container.decode(String.self, forKey: .name))
@@ -2523,10 +2968,11 @@ extension ConfigMutation: Codable {
         case let .reorderProxies(orderedNames):
             try container.encode("reorder_proxies", forKey: .op)
             try container.encode(orderedNames, forKey: .orderedNames)
-        case let .upsertProxyGroup(name, specRhs):
+        case let .upsertProxyGroup(name, specRhs, preservePolicyPaths):
             try container.encode("upsert_proxy_group", forKey: .op)
             try container.encode(name, forKey: .name)
             try container.encode(specRhs, forKey: .specRhs)
+            try container.encode(preservePolicyPaths, forKey: .preservePolicyPaths)
         case let .removeProxyGroup(name):
             try container.encode("remove_proxy_group", forKey: .op)
             try container.encode(name, forKey: .name)
@@ -3096,11 +3542,223 @@ public struct EnginePerformanceReport: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - V010 Persistent Traffic Statistics Models
+
+/// Reporting window selected for persistent Surge-style traffic statistics matching
+/// `velum_control::TrafficStatPeriod` (`V010`).
+public enum TrafficStatPeriod: String, Codable, CaseIterable, Identifiable, Sendable, Equatable, Hashable {
+    case today = "today"
+    case thisMonth = "this_month"
+    case lastMonth = "last_month"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .today: return "Today"
+        case .thisMonth: return "This Month"
+        case .lastMonth: return "Last Month"
+        }
+    }
+}
+
+/// One local-hour (`0..=23`) traffic bucket matching `velum_control::HourlyTrafficBucket` (`V010`).
+public struct HourlyTrafficBucket: Codable, Sendable, Equatable, Identifiable {
+    public var hour: UInt8
+    public var directTx: UInt64
+    public var directRx: UInt64
+    public var proxyTx: UInt64
+    public var proxyRx: UInt64
+
+    public var id: UInt8 { hour }
+
+    public var directBytes: UInt64 {
+        let (sum, overflow) = directTx.addingReportingOverflow(directRx)
+        return overflow ? UInt64.max : sum
+    }
+
+    public var proxyBytes: UInt64 {
+        let (sum, overflow) = proxyTx.addingReportingOverflow(proxyRx)
+        return overflow ? UInt64.max : sum
+    }
+
+    public var totalBytes: UInt64 {
+        let (sum, overflow) = directBytes.addingReportingOverflow(proxyBytes)
+        return overflow ? UInt64.max : sum
+    }
+
+    public init(
+        hour: UInt8,
+        directTx: UInt64 = 0,
+        directRx: UInt64 = 0,
+        proxyTx: UInt64 = 0,
+        proxyRx: UInt64 = 0
+    ) {
+        self.hour = hour
+        self.directTx = directTx
+        self.directRx = directRx
+        self.proxyTx = proxyTx
+        self.proxyRx = proxyRx
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case hour
+        case directTx = "direct_tx"
+        case directRx = "direct_rx"
+        case proxyTx = "proxy_tx"
+        case proxyRx = "proxy_rx"
+    }
+}
+
+/// Aggregated traffic row for one policy, process, or host dimension matching
+/// `velum_control::TrafficDimensionEntry` (`V010`).
+public struct TrafficDimensionEntry: Codable, Sendable, Equatable, Identifiable {
+    public var name: String
+    public var path: String?
+    public var txBytes: UInt64
+    public var rxBytes: UInt64
+    public var requests: UInt64
+
+    public var id: String { name }
+
+    public var totalBytes: UInt64 {
+        let (sum, overflow) = txBytes.addingReportingOverflow(rxBytes)
+        return overflow ? UInt64.max : sum
+    }
+
+    public init(
+        name: String,
+        path: String? = nil,
+        txBytes: UInt64 = 0,
+        rxBytes: UInt64 = 0,
+        requests: UInt64 = 0
+    ) {
+        self.name = name
+        self.path = path
+        self.txBytes = txBytes
+        self.rxBytes = rxBytes
+        self.requests = requests
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case path
+        case txBytes = "tx_bytes"
+        case rxBytes = "rx_bytes"
+        case requests
+    }
+}
+
+/// Summary totals for one calendar period matching `velum_control::TrafficPeriodSummary` (`V010`).
+public struct TrafficPeriodSummary: Codable, Sendable, Equatable {
+    public var label: String
+    public var directTx: UInt64
+    public var directRx: UInt64
+    public var proxyTx: UInt64
+    public var proxyRx: UInt64
+    public var requests: UInt64
+
+    public var directBytes: UInt64 {
+        let (sum, overflow) = directTx.addingReportingOverflow(directRx)
+        return overflow ? UInt64.max : sum
+    }
+
+    public var proxyBytes: UInt64 {
+        let (sum, overflow) = proxyTx.addingReportingOverflow(proxyRx)
+        return overflow ? UInt64.max : sum
+    }
+
+    public var totalBytes: UInt64 {
+        let (sum, overflow) = directBytes.addingReportingOverflow(proxyBytes)
+        return overflow ? UInt64.max : sum
+    }
+
+    public var totalTx: UInt64 {
+        let (sum, overflow) = directTx.addingReportingOverflow(proxyTx)
+        return overflow ? UInt64.max : sum
+    }
+
+    public var totalRx: UInt64 {
+        let (sum, overflow) = directRx.addingReportingOverflow(proxyRx)
+        return overflow ? UInt64.max : sum
+    }
+
+    public init(
+        label: String = "",
+        directTx: UInt64 = 0,
+        directRx: UInt64 = 0,
+        proxyTx: UInt64 = 0,
+        proxyRx: UInt64 = 0,
+        requests: UInt64 = 0
+    ) {
+        self.label = label
+        self.directTx = directTx
+        self.directRx = directRx
+        self.proxyTx = proxyTx
+        self.proxyRx = proxyRx
+        self.requests = requests
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case label
+        case directTx = "direct_tx"
+        case directRx = "direct_rx"
+        case proxyTx = "proxy_tx"
+        case proxyRx = "proxy_rx"
+        case requests
+    }
+}
+
+/// Persistent Surge-style traffic statistics report matching `velum_control::TrafficStatsReport`
+/// (`V010`).
+public struct TrafficStatsReport: Codable, Sendable, Equatable {
+    public var period: TrafficStatPeriod
+    public var todaySummary: TrafficPeriodSummary
+    public var thisMonthSummary: TrafficPeriodSummary
+    public var lastMonthSummary: TrafficPeriodSummary
+    public var todayHourly: [HourlyTrafficBucket]
+    public var byPolicy: [TrafficDimensionEntry]
+    public var byProcess: [TrafficDimensionEntry]
+    public var byHost: [TrafficDimensionEntry]
+
+    public init(
+        period: TrafficStatPeriod = .today,
+        todaySummary: TrafficPeriodSummary = TrafficPeriodSummary(),
+        thisMonthSummary: TrafficPeriodSummary = TrafficPeriodSummary(),
+        lastMonthSummary: TrafficPeriodSummary = TrafficPeriodSummary(),
+        todayHourly: [HourlyTrafficBucket] = [],
+        byPolicy: [TrafficDimensionEntry] = [],
+        byProcess: [TrafficDimensionEntry] = [],
+        byHost: [TrafficDimensionEntry] = []
+    ) {
+        self.period = period
+        self.todaySummary = todaySummary
+        self.thisMonthSummary = thisMonthSummary
+        self.lastMonthSummary = lastMonthSummary
+        self.todayHourly = todayHourly
+        self.byPolicy = byPolicy
+        self.byProcess = byProcess
+        self.byHost = byHost
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case period
+        case todaySummary = "today_summary"
+        case thisMonthSummary = "this_month_summary"
+        case lastMonthSummary = "last_month_summary"
+        case todayHourly = "today_hourly"
+        case byPolicy = "by_policy"
+        case byProcess = "by_process"
+        case byHost = "by_host"
+    }
+}
+
 // MARK: - ControlRequest & ControlResponse Envelopes
 
 /// Tagged RPC request matching `velum_control::ControlRequest` (`method` + optional `params`).
 public enum ControlRequest: Sendable, Equatable {
     case ping
+    case doctor
     case getOverview
     case setSystemProxy(enabled: Bool)
     case setEnhancedMode(enabled: Bool)
@@ -3122,14 +3780,31 @@ public enum ControlRequest: Sendable, Equatable {
     case getCompiledProfile
     case applyConfigMutations(mutations: [ConfigMutation])
     case getTelegramLinks(regenerateSecret: Bool, coverDomain: String?)
-    case previewSurgeImport(surgeConf: String, bautaTomls: [String: String])
-    case applySurgeImport(profileName: String, surgeConf: String, bautaTomls: [String: String])
+    case previewSurgeImport(
+        surgeConf: String,
+        bautaTomls: [String: String],
+        detachedFiles: [String: String] = [:]
+    )
+    case applySurgeImport(
+        profileName: String,
+        surgeConf: String,
+        bautaTomls: [String: String],
+        detachedFiles: [String: String] = [:]
+    )
+    case sanitizeProfile(name: String? = nil)
+    case listDetachedConfigs
+    case getDetachedConfig(filename: String)
+    case saveDetachedConfig(filename: String, content: String)
+    case deleteDetachedConfig(filename: String)
     case listExternalResources
     case refreshExternalResources(name: String?)
     case listModules
     case setModuleEnabled(id: String, enabled: Bool)
     case installModule(id: String?, content: String?, url: String?, enabled: Bool)
     case removeModule(id: String)
+    case setModuleArguments(id: String, arguments: [String: String])
+    case getModuleContent(id: String)
+    case saveModuleContent(id: String, content: String)
     case listTempRules
     case addTempRule(ruleLine: String)
     case removeTempRule(target: String)
@@ -3172,6 +3847,8 @@ public enum ControlRequest: Sendable, Equatable {
     case stopPcapCapture
     case getPcapStatus
     case getEnginePerformance
+    case getTrafficStats(period: TrafficStatPeriod)
+    case resetTrafficStats
 }
 
 extension ControlRequest: Codable {
@@ -3206,6 +3883,9 @@ extension ControlRequest: Codable {
     private struct OptionalNameParams: Codable { let name: String? }
     private struct ModuleIdParams: Codable { let id: String }
     private struct SetModuleEnabledParams: Codable { let id: String; let enabled: Bool }
+    private struct SetModuleArgumentsParams: Codable { let id: String; let arguments: [String: String] }
+    private struct SaveModuleContentParams: Codable { let id: String; let content: String }
+    private struct GetTrafficStatsParams: Codable { let period: TrafficStatPeriod }
     private struct InstallModuleParams: Codable {
         let id: String?
         let content: String?
@@ -3233,21 +3913,27 @@ extension ControlRequest: Codable {
     private struct PreviewImportParams: Codable {
         let surgeConf: String
         let bautaTomls: [String: String]
+        let detachedFiles: [String: String]?
         private enum CodingKeys: String, CodingKey {
             case surgeConf = "surge_conf"
             case bautaTomls = "bauta_tomls"
+            case detachedFiles = "detached_files"
         }
     }
     private struct ApplyImportParams: Codable {
         let profileName: String
         let surgeConf: String
         let bautaTomls: [String: String]
+        let detachedFiles: [String: String]?
         private enum CodingKeys: String, CodingKey {
             case profileName = "profile_name"
             case surgeConf = "surge_conf"
             case bautaTomls = "bauta_tomls"
+            case detachedFiles = "detached_files"
         }
     }
+    private struct FilenameParams: Codable { let filename: String }
+    private struct SaveDetachedConfigParams: Codable { let filename: String; let content: String }
     private struct DryRunParams: Codable {
         let host: String
         let port: UInt16
@@ -3324,6 +4010,7 @@ extension ControlRequest: Codable {
         let method = try container.decode(String.self, forKey: .method)
         switch method {
         case "ping": self = .ping
+        case "doctor": self = .doctor
         case "get_overview": self = .getOverview
         case "set_system_proxy":
             let p = try container.decode(EnabledParams.self, forKey: .params)
@@ -3380,14 +4067,33 @@ extension ControlRequest: Codable {
             )
         case "preview_surge_import":
             let p = try container.decode(PreviewImportParams.self, forKey: .params)
-            self = .previewSurgeImport(surgeConf: p.surgeConf, bautaTomls: p.bautaTomls)
+            self = .previewSurgeImport(
+                surgeConf: p.surgeConf,
+                bautaTomls: p.bautaTomls,
+                detachedFiles: p.detachedFiles ?? [:]
+            )
         case "apply_surge_import":
             let p = try container.decode(ApplyImportParams.self, forKey: .params)
             self = .applySurgeImport(
                 profileName: p.profileName,
                 surgeConf: p.surgeConf,
-                bautaTomls: p.bautaTomls
+                bautaTomls: p.bautaTomls,
+                detachedFiles: p.detachedFiles ?? [:]
             )
+        case "sanitize_profile":
+            let p = try container.decodeIfPresent(OptionalNameParams.self, forKey: .params)
+            self = .sanitizeProfile(name: p?.name)
+        case "list_detached_configs":
+            self = .listDetachedConfigs
+        case "get_detached_config":
+            let p = try container.decode(FilenameParams.self, forKey: .params)
+            self = .getDetachedConfig(filename: p.filename)
+        case "save_detached_config":
+            let p = try container.decode(SaveDetachedConfigParams.self, forKey: .params)
+            self = .saveDetachedConfig(filename: p.filename, content: p.content)
+        case "delete_detached_config":
+            let p = try container.decode(FilenameParams.self, forKey: .params)
+            self = .deleteDetachedConfig(filename: p.filename)
         case "list_external_resources": self = .listExternalResources
         case "refresh_external_resources":
             let p = try container.decode(OptionalNameParams.self, forKey: .params)
@@ -3402,6 +4108,15 @@ extension ControlRequest: Codable {
         case "remove_module":
             let p = try container.decode(ModuleIdParams.self, forKey: .params)
             self = .removeModule(id: p.id)
+        case "set_module_arguments":
+            let p = try container.decode(SetModuleArgumentsParams.self, forKey: .params)
+            self = .setModuleArguments(id: p.id, arguments: p.arguments)
+        case "get_module_content":
+            let p = try container.decode(ModuleIdParams.self, forKey: .params)
+            self = .getModuleContent(id: p.id)
+        case "save_module_content":
+            let p = try container.decode(SaveModuleContentParams.self, forKey: .params)
+            self = .saveModuleContent(id: p.id, content: p.content)
         case "list_temp_rules": self = .listTempRules
         case "add_temp_rule":
             let p = try container.decode(AddTempRuleParams.self, forKey: .params)
@@ -3498,6 +4213,11 @@ extension ControlRequest: Codable {
             self = .getPcapStatus
         case "get_engine_performance":
             self = .getEnginePerformance
+        case "get_traffic_stats":
+            let p = try container.decodeIfPresent(GetTrafficStatsParams.self, forKey: .params)
+            self = .getTrafficStats(period: p?.period ?? .today)
+        case "reset_traffic_stats":
+            self = .resetTrafficStats
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .method,
@@ -3512,6 +4232,8 @@ extension ControlRequest: Codable {
         switch self {
         case .ping:
             try container.encode("ping", forKey: .method)
+        case .doctor:
+            try container.encode("doctor", forKey: .method)
         case .getOverview:
             try container.encode("get_overview", forKey: .method)
         case let .setSystemProxy(enabled):
@@ -3575,22 +4297,44 @@ extension ControlRequest: Codable {
                 TelegramParams(regenerateSecret: regenerateSecret, coverDomain: coverDomain),
                 forKey: .params
             )
-        case let .previewSurgeImport(surgeConf, bautaTomls):
+        case let .previewSurgeImport(surgeConf, bautaTomls, detachedFiles):
             try container.encode("preview_surge_import", forKey: .method)
             try container.encode(
-                PreviewImportParams(surgeConf: surgeConf, bautaTomls: bautaTomls),
+                PreviewImportParams(
+                    surgeConf: surgeConf,
+                    bautaTomls: bautaTomls,
+                    detachedFiles: detachedFiles.isEmpty ? nil : detachedFiles
+                ),
                 forKey: .params
             )
-        case let .applySurgeImport(profileName, surgeConf, bautaTomls):
+        case let .applySurgeImport(profileName, surgeConf, bautaTomls, detachedFiles):
             try container.encode("apply_surge_import", forKey: .method)
             try container.encode(
                 ApplyImportParams(
                     profileName: profileName,
                     surgeConf: surgeConf,
-                    bautaTomls: bautaTomls
+                    bautaTomls: bautaTomls,
+                    detachedFiles: detachedFiles.isEmpty ? nil : detachedFiles
                 ),
                 forKey: .params
             )
+        case let .sanitizeProfile(name):
+            try container.encode("sanitize_profile", forKey: .method)
+            try container.encode(OptionalNameParams(name: name), forKey: .params)
+        case .listDetachedConfigs:
+            try container.encode("list_detached_configs", forKey: .method)
+        case let .getDetachedConfig(filename):
+            try container.encode("get_detached_config", forKey: .method)
+            try container.encode(FilenameParams(filename: filename), forKey: .params)
+        case let .saveDetachedConfig(filename, content):
+            try container.encode("save_detached_config", forKey: .method)
+            try container.encode(
+                SaveDetachedConfigParams(filename: filename, content: content),
+                forKey: .params
+            )
+        case let .deleteDetachedConfig(filename):
+            try container.encode("delete_detached_config", forKey: .method)
+            try container.encode(FilenameParams(filename: filename), forKey: .params)
         case .listExternalResources:
             try container.encode("list_external_resources", forKey: .method)
         case let .refreshExternalResources(name):
@@ -3613,6 +4357,21 @@ extension ControlRequest: Codable {
         case let .removeModule(id):
             try container.encode("remove_module", forKey: .method)
             try container.encode(ModuleIdParams(id: id), forKey: .params)
+        case let .setModuleArguments(id, arguments):
+            try container.encode("set_module_arguments", forKey: .method)
+            try container.encode(
+                SetModuleArgumentsParams(id: id, arguments: arguments),
+                forKey: .params
+            )
+        case let .getModuleContent(id):
+            try container.encode("get_module_content", forKey: .method)
+            try container.encode(ModuleIdParams(id: id), forKey: .params)
+        case let .saveModuleContent(id, content):
+            try container.encode("save_module_content", forKey: .method)
+            try container.encode(
+                SaveModuleContentParams(id: id, content: content),
+                forKey: .params
+            )
         case .listTempRules:
             try container.encode("list_temp_rules", forKey: .method)
         case let .addTempRule(ruleLine):
@@ -3746,6 +4505,11 @@ extension ControlRequest: Codable {
             try container.encode("get_pcap_status", forKey: .method)
         case .getEnginePerformance:
             try container.encode("get_engine_performance", forKey: .method)
+        case let .getTrafficStats(period):
+            try container.encode("get_traffic_stats", forKey: .method)
+            try container.encode(GetTrafficStatsParams(period: period), forKey: .params)
+        case .resetTrafficStats:
+            try container.encode("reset_traffic_stats", forKey: .method)
         }
     }
 }
@@ -3766,9 +4530,13 @@ public enum ControlResponse: Sendable, Equatable {
     case telegramLinks(TelegramLinksResponse)
     case surgeImportPreview(SurgeImportPreview)
     case surgeImportApplied(profileName: String, report: ImportReport)
+    case profileSanitized(profileName: String, summary: SanitizeSummary)
+    case detachedConfigs([DetachedConfigInfo])
+    case detachedConfig(filename: String, content: String)
     case externalResources([ExternalResourceStatus])
     case modules([ModuleView])
     case moduleInstalled(ModuleView)
+    case moduleContent(id: String, content: String)
     case tempRules([String])
     case ruleExplain(RuleExplainReport)
     case ruleStats([RuleHitStatView])
@@ -3780,6 +4548,7 @@ public enum ControlResponse: Sendable, Equatable {
     case dnsProbe(DnsProbeResult)
     case logs([LogEntry])
     case diagnosticsBundle(DiagnosticsBundle)
+    case doctor(DoctorReport)
     case daemonSettings(DaemonSettingsView)
     case geoIpLookup(GeoIpLookupView)
     case avoidedPolicies([String])
@@ -3787,6 +4556,7 @@ public enum ControlResponse: Sendable, Equatable {
     case policyDiagnostics(PolicyDiagnosticsReport)
     case pcapStatus(PcapCaptureStatus)
     case enginePerformance(EnginePerformanceReport)
+    case trafficStats(TrafficStatsReport)
     case error(code: ControlErrorCode, message: String)
 }
 
@@ -3818,8 +4588,21 @@ extension ControlResponse: Codable {
             case report
         }
     }
+    private struct ProfileSanitizedData: Codable {
+        let profileName: String
+        let summary: SanitizeSummary
+        private enum CodingKeys: String, CodingKey {
+            case profileName = "profile_name"
+            case summary
+        }
+    }
+    private struct DetachedConfigData: Codable {
+        let filename: String
+        let content: String
+    }
     private struct ModulesData: Codable { let modules: [ModuleView] }
     private struct ModuleInstalledData: Codable { let module: ModuleView }
+    private struct ModuleContentData: Codable { let id: String; let content: String }
     private struct TempRulesData: Codable { let rules: [String] }
     private struct RuleStatsData: Codable { let stats: [RuleHitStatView] }
     private struct FakeIpEntriesData: Codable { let entries: [FakeIpEntry] }
@@ -3879,6 +4662,16 @@ extension ControlResponse: Codable {
         case "surge_import_applied":
             let d = try container.decode(SurgeImportAppliedData.self, forKey: .data)
             self = .surgeImportApplied(profileName: d.profileName, report: d.report)
+        case "profile_sanitized":
+            let d = try container.decode(ProfileSanitizedData.self, forKey: .data)
+            self = .profileSanitized(profileName: d.profileName, summary: d.summary)
+        case "detached_configs":
+            self = .detachedConfigs(
+                try container.decode([DetachedConfigInfo].self, forKey: .data)
+            )
+        case "detached_config":
+            let d = try container.decode(DetachedConfigData.self, forKey: .data)
+            self = .detachedConfig(filename: d.filename, content: d.content)
         case "external_resources":
             self = .externalResources(
                 try container.decode([ExternalResourceStatus].self, forKey: .data)
@@ -3889,6 +4682,9 @@ extension ControlResponse: Codable {
         case "module_installed":
             let d = try container.decode(ModuleInstalledData.self, forKey: .data)
             self = .moduleInstalled(d.module)
+        case "module_content":
+            let d = try container.decode(ModuleContentData.self, forKey: .data)
+            self = .moduleContent(id: d.id, content: d.content)
         case "temp_rules":
             let d = try container.decode(TempRulesData.self, forKey: .data)
             self = .tempRules(d.rules)
@@ -3917,6 +4713,8 @@ extension ControlResponse: Codable {
             self = .diagnosticsBundle(
                 try container.decode(DiagnosticsBundle.self, forKey: .data)
             )
+        case "doctor":
+            self = .doctor(try container.decode(DoctorReport.self, forKey: .data))
         case "daemon_settings":
             self = .daemonSettings(
                 try container.decode(DaemonSettingsView.self, forKey: .data)
@@ -3938,6 +4736,10 @@ extension ControlResponse: Codable {
         case "engine_performance":
             self = .enginePerformance(
                 try container.decode(EnginePerformanceReport.self, forKey: .data)
+            )
+        case "traffic_stats":
+            self = .trafficStats(
+                try container.decode(TrafficStatsReport.self, forKey: .data)
             )
         case "error":
             let d = try container.decode(ErrorData.self, forKey: .data)
@@ -4001,6 +4803,21 @@ extension ControlResponse: Codable {
                 SurgeImportAppliedData(profileName: profileName, report: report),
                 forKey: .data
             )
+        case let .profileSanitized(profileName, summary):
+            try container.encode("profile_sanitized", forKey: .status)
+            try container.encode(
+                ProfileSanitizedData(profileName: profileName, summary: summary),
+                forKey: .data
+            )
+        case let .detachedConfigs(list):
+            try container.encode("detached_configs", forKey: .status)
+            try container.encode(list, forKey: .data)
+        case let .detachedConfig(filename, content):
+            try container.encode("detached_config", forKey: .status)
+            try container.encode(
+                DetachedConfigData(filename: filename, content: content),
+                forKey: .data
+            )
         case let .externalResources(resources):
             try container.encode("external_resources", forKey: .status)
             try container.encode(resources, forKey: .data)
@@ -4010,6 +4827,9 @@ extension ControlResponse: Codable {
         case let .moduleInstalled(module):
             try container.encode("module_installed", forKey: .status)
             try container.encode(ModuleInstalledData(module: module), forKey: .data)
+        case let .moduleContent(id, content):
+            try container.encode("module_content", forKey: .status)
+            try container.encode(ModuleContentData(id: id, content: content), forKey: .data)
         case let .tempRules(rules):
             try container.encode("temp_rules", forKey: .status)
             try container.encode(TempRulesData(rules: rules), forKey: .data)
@@ -4046,6 +4866,9 @@ extension ControlResponse: Codable {
         case let .diagnosticsBundle(bundle):
             try container.encode("diagnostics_bundle", forKey: .status)
             try container.encode(bundle, forKey: .data)
+        case let .doctor(report):
+            try container.encode("doctor", forKey: .status)
+            try container.encode(report, forKey: .data)
         case let .daemonSettings(settings):
             try container.encode("daemon_settings", forKey: .status)
             try container.encode(settings, forKey: .data)
@@ -4066,6 +4889,9 @@ extension ControlResponse: Codable {
             try container.encode(status, forKey: .data)
         case let .enginePerformance(report):
             try container.encode("engine_performance", forKey: .status)
+            try container.encode(report, forKey: .data)
+        case let .trafficStats(report):
+            try container.encode("traffic_stats", forKey: .status)
             try container.encode(report, forKey: .data)
         case let .error(code, message):
             try container.encode("error", forKey: .status)

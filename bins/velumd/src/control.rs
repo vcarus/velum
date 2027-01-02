@@ -2,7 +2,7 @@
 //! `velumctl` and `Velum.app`, plus a `tracing` layer feeding [`velum_control::RedactedLogBuffer`]
 //! (V001).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -11,18 +11,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use velum_config_surge::{
     BuiltInPolicy, MtProtoSecret, ProfileDocument, ProxyConfig, ProxyGroupKind, RuleExpr, RuleKind,
-    VelumProfile, import_surge_profile_with_raw_toml, parse_sgmodule_meta, tg_proxy_links,
+    VelumProfile, extract_include_targets, import_surge_detached_bundle,
+    import_surge_profile_with_raw_toml, parse_sgmodule_meta, tg_proxy_links,
 };
 use velum_control::{
     ConfigDiffOverlayItem, ConfigDiffReport, ConfigMutation, ConnectionFilter, ConnectionSnapshot,
     ControlErrorCode, ControlHandler, ControlRequest, ControlResponse, DaemonSettingsPatch,
-    DiagnosticsBundle, DoctorCheck, DoctorCheckStatus, DoctorGroupSummary, DoctorOverallStatus,
-    DoctorReport, DryRunRuleResult, EnginePerformanceReport, ExternalResourceKind, FakeIpEntry,
-    GeoIpLookupView, GroupMemberStatus, HttpProbeReport, LatencyProbeResult, LockdownState,
-    LogLevel, OutboundMode, OverviewSnapshot, PoliciesSnapshot, PolicyCard,
-    PolicyDiagnosticsReport, ProfileInfo, ProfileView, ProxyGroupCard, RuleExplainReport,
-    RuleExplainStepView, RuleHitStatView, SmartDecisionEntry, StunNatType, SurgeImportPreview,
-    TelegramLinksResponse, TrafficTotals, apply_config_mutations, redact_secrets, redact_url_token,
+    DetachedConfigInfo, DiagnosticsBundle, DoctorCheck, DoctorCheckStatus, DoctorGroupSummary,
+    DoctorOverallStatus, DoctorReport, DryRunRuleResult, EnginePerformanceReport,
+    ExternalResourceKind, FakeIpEntry, GeoIpLookupView, GroupMemberStatus, HttpProbeReport,
+    LatencyProbeResult, LockdownState, LogLevel, OutboundMode, OverviewSnapshot, PoliciesSnapshot,
+    PolicyCard, PolicyDiagnosticsReport, ProfileInfo, ProfileView, ProxyGroupCard,
+    RuleExplainReport, RuleExplainStepView, RuleHitStatView, SmartDecisionEntry, StunNatType,
+    SurgeImportPreview, TelegramLinksResponse, TrafficTotals, apply_config_mutations,
+    redact_secrets, redact_url_token,
 };
 use velum_core_types::{
     BoxFuture, DnsResolver, DnsTier, DomainSource, InboundSource, SessionMeta, TargetAddr,
@@ -144,12 +146,32 @@ impl DaemonControlHandler {
             ControlRequest::PreviewSurgeImport {
                 surge_conf,
                 bauta_tomls,
-            } => handle_preview_surge_import(&surge_conf, &bauta_tomls),
+                detached_files,
+            } => handle_preview_surge_import(&surge_conf, &bauta_tomls, &detached_files),
             ControlRequest::ApplySurgeImport {
                 profile_name,
                 surge_conf,
                 bauta_tomls,
-            } => self.handle_apply_surge_import(&profile_name, &surge_conf, &bauta_tomls),
+                detached_files,
+            } => self.handle_apply_surge_import(
+                &profile_name,
+                &surge_conf,
+                &bauta_tomls,
+                &detached_files,
+            ),
+            ControlRequest::SanitizeProfile { name } => {
+                self.handle_sanitize_profile(name.as_deref()).await
+            }
+            ControlRequest::ListDetachedConfigs => self.handle_list_detached_configs(),
+            ControlRequest::GetDetachedConfig { filename } => {
+                self.handle_get_detached_config(&filename)
+            }
+            ControlRequest::SaveDetachedConfig { filename, content } => {
+                self.handle_save_detached_config(&filename, content).await
+            }
+            ControlRequest::DeleteDetachedConfig { filename } => {
+                self.handle_delete_detached_config(&filename).await
+            }
             ControlRequest::ListExternalResources => {
                 let guard = self
                     .state
@@ -175,6 +197,13 @@ impl DaemonControlHandler {
                 enabled,
             } => self.handle_install_module(id, content, url, enabled).await,
             ControlRequest::RemoveModule { id } => self.handle_remove_module(&id).await,
+            ControlRequest::SetModuleArguments { id, arguments } => {
+                self.handle_set_module_arguments(&id, arguments).await
+            }
+            ControlRequest::GetModuleContent { id } => self.handle_get_module_content(&id),
+            ControlRequest::SaveModuleContent { id, content } => {
+                self.handle_save_module_content(&id, content).await
+            }
             ControlRequest::ListTempRules => self.handle_list_temp_rules(),
             ControlRequest::AddTempRule { rule_line } => self.handle_add_temp_rule(rule_line),
             ControlRequest::RemoveTempRule { target } => self.handle_remove_temp_rule(&target),
@@ -331,6 +360,14 @@ impl DaemonControlHandler {
                 ControlResponse::PcapStatus(self.state.pcap_capturer.status())
             }
             ControlRequest::GetEnginePerformance => self.handle_get_engine_performance(),
+            ControlRequest::GetTrafficStats { period } => {
+                self.state.flow_tracker.flush_active_traffic();
+                ControlResponse::TrafficStats(self.state.traffic_stats.build_report(period))
+            }
+            ControlRequest::ResetTrafficStats => match self.state.traffic_stats.reset() {
+                Ok(report) => ControlResponse::TrafficStats(report),
+                Err(err) => error_resp(ControlErrorCode::Internal, err.to_string()),
+            },
         }
     }
 
@@ -419,8 +456,14 @@ impl DaemonControlHandler {
             last_reload_error: telemetry.last_reload_error,
             outbound_mode,
             global_policy: Some(global_policy.to_string()),
-            http_listen,
-            socks5_listen,
+            http_listen: telemetry
+                .bound_http_listen
+                .map(|a| a.to_string())
+                .or(http_listen),
+            socks5_listen: telemetry
+                .bound_socks5_listen
+                .map(|a| a.to_string())
+                .or(socks5_listen),
         }
     }
 
@@ -597,7 +640,7 @@ impl DaemonControlHandler {
                 id: "listeners".to_owned(),
                 status: DoctorCheckStatus::Warn,
                 summary: format!(
-                    "listener port(s) already in use by another process (skipped until freed or changed): {}",
+                    "listener port(s) already in use by another process: {}",
                     skipped_listeners.join(", ")
                 ),
             }
@@ -1588,7 +1631,14 @@ impl DaemonControlHandler {
             };
             let (proxy_count, rule_count) = std::fs::read_to_string(&path)
                 .ok()
-                .and_then(|raw| ProfileDocument::parse(&raw).ok())
+                .map(|raw| {
+                    if crate::engine::has_include_directive(&raw) {
+                        velum_config_surge::expand_surge_includes(&raw, &profile_dir).unwrap_or(raw)
+                    } else {
+                        raw
+                    }
+                })
+                .and_then(|expanded| ProfileDocument::parse(&expanded).ok())
                 .and_then(|doc| doc.compile().ok())
                 .map(|compiled| (compiled.proxies.len(), compiled.rules.len()))
                 .unwrap_or((0, 0));
@@ -1686,7 +1736,10 @@ impl DaemonControlHandler {
         if let Err(err) =
             validate_profile_text_with_modules(&content, &cur_profile_dir, &self.state.state_dir)
         {
-            return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                velum_control::redact_secrets(&err.to_string()),
+            );
         }
         let _reload_guard = self.state.reload_lock.lock().await;
         let (name, path) = {
@@ -1705,7 +1758,10 @@ impl DaemonControlHandler {
         }
         match self.state.apply_profile_locked(name, path, content).await {
             Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
-            Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+            Err(err) => error_resp(
+                ControlErrorCode::InvalidRequest,
+                velum_control::redact_secrets(&err.to_string()),
+            ),
         }
     }
 
@@ -1758,14 +1814,20 @@ impl DaemonControlHandler {
             }
         }
         if let Err(err) = apply_config_mutations(&mut working_doc, mutations) {
-            return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                velum_control::redact_secrets(&err.to_string()),
+            );
         }
         let serialized = working_doc.to_string();
         let cur_profile_dir = self.state.current_profile_dir();
         if let Err(err) =
             validate_profile_text_with_modules(&serialized, &cur_profile_dir, &self.state.state_dir)
         {
-            return error_resp(ControlErrorCode::InvalidRequest, err.to_string());
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                velum_control::redact_secrets(&err.to_string()),
+            );
         }
         if let Err(err) = backup_profile_prev(&path) {
             return error_resp(ControlErrorCode::Internal, err);
@@ -1779,7 +1841,10 @@ impl DaemonControlHandler {
             .await
         {
             Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
-            Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+            Err(err) => error_resp(
+                ControlErrorCode::InvalidRequest,
+                velum_control::redact_secrets(&err.to_string()),
+            ),
         }
     }
 
@@ -1792,8 +1857,9 @@ impl DaemonControlHandler {
             .unwrap_or_else(|p| p.into_inner())
             .module_reports
             .clone();
+        let profile_dir = self.state.current_profile_dir();
         ControlResponse::Modules {
-            modules: build_module_views(&registry.modules, &reports),
+            modules: build_module_views(&profile_dir, &registry.modules, &reports),
         }
     }
 
@@ -1947,7 +2013,8 @@ impl DaemonControlHandler {
             .unwrap_or_else(|p| p.into_inner())
             .module_reports
             .clone();
-        let views = build_module_views(&updated_modules, &reports);
+        let profile_dir = self.state.current_profile_dir();
+        let views = build_module_views(&profile_dir, &updated_modules, &reports);
         match views.into_iter().find(|v| v.id == derived_id) {
             Some(module) => ControlResponse::ModuleInstalled { module },
             None => error_resp(
@@ -1986,6 +2053,198 @@ impl DaemonControlHandler {
         match self.reload_active_profile_from_memory().await {
             Ok(()) => ControlResponse::Ok,
             Err(err) => error_resp(ControlErrorCode::Internal, err),
+        }
+    }
+
+    async fn handle_set_module_arguments(
+        &self,
+        id: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> ControlResponse {
+        if !is_safe_module_id(id) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid module id '{id}'"),
+            );
+        }
+        let updated_modules = {
+            let _mod_guard = self.state.module_lock.lock().await;
+            let mut registry = load_module_registry(&self.state.state_dir);
+            let Some(rec) = registry.modules.iter_mut().find(|m| m.id == id) else {
+                return error_resp(
+                    ControlErrorCode::NotFound,
+                    format!("module '{id}' not found"),
+                );
+            };
+            rec.arguments = arguments;
+            if let Err(err) = save_module_registry(&self.state.state_dir, &registry) {
+                return error_resp(ControlErrorCode::Internal, err.to_string());
+            }
+            registry.modules
+        };
+        if let Err(err) = self.reload_active_profile_from_memory().await {
+            return error_resp(ControlErrorCode::Internal, err);
+        }
+        let reports = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .module_reports
+            .clone();
+        let profile_dir = self.state.current_profile_dir();
+        ControlResponse::Modules {
+            modules: build_module_views(&profile_dir, &updated_modules, &reports),
+        }
+    }
+
+    fn handle_get_module_content(&self, id: &str) -> ControlResponse {
+        if !is_safe_module_id(id) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid module id '{id}'"),
+            );
+        }
+        let registry = load_module_registry(&self.state.state_dir);
+        if !registry.modules.iter().any(|m| m.id == id) {
+            return error_resp(
+                ControlErrorCode::NotFound,
+                format!("module '{id}' not found"),
+            );
+        }
+        let profile_dir = self.state.current_profile_dir();
+        match crate::modules::read_module_file(&profile_dir, id) {
+            Ok(content) => ControlResponse::ModuleContent {
+                id: id.to_owned(),
+                content,
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => error_resp(
+                ControlErrorCode::NotFound,
+                format!("module file for '{id}' not found"),
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                error_resp(ControlErrorCode::InvalidRequest, err.to_string())
+            }
+            Err(err) => error_resp(
+                ControlErrorCode::Internal,
+                format!("failed to read module '{id}': {err}"),
+            ),
+        }
+    }
+
+    async fn handle_save_module_content(&self, id: &str, content: String) -> ControlResponse {
+        if !is_safe_module_id(id) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid module id '{id}'"),
+            );
+        }
+        if let Err(err) = velum_config_surge::ProfileDocument::parse(&content) {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                velum_control::redact_secrets(&err.to_string()),
+            );
+        }
+        // Acquire `reload_lock` outside `module_lock` to preserve the daemon-wide lock order
+        // (`reload_lock` -> `module_lock`) shared with `apply_profile_locked` (`V011`).
+        let _reload_guard = self.state.reload_lock.lock().await;
+        let profile_dir = self.state.current_profile_dir();
+        let mod_path = crate::modules::module_file_path(&profile_dir, id);
+        if let Ok(meta) = std::fs::symlink_metadata(&mod_path)
+            && meta.file_type().is_symlink()
+        {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("refusing to overwrite symlinked module file for '{id}'"),
+            );
+        }
+
+        let meta = parse_sgmodule_meta(&content);
+        let (prev_bytes, prev_registry, updated_modules) = {
+            let _mod_guard = self.state.module_lock.lock().await;
+            let registry_before = load_module_registry(&self.state.state_dir);
+            let mut registry = registry_before.clone();
+            let Some(rec) = registry.modules.iter_mut().find(|m| m.id == id) else {
+                return error_resp(
+                    ControlErrorCode::NotFound,
+                    format!("module '{id}' not found"),
+                );
+            };
+            let prev_file = std::fs::read(&mod_path).ok();
+            if let Err(err) = write_module_file(&profile_dir, id, &content) {
+                return error_resp(ControlErrorCode::Internal, err.to_string());
+            }
+            rec.name = meta.name.unwrap_or_else(|| id.to_owned());
+            rec.description = meta.description;
+            rec.updated_unix_secs = Some(module_now_unix_secs());
+            if let Err(err) = save_module_registry(&self.state.state_dir, &registry) {
+                if let Some(bytes) = prev_file {
+                    let _ = atomic_write_private_file(&mod_path, &bytes);
+                }
+                return error_resp(ControlErrorCode::Internal, err.to_string());
+            }
+            (prev_file, registry_before, registry.modules)
+        };
+
+        let (active_name, active_path, active_raw) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                guard.name.clone(),
+                guard.path.clone(),
+                guard.raw_text.clone(),
+            )
+        };
+
+        let rollback = || async {
+            let _mod_guard = self.state.module_lock.lock().await;
+            if let Some(bytes) = &prev_bytes {
+                let _ = atomic_write_private_file(&mod_path, bytes);
+            } else {
+                let _ = remove_module_file(&profile_dir, id);
+            }
+            let _ = save_module_registry(&self.state.state_dir, &prev_registry);
+        };
+
+        if let Err(err) =
+            validate_profile_text_with_modules(&active_raw, &profile_dir, &self.state.state_dir)
+        {
+            rollback().await;
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                velum_control::redact_secrets(&err.to_string()),
+            );
+        }
+
+        if let Err(err) = self
+            .state
+            .apply_profile_locked(active_name, active_path, active_raw)
+            .await
+        {
+            rollback().await;
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                velum_control::redact_secrets(&err.to_string()),
+            );
+        }
+
+        let reports = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .module_reports
+            .clone();
+        let views = build_module_views(&profile_dir, &updated_modules, &reports);
+        match views.into_iter().find(|v| v.id == id) {
+            Some(module) => ControlResponse::ModuleInstalled { module },
+            None => error_resp(
+                ControlErrorCode::Internal,
+                "saved module missing from registry view".into(),
+            ),
         }
     }
 
@@ -2086,6 +2345,7 @@ impl DaemonControlHandler {
         profile_name: &str,
         surge_conf: &str,
         bauta_tomls: &BTreeMap<String, String>,
+        detached_files: &BTreeMap<String, String>,
     ) -> ControlResponse {
         if !is_safe_profile_name(profile_name) {
             return error_resp(
@@ -2093,14 +2353,30 @@ impl DaemonControlHandler {
                 format!("invalid destination profile name '{profile_name}'"),
             );
         }
-        let (doc, report) = match import_surge_profile_with_raw_toml(surge_conf, bauta_tomls) {
-            Ok(pair) => pair,
-            Err(err) => return error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+        let profile_dir = self.state.current_profile_dir();
+        for filename in detached_files.keys() {
+            if let Err((code, msg)) = resolve_safe_detached_path(&profile_dir, filename) {
+                return error_resp(code, msg);
+            }
+        }
+        let (doc, sanitized_detached, report) = if detached_files.is_empty() {
+            match import_surge_profile_with_raw_toml(surge_conf, bauta_tomls) {
+                Ok((doc, report)) => (doc, BTreeMap::new(), report),
+                Err(err) => return error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+            }
+        } else {
+            match import_surge_detached_bundle(surge_conf, detached_files, bauta_tomls) {
+                Ok(triple) => triple,
+                Err(err) => return error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+            }
         };
-        let dest = self
-            .state
-            .current_profile_dir()
-            .join(format!("{profile_name}.conf"));
+        for (filename, content) in &sanitized_detached {
+            let detached_dest = profile_dir.join(filename);
+            if let Err(err) = atomic_write_private_file(&detached_dest, content.as_bytes()) {
+                return error_resp(ControlErrorCode::Internal, err.to_string());
+            }
+        }
+        let dest = profile_dir.join(format!("{profile_name}.conf"));
         if let Err(err) = atomic_write_private_file(&dest, doc.to_string().as_bytes()) {
             return error_resp(ControlErrorCode::Internal, err.to_string());
         }
@@ -2108,6 +2384,426 @@ impl DaemonControlHandler {
             profile_name: profile_name.to_owned(),
             report,
         }
+    }
+
+    async fn handle_sanitize_profile(&self, requested_name: Option<&str>) -> ControlResponse {
+        let _reload_guard = self.state.reload_lock.lock().await;
+        let (active_name, active_path) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (guard.name.clone(), guard.path.clone())
+        };
+        let target_name = match requested_name {
+            Some(n) => {
+                if !is_safe_profile_name(n) {
+                    return error_resp(
+                        ControlErrorCode::InvalidRequest,
+                        format!("invalid profile name '{n}'"),
+                    );
+                }
+                n.to_owned()
+            }
+            None => active_name.clone(),
+        };
+        let profile_dir = self.state.current_profile_dir();
+        let target_path = if target_name == active_name {
+            active_path
+        } else {
+            profile_dir.join(format!("{target_name}.conf"))
+        };
+        let raw_conf = match std::fs::read_to_string(&target_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return error_resp(
+                    ControlErrorCode::NotFound,
+                    format!("profile '{target_name}' not found"),
+                );
+            }
+            Err(err) => {
+                return error_resp(
+                    ControlErrorCode::Internal,
+                    format!("failed to read profile '{target_name}': {err}"),
+                );
+            }
+        };
+
+        let mut detached_files = BTreeMap::new();
+        for (_sec, filename) in extract_include_targets(&raw_conf) {
+            if !detached_files.contains_key(&filename)
+                && let Ok(path) = resolve_safe_detached_path(&profile_dir, &filename)
+                && path.exists()
+                && let Ok(content) = std::fs::read_to_string(&path)
+            {
+                detached_files.insert(filename, content);
+            }
+        }
+
+        let (mut cleaned_doc, mut cleaned_detached, mut report) =
+            match import_surge_detached_bundle(&raw_conf, &detached_files, &BTreeMap::new()) {
+                Ok(triple) => triple,
+                Err(err) => {
+                    return error_resp(
+                        ControlErrorCode::InvalidRequest,
+                        velum_control::redact_secrets(&err.to_string()),
+                    );
+                }
+            };
+
+        // When sanitizing the active profile and all `policy-path` subscriptions are cached,
+        // also prune pre-existing undefined static group members that never existed in `[Proxy]`,
+        // `[Proxy Group]`, `.sgmodule` overlays, or subscription feeds (`V011`).
+        if target_name == active_name {
+            let (all_subs_cached, active_defined) = {
+                let guard = self
+                    .state
+                    .active_profile
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                let subs_ok = guard.external_resources.iter().all(|r| {
+                    r.kind != ExternalResourceKind::PolicyPath
+                        || r.fetched_unix_secs.is_some()
+                        || r.entry_count > 0
+                });
+                let mut names: HashSet<String> = self
+                    .state
+                    .policy_lookup
+                    .load()
+                    .outbound_registry
+                    .names()
+                    .into_iter()
+                    .collect();
+                for p in &guard.profile.proxies {
+                    if !report.sanitize.removed_proxies.contains(&p.name) {
+                        names.insert(p.name.clone());
+                    }
+                }
+                for g in &guard.profile.proxy_groups {
+                    if !report.sanitize.removed_groups.contains(&g.name) {
+                        names.insert(g.name.clone());
+                    }
+                }
+                (subs_ok, names)
+            };
+            if all_subs_cached {
+                let mut undefined: HashSet<String> = HashSet::new();
+                let mut check_doc_groups = |doc: &ProfileDocument| {
+                    if let Ok(compiled) = doc.compile() {
+                        for grp in &compiled.proxy_groups {
+                            for m in grp.members.iter().chain(grp.include_other_groups.iter()) {
+                                let is_builtin = m.eq_ignore_ascii_case("DIRECT")
+                                    || m.eq_ignore_ascii_case("REJECT")
+                                    || m.eq_ignore_ascii_case("REJECT-TINYGIF")
+                                    || m.eq_ignore_ascii_case("REJECT-DROP");
+                                if !is_builtin && !active_defined.contains(m) {
+                                    undefined.insert(m.clone());
+                                }
+                            }
+                        }
+                    }
+                };
+                check_doc_groups(&cleaned_doc);
+                for text in cleaned_detached.values() {
+                    if let Ok(frag_doc) = ProfileDocument::parse(text) {
+                        check_doc_groups(&frag_doc);
+                    } else if let Ok(frag_doc) =
+                        ProfileDocument::parse(&format!("[Proxy Group]\n{text}"))
+                    {
+                        check_doc_groups(&frag_doc);
+                    }
+                }
+                if !undefined.is_empty() {
+                    let extra_master = velum_config_surge::sanitize_profile_document(
+                        &mut cleaned_doc,
+                        &undefined,
+                        &undefined,
+                    );
+                    report
+                        .sanitize
+                        .removed_sections
+                        .extend(extra_master.removed_sections);
+                    report
+                        .sanitize
+                        .removed_general_keys
+                        .extend(extra_master.removed_general_keys);
+                    report
+                        .sanitize
+                        .removed_proxies
+                        .extend(extra_master.removed_proxies);
+                    report
+                        .sanitize
+                        .removed_groups
+                        .extend(extra_master.removed_groups);
+                    report.sanitize.pruned_group_members += extra_master.pruned_group_members;
+                    report.sanitize.removed_rules += extra_master.removed_rules;
+
+                    let include_map: BTreeMap<String, Option<String>> =
+                        extract_include_targets(&cleaned_doc.to_string())
+                            .into_iter()
+                            .map(|(sec, name)| (name, sec))
+                            .collect();
+                    for (fname, content) in &mut cleaned_detached {
+                        let sec_hint = include_map.get(fname).and_then(|s| s.as_deref());
+                        if let Ok(raw_frag) = ProfileDocument::parse(content) {
+                            let (mut frag_doc, wrapped) =
+                                if raw_frag.sections.is_empty() && sec_hint.is_some() {
+                                    let sec = sec_hint.unwrap_or("Proxy Group");
+                                    match ProfileDocument::parse(&format!("[{sec}]\n{content}")) {
+                                        Ok(d) => (d, true),
+                                        Err(_) => continue,
+                                    }
+                                } else {
+                                    (raw_frag, false)
+                                };
+                            let extra_frag = velum_config_surge::sanitize_profile_document(
+                                &mut frag_doc,
+                                &undefined,
+                                &undefined,
+                            );
+                            report.sanitize.pruned_group_members += extra_frag.pruned_group_members;
+                            report.sanitize.removed_rules += extra_frag.removed_rules;
+                            if wrapped {
+                                if let Some(first_sec) = frag_doc.sections.first() {
+                                    let mut s = String::new();
+                                    for l in &first_sec.lines {
+                                        s.push_str(&l.text);
+                                        s.push('\n');
+                                    }
+                                    *content = s;
+                                }
+                            } else {
+                                *content = frag_doc.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let cleaned_conf = cleaned_doc.to_string();
+
+        if let Err(err) = backup_profile_prev(&target_path) {
+            return error_resp(ControlErrorCode::Internal, err);
+        }
+        for (filename, content) in &cleaned_detached {
+            let detached_path = match resolve_safe_detached_path(&profile_dir, filename) {
+                Ok(p) => p,
+                Err((code, msg)) => return error_resp(code, msg),
+            };
+            if let Err(err) = backup_profile_prev(&detached_path) {
+                return error_resp(ControlErrorCode::Internal, err);
+            }
+            if let Err(err) = atomic_write_private_file(&detached_path, content.as_bytes()) {
+                return error_resp(ControlErrorCode::Internal, err.to_string());
+            }
+        }
+        if let Err(err) = atomic_write_private_file(&target_path, cleaned_conf.as_bytes()) {
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+
+        if target_name == active_name
+            && let Err(err) = self
+                .state
+                .apply_profile_locked(target_name.clone(), target_path, cleaned_conf)
+                .await
+        {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                velum_control::redact_secrets(&err.to_string()),
+            );
+        }
+
+        ControlResponse::ProfileSanitized {
+            profile_name: target_name,
+            summary: report.sanitize,
+        }
+    }
+
+    fn handle_list_detached_configs(&self) -> ControlResponse {
+        let active_raw = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .raw_text
+            .clone();
+        let referenced: HashSet<String> = extract_include_targets(&active_raw)
+            .into_iter()
+            .map(|(_sec, name)| name)
+            .collect();
+
+        let profile_dir = self.state.current_profile_dir();
+        let mut items = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&profile_dir) {
+            for entry in rd.flatten() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if resolve_safe_detached_path(&profile_dir, name).is_err() {
+                    continue;
+                }
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                items.push(DetachedConfigInfo {
+                    filename: name.to_owned(),
+                    size_bytes,
+                    referenced_by_active: referenced.contains(name),
+                });
+            }
+        }
+        items.sort_by(|a, b| a.filename.cmp(&b.filename));
+        ControlResponse::DetachedConfigs(items)
+    }
+
+    fn handle_get_detached_config(&self, filename: &str) -> ControlResponse {
+        let profile_dir = self.state.current_profile_dir();
+        let path = match resolve_safe_detached_path(&profile_dir, filename) {
+            Ok(p) => p,
+            Err((code, msg)) => return error_resp(code, msg),
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(content) => ControlResponse::DetachedConfig {
+                filename: filename.to_owned(),
+                content,
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => error_resp(
+                ControlErrorCode::NotFound,
+                format!("detached config '{filename}' not found"),
+            ),
+            Err(err) => error_resp(
+                ControlErrorCode::Internal,
+                format!("failed to read detached config '{filename}': {err}"),
+            ),
+        }
+    }
+
+    async fn handle_save_detached_config(
+        &self,
+        filename: &str,
+        content: String,
+    ) -> ControlResponse {
+        let _reload_guard = self.state.reload_lock.lock().await;
+        let profile_dir = self.state.current_profile_dir();
+        let target_path = match resolve_safe_detached_path(&profile_dir, filename) {
+            Ok(p) => p,
+            Err((code, msg)) => return error_resp(code, msg),
+        };
+        let prev_bytes = std::fs::read(&target_path).ok();
+
+        if let Err(err) = backup_profile_prev(&target_path) {
+            return error_resp(ControlErrorCode::Internal, err);
+        }
+        if let Err(err) = atomic_write_private_file(&target_path, content.as_bytes()) {
+            return error_resp(ControlErrorCode::Internal, err.to_string());
+        }
+
+        let (active_name, active_path, active_raw) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                guard.name.clone(),
+                guard.path.clone(),
+                guard.raw_text.clone(),
+            )
+        };
+
+        // Validate the active profile against the updated `.dconf` before applying, rolling back
+        // the detached file on disk if validation fails (`V011`).
+        if let Err(err) =
+            validate_profile_text_with_modules(&active_raw, &profile_dir, &self.state.state_dir)
+        {
+            match prev_bytes {
+                Some(bytes) => {
+                    let _ = atomic_write_private_file(&target_path, &bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&target_path);
+                }
+            }
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                velum_control::redact_secrets(&err.to_string()),
+            );
+        }
+
+        match self
+            .state
+            .apply_profile_locked(active_name, active_path, active_raw)
+            .await
+        {
+            Ok(compiled) => ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled)),
+            Err(err) => {
+                match prev_bytes {
+                    Some(bytes) => {
+                        let _ = atomic_write_private_file(&target_path, &bytes);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&target_path);
+                    }
+                }
+                error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    velum_control::redact_secrets(&err.to_string()),
+                )
+            }
+        }
+    }
+
+    async fn handle_delete_detached_config(&self, filename: &str) -> ControlResponse {
+        let _reload_guard = self.state.reload_lock.lock().await;
+        let profile_dir = self.state.current_profile_dir();
+        let target_path = match resolve_safe_detached_path(&profile_dir, filename) {
+            Ok(p) => p,
+            Err((code, msg)) => return error_resp(code, msg),
+        };
+        if !target_path.exists() {
+            return error_resp(
+                ControlErrorCode::NotFound,
+                format!("detached config '{filename}' not found"),
+            );
+        }
+
+        // Refuse deletion if any `.conf` profile in `profile_dir` `#!include`s this `.dconf`
+        // so stored profiles cannot be broken by dangling includes (`V011`).
+        if let Ok(rd) = std::fs::read_dir(&profile_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path.extension().and_then(|e| e.to_str()) == Some("conf")
+                    && let Ok(text) = std::fs::read_to_string(&path)
+                    && extract_include_targets(&text)
+                        .iter()
+                        .any(|(_sec, target)| target == filename)
+                {
+                    let conf_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("profile.conf");
+                    return error_resp(
+                        ControlErrorCode::InvalidRequest,
+                        format!(
+                            "cannot delete detached config '{filename}': referenced via #!include by '{conf_name}'"
+                        ),
+                    );
+                }
+            }
+        }
+
+        if let Err(err) = std::fs::remove_file(&target_path) {
+            return error_resp(
+                ControlErrorCode::Internal,
+                format!("failed to delete detached config '{filename}': {err}"),
+            );
+        }
+        self.handle_list_detached_configs()
     }
 
     async fn handle_dry_run_rule(
@@ -3104,13 +3800,36 @@ impl ControlHandler for DaemonControlHandler {
 fn handle_preview_surge_import(
     surge_conf: &str,
     bauta_tomls: &BTreeMap<String, String>,
+    detached_files: &BTreeMap<String, String>,
 ) -> ControlResponse {
-    match import_surge_profile_with_raw_toml(surge_conf, bauta_tomls) {
-        Ok((doc, report)) => ControlResponse::SurgeImportPreview(SurgeImportPreview {
-            converted_conf: doc.to_string(),
-            report,
-        }),
-        Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+    if detached_files.is_empty() {
+        match import_surge_profile_with_raw_toml(surge_conf, bauta_tomls) {
+            Ok((doc, report)) => ControlResponse::SurgeImportPreview(SurgeImportPreview {
+                converted_conf: doc.to_string(),
+                report,
+                converted_detached_files: BTreeMap::new(),
+            }),
+            Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+        }
+    } else {
+        for filename in detached_files.keys() {
+            if !is_safe_detached_filename(filename) {
+                return error_resp(
+                    ControlErrorCode::InvalidRequest,
+                    format!("invalid detached config filename '{filename}'"),
+                );
+            }
+        }
+        match import_surge_detached_bundle(surge_conf, detached_files, bauta_tomls) {
+            Ok((doc, converted_detached_files, report)) => {
+                ControlResponse::SurgeImportPreview(SurgeImportPreview {
+                    converted_conf: doc.to_string(),
+                    report,
+                    converted_detached_files,
+                })
+            }
+            Err(err) => error_resp(ControlErrorCode::InvalidRequest, err.to_string()),
+        }
     }
 }
 
@@ -3123,6 +3842,8 @@ struct OverviewTelemetryCopy {
     pf_anchor_active: bool,
     tier1_dns_rtt_ms: Option<u64>,
     tier2_dns_rtt_ms: Option<u64>,
+    bound_http_listen: Option<SocketAddr>,
+    bound_socks5_listen: Option<SocketAddr>,
     last_reload_error: Option<String>,
 }
 
@@ -3137,6 +3858,8 @@ impl crate::engine::RuntimeTelemetry {
             pf_anchor_active: self.pf_anchor_active,
             tier1_dns_rtt_ms: self.tier1_dns_rtt_ms,
             tier2_dns_rtt_ms: self.tier2_dns_rtt_ms,
+            bound_http_listen: self.bound_http_listen,
+            bound_socks5_listen: self.bound_socks5_listen,
             last_reload_error: self.last_reload_error.clone(),
         }
     }
@@ -3433,6 +4156,78 @@ fn is_safe_profile_name(name: &str) -> bool {
         && !name.contains('/')
         && !name.contains('\\')
         && Path::new(name).components().count() == 1
+}
+
+/// Validates a detached `.dconf` filename strictly against path traversal and unsafe characters
+/// (`V011`).
+fn is_safe_detached_filename(name: &str) -> bool {
+    name.len() >= 7
+        && name.len() <= 128
+        && name.ends_with(".dconf")
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Resolves `filename` inside `profile_dir`, rejecting path traversal, non-`.dconf` names,
+/// symlinks, and canonical paths escaping `profile_dir` (`V011`).
+fn resolve_safe_detached_path(
+    profile_dir: &Path,
+    filename: &str,
+) -> Result<std::path::PathBuf, (ControlErrorCode, String)> {
+    if !is_safe_detached_filename(filename) {
+        return Err((
+            ControlErrorCode::InvalidRequest,
+            format!("invalid detached config filename '{filename}'"),
+        ));
+    }
+    let candidate = profile_dir.join(filename);
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err((
+                    ControlErrorCode::InvalidRequest,
+                    format!("detached config '{filename}' cannot be a symlink"),
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err((
+                    ControlErrorCode::InvalidRequest,
+                    format!("detached config '{filename}' is not a regular file"),
+                ));
+            }
+            let canon_dir = std::fs::canonicalize(profile_dir).map_err(|err| {
+                (
+                    ControlErrorCode::Internal,
+                    format!("failed to canonicalize profile directory: {err}"),
+                )
+            })?;
+            let canon_file = std::fs::canonicalize(&candidate).map_err(|err| {
+                (
+                    ControlErrorCode::Internal,
+                    format!("failed to canonicalize detached config '{filename}': {err}"),
+                )
+            })?;
+            if !canon_file.starts_with(&canon_dir) {
+                return Err((
+                    ControlErrorCode::InvalidRequest,
+                    format!("detached config '{filename}' escapes profile directory"),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err((
+                ControlErrorCode::Internal,
+                format!("failed to inspect detached config '{filename}': {err}"),
+            ));
+        }
+    }
+    Ok(candidate)
 }
 
 /// Reads 16 cryptographically secure random bytes from `/dev/urandom` without `unsafe`.

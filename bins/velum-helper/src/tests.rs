@@ -29,9 +29,10 @@ use crate::state::{
 };
 use crate::system::{
     DnsPublishSpec, IPV4_LOCKDOWN_LO0_REJECT_ROUTES, IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES,
-    IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES, MockSystemBackend, PlannedRoute, RoutePlan, SystemProxySpec,
-    VELUM_DNS_SERVICE_KEY, build_planned_routes, networksetup_proxy_matches_endpoint,
-    render_scutil_publish_script, render_scutil_unpublish_script,
+    IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES, IPV6_ROUTABLE_LO0_REJECT_ROUTES, MockSystemBackend,
+    PlannedRoute, RoutePlan, SystemProxySpec, VELUM_DNS_SERVICE_KEY, build_planned_routes,
+    networksetup_proxy_matches_endpoint, render_scutil_publish_script,
+    render_scutil_unpublish_script,
 };
 use crate::{HelperCli, parse_cdhash_hex};
 
@@ -513,20 +514,20 @@ fn route_and_scutil_generators_cover_ipv4_ipv6_and_override_primary() {
             .target_interface,
         "en0"
     );
-    assert!(
-        routes_v4
-            .iter()
-            .any(|r| r.cidr == "::/1" && r.target_interface == "lo0" && r.reject)
-    );
-    assert!(
-        routes_v4
-            .iter()
-            .any(|r| r.cidr == "8000::/1" && r.target_interface == "lo0" && r.reject)
-    );
+    for &v6_reject in IPV6_ROUTABLE_LO0_REJECT_ROUTES {
+        assert!(
+            routes_v4
+                .iter()
+                .any(|r| r.cidr == v6_reject && r.target_interface == "lo0" && r.reject),
+            "missing IPv6 routable lo0 reject prefix {v6_reject}"
+        );
+    }
+    assert!(!routes_v4.iter().any(|r| r.cidr == "8000::/1"));
     assert!(!routes_v4.iter().any(|r| r.cidr == "2001:db8::/32"));
 
-    // 2. Dual-stack lockdown (`ipv6_vif = true, vif_lockdown = true`): 4 `/2` utun shadow routes
-    // precede `::/1` and `8000::/1` `lo0` `RTF_REJECT` backstops.
+    // 2. Dual-stack lockdown (`ipv6_vif = true, vif_lockdown = true`): 34 `+1-bit` utun shadow
+    // routes precede 17 routable-only `lo0` `RTF_REJECT` backstops while strictly excluding
+    // `::/10`, `fe80::/10` (Apple T2 `iBridge` `en5`), and `ff00::/8` (IPv6 NDP multicast).
     let plan_v6 = RoutePlan::from_request(
         utun("utun0"),
         true,
@@ -537,22 +538,31 @@ fn route_and_scutil_generators_cover_ipv4_ipv6_and_override_primary() {
     .expect("valid v6 lockdown route plan");
     let routes_v6 = build_planned_routes(&plan_v6, Some("en0"));
     for &shadow6 in IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES {
+        let expected_if = if shadow6 == "fc00::/8" || shadow6 == "fd00::/8" {
+            "en0"
+        } else {
+            "utun0"
+        };
         assert!(
             routes_v6
                 .iter()
-                .any(|r| r.cidr == shadow6 && r.target_interface == "utun0" && !r.reject)
+                .any(|r| r.cidr == shadow6 && r.target_interface == expected_if && !r.reject),
+            "missing IPv6 shadow route {shadow6} -> {expected_if}"
         );
     }
-    assert!(
-        routes_v6
-            .iter()
-            .any(|r| r.cidr == "::/1" && r.target_interface == "lo0" && r.reject)
-    );
-    assert!(
-        routes_v6
-            .iter()
-            .any(|r| r.cidr == "8000::/1" && r.target_interface == "lo0" && r.reject)
-    );
+    for &v6_reject in IPV6_ROUTABLE_LO0_REJECT_ROUTES {
+        let (expected_if, expected_reject) = if v6_reject == "fc00::/7" {
+            ("en0", false)
+        } else {
+            ("lo0", true)
+        };
+        assert!(
+            routes_v6.iter().any(|r| r.cidr == v6_reject
+                && r.target_interface == expected_if
+                && r.reject == expected_reject),
+            "missing IPv6 route {v6_reject} -> {expected_if}"
+        );
+    }
     assert!(
         routes_v6
             .iter()
@@ -568,8 +578,78 @@ fn route_and_scutil_generators_cover_ipv4_ipv6_and_override_primary() {
             .any(|r| r.cidr == "2001:db8::/32" && r.target_interface == "en0")
     );
 
-    // 3. Fail-open (`vif_lockdown = false`): lightweight `/1` split defaults on `utun0` with zero
-    // IPv4 `lo0` `RTF_REJECT` routes so host networking falls back immediately on `velumd` death.
+    // Exhaustively prove across all 65,536 top-16-bit IPv6 hextets (`0x0000..=0xFFFF`) that
+    // `::/10`, `fe80::/10` (including T2 `fe80::aede:48ff:fe33:4455`), and `ff00::/8` (including
+    // `ff02::1:ff33:4455` NDP multicast) match ZERO Velum IPv6 routes, while every routable
+    // unicast hextet (`0x0040..=0xFE7F` and `0xFEC0..=0xFEFF`) is covered by `utun0` alive and
+    // `lo0 -reject` on `velumd` death.
+    let parse_v6_net = |cidr: &str| -> (u128, u8) {
+        let (ip_s, len_s) = cidr.split_once('/').unwrap();
+        let ip: std::net::Ipv6Addr = ip_s.parse().unwrap();
+        let len: u8 = len_s.parse().unwrap();
+        let mask = if len == 0 {
+            0
+        } else {
+            u128::MAX << (128 - u32::from(len))
+        };
+        (u128::from(ip) & mask, len)
+    };
+    let lpm_v6 = |table: &[PlannedRoute], addr: std::net::Ipv6Addr| -> Option<PlannedRoute> {
+        let bits = u128::from(addr);
+        let mut best: Option<(u8, PlannedRoute)> = None;
+        for r in table.iter().filter(|r| r.is_ipv6) {
+            let (net, len) = parse_v6_net(&r.cidr);
+            let mask = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(len))
+            };
+            if (bits & mask) == net && best.as_ref().is_none_or(|(b_len, _)| len >= *b_len) {
+                best = Some((len, r.clone()));
+            }
+        }
+        best.map(|(_, r)| r)
+    };
+    let crashed_v6: Vec<PlannedRoute> = routes_v6
+        .iter()
+        .filter(|r| r.target_interface != "utun0")
+        .cloned()
+        .collect();
+    for hextet in 0u16..=u16::MAX {
+        let sample = std::net::Ipv6Addr::new(hextet, 0xff9b, 0, 0, 0xaede, 0x48ff, 0xfe33, 0x4455);
+        let is_excluded_non_routable =
+            hextet <= 0x003f || (0xfe80..=0xfebf).contains(&hextet) || hextet >= 0xff00;
+        if is_excluded_non_routable {
+            assert!(
+                lpm_v6(&routes_v4, sample).is_none(),
+                "non-routable IPv6 {sample} must not match ipv6_vif=false routes"
+            );
+            assert!(
+                lpm_v6(&routes_v6, sample).is_none(),
+                "non-routable IPv6 {sample} must not match ipv6_vif=true routes"
+            );
+        } else {
+            let hit_v4_only = lpm_v6(&routes_v4, sample).expect("routable v6 rejected when v6 off");
+            assert_eq!(hit_v4_only.target_interface, "lo0");
+            assert!(hit_v4_only.reject);
+
+            let hit_alive = lpm_v6(&routes_v6, sample).expect("routable v6 matched when alive");
+            let hit_crash = lpm_v6(&crashed_v6, sample).expect("routable v6 matched on crash");
+            let is_ula_or_doc = (0xfc00..=0xfdff).contains(&hextet);
+            if is_ula_or_doc {
+                assert_eq!(hit_alive.target_interface, "en0");
+                assert_eq!(hit_crash.target_interface, "en0");
+            } else {
+                assert_eq!(hit_alive.target_interface, "utun0");
+                assert!(!hit_alive.reject);
+                assert_eq!(hit_crash.target_interface, "lo0");
+                assert!(hit_crash.reject);
+            }
+        }
+    }
+
+    // 3. Fail-open (`vif_lockdown = false`): lightweight `/1` IPv4 split defaults and 17
+    // routable-only IPv6 routes on `utun0` with zero `lo0` `RTF_REJECT` routes.
     let plan_fail_open =
         RoutePlan::from_request(utun("utun0"), true, false, false, Vec::new()).unwrap();
     let routes_fail_open = build_planned_routes(&plan_fail_open, Some("en0"));
@@ -586,7 +666,7 @@ fn route_and_scutil_generators_cover_ipv4_ipv6_and_override_primary() {
     assert!(
         routes_fail_open
             .iter()
-            .any(|r| r.cidr == "::/1" && r.target_interface == "utun0" && !r.reject)
+            .any(|r| r.cidr == "2000::/3" && r.target_interface == "utun0" && !r.reject)
     );
     assert!(!routes_fail_open.iter().any(|r| r.reject));
 

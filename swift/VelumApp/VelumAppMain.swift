@@ -1,8 +1,100 @@
 #if os(macOS)
 import AppKit
+import Observation
 import SharedUI
 import SwiftUI
 import VelumMac
+
+/// Native AppKit `.preference` toolbar controller giving `Velum Settings` (`Cmd+,`) authentic
+/// macOS System Preferences SF Symbol icon tabs synced two-way with `VelumNavigationState`
+/// (`V011`).
+@MainActor
+private final class SettingsPreferencesToolbarController: NSObject, NSToolbarDelegate {
+    private let navigation: VelumNavigationState
+    private weak var window: NSWindow?
+    let toolbar: NSToolbar
+
+    init(navigation: VelumNavigationState, window: NSWindow) {
+        self.navigation = navigation
+        self.window = window
+        self.toolbar = NSToolbar(identifier: NSToolbar.Identifier("VelumPreferencesToolbar"))
+        super.init()
+        toolbar.delegate = self
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+        toolbar.displayMode = .iconAndLabel
+        syncToolbarSelection()
+        observeSettingsTab()
+    }
+
+    private static func identifier(for tab: SettingsSectionTab) -> NSToolbarItem.Identifier {
+        NSToolbarItem.Identifier(tab.rawValue)
+    }
+
+    private static func tab(for identifier: NSToolbarItem.Identifier) -> SettingsSectionTab? {
+        SettingsSectionTab(rawValue: identifier.rawValue)
+    }
+
+    func syncToolbarSelection() {
+        let current = navigation.settingsTab
+        let itemId = Self.identifier(for: current)
+        if toolbar.selectedItemIdentifier != itemId {
+            toolbar.selectedItemIdentifier = itemId
+        }
+        window?.title = current.rawValue
+    }
+
+    private func observeSettingsTab() {
+        withObservationTracking {
+            _ = navigation.settingsTab
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.syncToolbarSelection()
+                self?.observeSettingsTab()
+            }
+        }
+    }
+
+    private var allIdentifiers: [NSToolbarItem.Identifier] {
+        SettingsSectionTab.allCases.map(Self.identifier(for:))
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        allIdentifiers
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        allIdentifiers
+    }
+
+    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        allIdentifiers
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        guard let tab = Self.tab(for: itemIdentifier) else { return nil }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.label = tab.rawValue
+        item.paletteLabel = tab.rawValue
+        item.image = NSImage(
+            systemSymbolName: tab.symbolName,
+            accessibilityDescription: tab.rawValue
+        )
+        item.target = self
+        item.action = #selector(handleSelectToolbarTab(_:))
+        return item
+    }
+
+    @objc private func handleSelectToolbarTab(_ sender: NSToolbarItem) {
+        guard let tab = Self.tab(for: sender.itemIdentifier) else { return }
+        navigation.settingsTab = tab
+        window?.title = tab.rawValue
+    }
+}
 
 /// Shared application runtime bridging `VelumAppDelegate` (`NSStatusItem` + `NSMenu`), Dock
 /// activation policy, native AppKit window chrome, and the SwiftUI `Window("Velum", id: "main")`
@@ -16,13 +108,22 @@ final class VelumAppRuntime {
     let preferences: VelumPreferences
     var openMainWindowAction: (() -> Void)?
     private var fallbackWindow: NSWindow?
+    private var dashboardWindow: NSWindow?
+    private var settingsWindow: NSWindow?
+    private var settingsToolbarController: SettingsPreferencesToolbarController?
     private var windowCloseObserver: NSObjectProtocol?
 
     private init() {
         MacNativeComponentsRegistrar.registerAll()
         self.store = VelumStore()
-        self.navigation = VelumNavigationState(selectedSection: .console)
+        self.navigation = VelumNavigationState(selectedSection: .activity)
         self.preferences = VelumPreferences.shared
+        self.navigation.onRequestOpenSettingsWindow = { [weak self] in
+            self?.openSettingsWindow()
+        }
+        self.navigation.onRequestOpenDashboardWindow = { [weak self] client in
+            self?.openDashboardWindow(client: client)
+        }
         self.preferences.onDockPolicyChanged = { [weak self] _ in
             self?.syncDockIconPolicy()
         }
@@ -42,9 +143,14 @@ final class VelumAppRuntime {
         window.identifier?.rawValue == "main" || window.title == "Velum"
     }
 
+    private func isStandaloneDashboardWindow(_ window: NSWindow) -> Bool {
+        window.identifier?.rawValue == "dashboard"
+    }
+
     func configureMainWindowChrome(_ window: NSWindow) {
         window.minSize = NSSize(width: 1040, height: 680)
         window.titlebarSeparatorStyle = .line
+        preferences.applyToWindow(window)
     }
 
     func configureAllMainWindows() {
@@ -61,6 +167,14 @@ final class VelumAppRuntime {
         }
     }
 
+    func hasVisibleDashboardWindow(excluding closing: NSWindow? = nil) -> Bool {
+        NSApp.windows.contains { win in
+            win !== closing
+                && isStandaloneDashboardWindow(win)
+                && (win.isVisible || win.isMiniaturized)
+        }
+    }
+
     func syncDockIconPolicy(excluding closing: NSWindow? = nil) {
         guard let app = NSApp else { return }
         let desired: NSApplication.ActivationPolicy
@@ -70,7 +184,10 @@ final class VelumAppRuntime {
         case .never:
             desired = .accessory
         case .whenMainWindowOpen:
-            desired = hasVisibleMainWindow(excluding: closing) ? .regular : .accessory
+            let hasAny =
+                hasVisibleMainWindow(excluding: closing)
+                || hasVisibleDashboardWindow(excluding: closing)
+            desired = hasAny ? .regular : .accessory
         }
         if app.activationPolicy() != desired {
             app.setActivationPolicy(desired)
@@ -79,6 +196,7 @@ final class VelumAppRuntime {
 
     private func handleWindowWillClose(_ closing: NSWindow?) {
         store.isMainWindowVisible = hasVisibleMainWindow(excluding: closing)
+        store.isDashboardWindowVisible = hasVisibleDashboardWindow(excluding: closing)
         if preferences.dockIconPolicy == .whenMainWindowOpen {
             syncDockIconPolicy(excluding: closing)
         }
@@ -129,6 +247,7 @@ final class VelumAppRuntime {
         window.identifier = NSUserInterfaceItemIdentifier("main")
         window.setContentSize(NSSize(width: 1140, height: 740))
         configureMainWindowChrome(window)
+        preferences.applyToWindow(window)
         window.center()
         window.makeKeyAndOrderFront(nil)
         self.fallbackWindow = window
@@ -152,8 +271,53 @@ final class VelumAppRuntime {
     }
 
     func openRequestsInspector() {
-        navigation.openRequests(client: nil)
-        showMainWindow()
+        openDashboardWindow(client: nil)
+    }
+
+    func openDashboardWindow(client: String? = nil) {
+        navigation.requestsClientFilter = client
+        let wasVisible = dashboardWindow?.isVisible == true
+        if !wasVisible {
+            store.selectedFlowId = nil
+        }
+        store.isDashboardWindowVisible = true
+
+        if preferences.dockIconPolicy == .whenMainWindowOpen
+            || preferences.dockIconPolicy == .always
+        {
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+
+        if let dashboardWindow {
+            preferences.applyToWindow(dashboardWindow)
+            if dashboardWindow.isMiniaturized {
+                dashboardWindow.deminiaturize(nil)
+            }
+            dashboardWindow.makeKeyAndOrderFront(nil)
+            syncDockIconPolicy()
+            return
+        }
+
+        let hosting = NSHostingController(
+            rootView: StandaloneDashboardRootView(store: store, navigation: navigation)
+        )
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "Velum Dashboard"
+        window.identifier = NSUserInterfaceItemIdentifier("dashboard")
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.toolbarStyle = .unifiedCompact
+        window.titlebarSeparatorStyle = .line
+        window.minSize = NSSize(width: 880, height: 540)
+        window.setContentSize(NSSize(width: 1060, height: 680))
+        window.isReleasedWhenClosed = false
+        preferences.applyToWindow(window)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        self.dashboardWindow = window
+        syncDockIconPolicy()
     }
 
     func openProcess(_ name: String) {
@@ -166,9 +330,64 @@ final class VelumAppRuntime {
         showMainWindow()
     }
 
-    func openSettingsWindow() {
-        navigation.openSettings()
+    func openExternalResources() {
+        navigation.openExternalResources()
         showMainWindow()
+    }
+
+    func openProfiles() {
+        navigation.openProfiles()
+        showMainWindow()
+    }
+
+    func openEditProfileInApp() {
+        navigation.openRawConf()
+        showMainWindow()
+    }
+
+    func openSettingsWindow() {
+        if preferences.dockIconPolicy == .whenMainWindowOpen
+            || preferences.dockIconPolicy == .always
+        {
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if let settingsWindow {
+            preferences.applyToWindow(settingsWindow)
+            settingsToolbarController?.syncToolbarSelection()
+            if settingsWindow.isMiniaturized {
+                settingsWindow.deminiaturize(nil)
+            }
+            settingsWindow.makeKeyAndOrderFront(nil)
+            return
+        }
+        let hosting = NSHostingController(
+            rootView: SettingsDashboardView(
+                store: store,
+                navigation: navigation,
+                usesExternalToolbarTabs: true
+            )
+        )
+        let window = NSWindow(contentViewController: hosting)
+        window.title = navigation.settingsTab.rawValue
+        window.identifier = NSUserInterfaceItemIdentifier("settings")
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.toolbarStyle = .preference
+        let toolbarController = SettingsPreferencesToolbarController(
+            navigation: navigation,
+            window: window
+        )
+        window.toolbar = toolbarController.toolbar
+        toolbarController.syncToolbarSelection()
+        window.setContentSize(NSSize(width: 680, height: 520))
+        window.isReleasedWhenClosed = false
+        preferences.applyToWindow(window)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        self.settingsToolbarController = toolbarController
+        self.settingsWindow = window
     }
 
     func openCommandPalette() {
@@ -199,7 +418,10 @@ final class VelumAppDelegate: NSObject, NSApplicationDelegate {
             onOpenRequests: { runtime.openRequestsInspector() },
             onOpenProcess: { name in runtime.openProcess(name) },
             onOpenModules: { runtime.openModulesManager() },
-            onOpenSettings: { runtime.openSettingsWindow() }
+            onOpenSettings: { runtime.openSettingsWindow() },
+            onOpenExternalResources: { runtime.openExternalResources() },
+            onEditProfileInApp: { runtime.openEditProfileInApp() },
+            onOpenProfiles: { runtime.openProfiles() }
         )
         DispatchQueue.main.async {
             runtime.hideInitialMainWindowIfNeeded()
@@ -215,6 +437,29 @@ final class VelumAppDelegate: NSObject, NSApplicationDelegate {
             VelumAppRuntime.shared.showMainWindow()
         }
         return true
+    }
+}
+
+/// Standalone root wrapper for the `Velum Dashboard` (`Cmd+D`) window hosting live request
+/// inspection and in-window `RuleEditorSheet` presentation (`V011`).
+private struct StandaloneDashboardRootView: View {
+    @Bindable var store: VelumStore
+    @Bindable var navigation: VelumNavigationState
+
+    var body: some View {
+        ActivityDashboardView(store: store, navigation: navigation)
+            .sheet(item: $navigation.pendingRuleSeed) { seed in
+                RuleEditorSheet(store: store, seed: seed) {
+                    navigation.pendingRuleSeed = nil
+                }
+            }
+            .onAppear {
+                store.isDashboardWindowVisible = true
+                store.startPolling()
+            }
+            .onDisappear {
+                store.isDashboardWindowVisible = false
+            }
     }
 }
 
@@ -258,38 +503,38 @@ struct VelumMacApplication: App {
             }
 
             CommandMenu("Navigate") {
-                Button("Console") {
-                    VelumAppRuntime.shared.openSection(.console)
+                Button("Activity") {
+                    VelumAppRuntime.shared.openSection(.activity)
                 }
                 .keyboardShortcut("1", modifiers: .command)
+
+                Button("Traffic") {
+                    VelumAppRuntime.shared.openSection(.traffic)
+                }
+                .keyboardShortcut("2", modifiers: .command)
 
                 Button("Policies") {
                     VelumAppRuntime.shared.openSection(.policies)
                 }
-                .keyboardShortcut("2", modifiers: .command)
-
-                Button("Requests") {
-                    VelumAppRuntime.shared.openSection(.requests)
-                }
                 .keyboardShortcut("3", modifiers: .command)
-
-                Button("Processes") {
-                    VelumAppRuntime.shared.openSection(.processes)
-                }
-                .keyboardShortcut("4", modifiers: .command)
 
                 Button("Rules") {
                     VelumAppRuntime.shared.openSection(.rules)
                 }
+                .keyboardShortcut("4", modifiers: .command)
+
+                Button("Profiles") {
+                    VelumAppRuntime.shared.openSection(.profiles)
+                }
                 .keyboardShortcut("5", modifiers: .command)
 
-                Button("Profiles & Modules") {
-                    VelumAppRuntime.shared.openSection(.profilesAndModules)
+                Button("Modules & Hosts") {
+                    VelumAppRuntime.shared.openSection(.modulesAndHosts)
                 }
                 .keyboardShortcut("6", modifiers: .command)
 
-                Button("DNS & Logs") {
-                    VelumAppRuntime.shared.openSection(.dnsAndLogs)
+                Button("Diagnostics") {
+                    VelumAppRuntime.shared.openSection(.diagnostics)
                 }
                 .keyboardShortcut("7", modifiers: .command)
 
@@ -309,16 +554,18 @@ struct VelumMacApplication: App {
                     Task { await VelumAppRuntime.shared.store.reloadProfile() }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+            }
 
+            CommandGroup(after: .windowArrangement) {
                 Divider()
 
-                Button("Show Main Window") {
+                Button("Main Window") {
                     VelumAppRuntime.shared.showMainWindow()
                 }
                 .keyboardShortcut("m", modifiers: .command)
 
-                Button("Requests Inspector...") {
-                    VelumAppRuntime.shared.openRequestsInspector()
+                Button("Dashboard") {
+                    VelumAppRuntime.shared.openDashboardWindow(client: nil)
                 }
                 .keyboardShortcut("d", modifiers: .command)
             }

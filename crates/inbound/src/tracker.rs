@@ -13,6 +13,38 @@ use velum_core_types::{DomainSource, InboundSource, TargetAddr, TransportProtoco
 /// Maximum number of recently closed flows retained for the Activity Inspector (V001).
 pub const RECENT_FLOWS_CAPACITY: usize = 512;
 
+/// Incremental per-flow byte and request delta emitted on periodic active flushes and flow
+/// close (`V010`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowTrafficDelta {
+    /// Canonical destination domain or IP string.
+    pub target_host: String,
+    /// Terminal leaf policy name (`"DIRECT"` or final hop of `outbound_chain`, falling back to
+    /// `rule_action`).
+    pub leaf_policy: String,
+    /// Matched top-level rule action or group name.
+    pub rule_action: String,
+    /// Originating local process short name (`None` when unknown).
+    pub process_name: Option<Arc<str>>,
+    /// Originating local process executable path (`None` when unknown).
+    pub process_path: Option<Arc<str>>,
+    /// `true` when traffic exited directly without a proxy outbound.
+    pub is_direct: bool,
+    /// Newly transmitted bytes since the last flush for this flow.
+    pub tx_bytes: u64,
+    /// Newly received bytes since the last flush for this flow.
+    pub rx_bytes: u64,
+    /// Newly completed request count (`1` on flow close, `0` on periodic active flush).
+    pub requests: u64,
+}
+
+/// Non-blocking sink notified of completed and periodically flushed active flow byte deltas
+/// (`V010`).
+pub trait FlowTrafficSink: Send + Sync {
+    /// Records an incremental batch of flow byte and request deltas.
+    fn record_deltas(&self, deltas: &[FlowTrafficDelta]);
+}
+
 /// Snapshot of cumulative daemon traffic counters across all active and closed flows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrafficTotalsSnapshot {
@@ -161,6 +193,8 @@ struct ActiveFlowEntry {
     first_byte_ms: AtomicU64,
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
+    flushed_tx: AtomicU64,
+    flushed_rx: AtomicU64,
     started_unix_ms: u64,
     is_direct: bool,
     cancel_tx: watch::Sender<bool>,
@@ -214,6 +248,55 @@ impl ActiveFlowEntry {
     fn matches_policy(&self, policy_name: &str) -> bool {
         self.rule_action == policy_name || self.outbound_chain.iter().any(|p| p == policy_name)
     }
+
+    fn drain_delta(&self, requests: u64) -> Option<FlowTrafficDelta> {
+        let tx_delta = drain_atomic_delta(&self.tx_bytes, &self.flushed_tx);
+        let rx_delta = drain_atomic_delta(&self.rx_bytes, &self.flushed_rx);
+        if tx_delta == 0 && rx_delta == 0 && requests == 0 {
+            return None;
+        }
+        let target_host = match &self.target.host {
+            velum_core_types::TargetHost::Ip(ip) => ip.to_string(),
+            velum_core_types::TargetHost::Domain(domain) => domain.to_string(),
+        };
+        let leaf_policy = if self.is_direct {
+            "DIRECT".to_owned()
+        } else {
+            self.outbound_chain
+                .last()
+                .cloned()
+                .unwrap_or_else(|| self.rule_action.clone())
+        };
+        Some(FlowTrafficDelta {
+            target_host,
+            leaf_policy,
+            rule_action: self.rule_action.clone(),
+            process_name: self.process_name.clone(),
+            process_path: self.process_path.clone(),
+            is_direct: self.is_direct,
+            tx_bytes: tx_delta,
+            rx_bytes: rx_delta,
+            requests,
+        })
+    }
+}
+
+/// Atomically advances `flushed` up to `total` via a lock-free CAS loop and returns the drained
+/// byte increment (`V010`).
+fn drain_atomic_delta(total: &AtomicU64, flushed: &AtomicU64) -> u64 {
+    loop {
+        let prev = flushed.load(Ordering::Relaxed);
+        let cur = total.load(Ordering::Relaxed);
+        if cur <= prev {
+            return 0;
+        }
+        if flushed
+            .compare_exchange_weak(prev, cur, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return cur - prev;
+        }
+    }
 }
 
 struct TotalsCounters {
@@ -257,6 +340,7 @@ pub struct FlowTracker {
     next_flow_id: AtomicU64,
     state: Mutex<FlowRegistryState>,
     totals: TotalsCounters,
+    traffic_sink: Mutex<Option<Arc<dyn FlowTrafficSink>>>,
 }
 
 impl Default for FlowTracker {
@@ -276,6 +360,40 @@ impl FlowTracker {
                 recent_closed: VecDeque::with_capacity(RECENT_FLOWS_CAPACITY),
             }),
             totals: TotalsCounters::default(),
+            traffic_sink: Mutex::new(None),
+        }
+    }
+
+    /// Attaches or clears the [`FlowTrafficSink`] receiving incremental active and close-time
+    /// flow byte deltas (`V010`).
+    pub fn set_traffic_sink(&self, sink: Option<Arc<dyn FlowTrafficSink>>) {
+        *self
+            .traffic_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
+    }
+
+    /// Drains incremental byte deltas across all currently active flows and forwards any non-empty
+    /// batch to the attached [`FlowTrafficSink`] after releasing the registry lock (`V010`).
+    pub fn flush_active_traffic(&self) {
+        let deltas: Vec<FlowTrafficDelta> = {
+            let guard = self.lock_state();
+            guard
+                .active
+                .values()
+                .filter_map(|entry| entry.drain_delta(0))
+                .collect()
+        };
+        if deltas.is_empty() {
+            return;
+        }
+        let sink = self
+            .traffic_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink.record_deltas(&deltas);
         }
     }
 
@@ -314,6 +432,8 @@ impl FlowTracker {
             first_byte_ms: AtomicU64::new(NO_TIMING_MS),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
+            flushed_tx: AtomicU64::new(0),
+            flushed_rx: AtomicU64::new(0),
             started_unix_ms: now_unix_ms(),
             is_direct: init.is_direct,
             cancel_tx,
@@ -476,10 +596,26 @@ impl FlowTracker {
     }
 
     fn close_flow(&self, flow_id: u64) {
-        let mut guard = self.lock_state();
-        if let Some(entry) = guard.active.remove(&flow_id) {
-            let snap = entry.snapshot(false, Some(now_unix_ms()));
-            push_recent(&mut guard.recent_closed, snap);
+        let delta = {
+            let mut guard = self.lock_state();
+            if let Some(entry) = guard.active.remove(&flow_id) {
+                let d = entry.drain_delta(1);
+                let snap = entry.snapshot(false, Some(now_unix_ms()));
+                push_recent(&mut guard.recent_closed, snap);
+                d
+            } else {
+                None
+            }
+        };
+        if let Some(delta) = delta {
+            let sink = self
+                .traffic_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(sink) = sink {
+                sink.record_deltas(&[delta]);
+            }
         }
     }
 

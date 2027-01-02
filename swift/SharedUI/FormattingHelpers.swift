@@ -190,6 +190,8 @@ public struct RttPillView: View {
     public var body: some View {
         Text(text)
             .font(.caption.monospacedDigit())
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(tintColor.opacity(0.15), in: Capsule())
@@ -386,7 +388,7 @@ public struct VelumCardModifier: ViewModifier {
     public let cornerRadius: CGFloat
     public let padding: CGFloat
 
-    public init(cornerRadius: CGFloat = 9, padding: CGFloat = 12) {
+    public init(cornerRadius: CGFloat = 10, padding: CGFloat = 14) {
         self.cornerRadius = cornerRadius
         self.padding = padding
     }
@@ -397,7 +399,7 @@ public struct VelumCardModifier: ViewModifier {
 }
 
 extension View {
-    public func velumCard(cornerRadius: CGFloat = 9, padding: CGFloat = 12) -> some View {
+    public func velumCard(cornerRadius: CGFloat = 10, padding: CGFloat = 14) -> some View {
         modifier(VelumCardModifier(cornerRadius: cornerRadius, padding: padding))
     }
 }
@@ -436,6 +438,8 @@ public struct CapabilityChip: View {
     public var body: some View {
         Text(text)
             .font(.caption2.weight(.medium))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(tint.opacity(0.14), in: Capsule())
@@ -443,12 +447,28 @@ public struct CapabilityChip: View {
     }
 }
 
-/// Prominent lockdown status pill shared by Menu Bar Popover and Dashboard headers.
+/// Prominent single-line lockdown status pill shared by Menu Bar Popover and Dashboard headers
+/// (`V008`, `V011`).
 public struct LockdownBadgeView: View {
     public let state: LockdownState
 
     public init(state: LockdownState) {
         self.state = state
+    }
+
+    public static func compactLabel(for state: LockdownState) -> String {
+        switch state {
+        case .disarmed:
+            return "Disarmed"
+        case .armedLockdown:
+            return "Lockdown"
+        case .lockdownHold:
+            return "Traffic Locked"
+        case .armedFailOpen:
+            return "Fail-Open"
+        case let .captivePortalBypass(remainingSecs):
+            return "Bypass \(remainingSecs)s"
+        }
     }
 
     private var tint: Color {
@@ -472,12 +492,17 @@ public struct LockdownBadgeView: View {
     }
 
     public var body: some View {
-        Label(state.displayLabel, systemImage: symbolName)
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
+        Label(Self.compactLabel(for: state), systemImage: symbolName)
+            .font(.system(size: 11, weight: .semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
             .background(tint.opacity(0.16), in: Capsule())
             .foregroundStyle(tint)
+            #if !os(tvOS)
+            .help(state.displayLabel)
+            #endif
     }
 }
 #endif

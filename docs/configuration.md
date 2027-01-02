@@ -6,11 +6,11 @@ Velum uses Surge-grammar INI profiles parsed into a lossless Concrete Syntax Tre
 
 `ProfileDocument` preserves blank lines, full-line comments (`#`, `;`, `//`), inline comments, section ordering, and key ordering across edits made by `velumctl` or `Velum.app`. Programmatic updates rewrite only the targeted key or rule line so hand-maintained profiles remain diff-friendly.
 
-On cold start when the configured profile directory contains no `.conf` files, `velumd` materializes the minimal tracked template from `docs/Default.conf` (`0600`) without injecting any unsolicited `rule-dns-server`. Machine-local workstation preferences live separately in `<state_dir>/daemon-settings.json` (`0600`, atomic rename) so synced `.conf` profiles stay clean; this file stores `custom_profile_dir` (relocated via `velumctl profile set-dir <PATH>` or `Profiles & Modules -> Profiles`), `active_profile_name`, `auto_reload_profile` (`auto_reload` file-watcher toggle), machine-local `log_level_override` (`velumctl log-level`), and preset or custom GeoIP `Country.mmdb` refresh settings (`geoip_custom_url`, `auto_update_geoip_weekly`).
+On cold start when the configured profile directory contains no `.conf` files, `velumd` materializes the minimal tracked template from `docs/Default.conf` (`0600`) without injecting any unsolicited `rule-dns-server`. Profiles can split sections across detached `#!include <filename.dconf>` files inside the same profile directory; `velumd` expands `#!include` fragments dynamically in memory during validation and hot reload while keeping each `.conf` and `.dconf` file separate on disk and watching both extensions for automatic `250 ms` reload. Machine-local workstation preferences live separately in `<state_dir>/daemon-settings.json` (`0600`, atomic rename) so synced `.conf` profiles stay clean; this file stores `custom_profile_dir` (relocated via `velumctl profile set-dir <PATH>` or `Profiles` in `Velum.app`), `active_profile_name`, `auto_reload_profile` (`auto_reload` file-watcher toggle), machine-local `log_level_override` (`velumctl log-level`), and preset or custom GeoIP `Country.mmdb` refresh settings (`geoip_custom_url`, `auto_update_geoip_weekly`).
 
 Rules can be disabled in place without deletion by prefixing the line with `#!velum-disabled `. The compiler records disabled lines with `enabled = false` while leaving their position and comments intact in the profile file.
 
-Unsupported Surge sections such as `[MITM]`, `[Script]`, `[URL Rewrite]`, and `[Header Rewrite]` are preserved inertly in the CST and skipped during compilation with a non-fatal warning. Unsupported proxy types and unsupported rule types receive the same inert preservation so existing Surge profiles can be validated and edited without losing lines.
+Unsupported Surge sections such as `[MITM]`, `[Script]`, `[URL Rewrite]`, and `[Header Rewrite]` are preserved inertly in the CST if edited by hand and skipped during compilation with a non-fatal warning, while `velumctl import-surge`, GUI Surge import, and `velumctl profile clean` automatically strip all out-of-scope Surge sections, ignored `[General]` keys, unsupported proxies, dead group member references, and unsupported rules so imported profiles compile with zero warnings.
 
 ## General section
 
@@ -25,7 +25,7 @@ The `[General]` section configures local inbound listeners, Enhanced Mode routin
 | `mtproto-ipv6` | boolean | inherits `ipv6` | Optional IPv6 toggle dedicated to the local Telegram MTProto inbound. |
 | `allow-wifi-access` | boolean | `false` | Permits LAN peers to connect to local inbound listeners when set to `true`. |
 | `ipv6` | boolean | `false` | Enables underlay IPv6 outbound resolution and connectivity. |
-| `ipv6-vif` | `always` / `auto` / `disable` (or boolean) | `false` | Assigns IPv6 Fake-IP (`fd00:198:18::/48`) and IPv6 routes (`::/1`, `8000::/1`) to the virtual `utun` interface (`auto` enables IPv6 VIF strictly when `ipv6 = true`). |
+| `ipv6-vif` | `always` / `auto` / `disable` (or boolean) | `false` | Assigns IPv6 Fake-IP (`fd00:198:18::/48`) and routable IPv6 prefixes (excluding `::/10`, `fe80::/10`, and `ff00::/8`) to the virtual `utun` interface (`auto` enables IPv6 VIF strictly when `ipv6 = true`). |
 | `vif-lockdown` | boolean | `true` | Enables fail-closed `pf` `com.velum` lockdown under Enhanced Mode. |
 | `include-all-networks` | boolean | `false` | Routes all system networks through the virtual interface. |
 | `include-local-networks` | boolean | `false` | Routes RFC 1918 and link-local prefixes through `utun` and omits `pf` rule 6 LAN bypass when `true`. |
@@ -50,7 +50,7 @@ The `[General]` section configures local inbound listeners, Enhanced Mode routin
 
 Security defaults are enforced by the compiler whenever keys are omitted. `vif-lockdown` defaults to `true` so Enhanced Mode starts fail-closed, and `udp-policy-not-supported-behaviour` defaults to `REJECT` so UDP traffic never leaks around a proxy that disables UDP relay.
 
-Overlay IPv6 (`ipv6-vif`) and underlay IPv6 (`ipv6`) are decoupled. Setting `ipv6-vif = true` with `ipv6 = false` allows local applications to send IPv6 literals and Fake-IPv6 (`fd00:198:18::/48`) traffic into `utun` and carry it over an IPv4-only proxy or relay chain to an IPv6-capable exit server, whereas setting `ipv6-vif = false` installs `lo0` `RTF_REJECT` routes for `::/1` and `8000::/1`, restricts `_velum` physical sockets to `inet`, and adds `block return out quick inet6 all` in `pf` so local applications fail over immediately to IPv4 without leaking SLAAC addresses.
+Overlay IPv6 (`ipv6-vif`) and underlay IPv6 (`ipv6`) are decoupled. Setting `ipv6-vif = true` with `ipv6 = false` allows local applications to send IPv6 literals and Fake-IPv6 (`fd00:198:18::/48`) traffic into `utun` and carry it over an IPv4-only proxy or relay chain to an IPv6-capable exit server, whereas setting `ipv6-vif = false` installs routable-only `lo0` `RTF_REJECT` IPv6 routes (strictly excluding `::/10`, `fe80::/10` link-local, and `ff00::/8` multicast), restricts `_velum` physical sockets to `inet`, and adds `block return out quick inet6 all` in `pf` so local applications fail over immediately to IPv4 without leaking SLAAC addresses or disturbing Apple T2 `iBridge` (`en5`) NDP.
 
 Velum recognizes nine Surge `[General]` keys that are unsupported in v1 and emits a non-fatal warning while preserving them in the CST: `http-api`, `http-api-tls`, `http-api-web-dashboard`, `wifi-assist`, `all-hybrid`, `udp-priority`, `allow-hotspot-access`, `force-http-engine-hosts`, and `show-error-page-for-reject`.
 
@@ -212,18 +212,19 @@ mtproto-secret = ee00112233445566778899aabbccddeeff6578616d706c652e636f6d
 
 ## Runtime .sgmodule overlays
 
-Velum applies Surge `.sgmodule` extensions as runtime overlays without mutating base `.conf` CST rule slots. Installed overlays are stored under `<profile_dir>/modules/` and indexed in `<state_dir>/modules.json` (`0600`), managed via `velumctl module <list | add | enable | disable | remove>` or `Profiles & Modules -> Modules` in `Velum.app`.
+Velum applies Surge `.sgmodule` extensions as runtime overlays without mutating base `.conf` CST rule slots. Installed overlays are stored under `<profile_dir>/modules/` and indexed in `<state_dir>/modules.json` (`0600`), managed via `velumctl module <list | add | enable | disable | remove | args>` or `Modules & Hosts` in `Velum.app`.
 
 Supported `.sgmodule` sections (`[General]`, `[Host]`, `[Rule]`, `[Proxy]`, `[Proxy Group]`) merge deterministically on top of the active profile during compilation and hot-reload via `ArcSwap`, while unsupported sections such as `[MITM]` or `[Script]` are recorded as inert warnings. Use `velumctl config diff` to inspect active `.sgmodule` and ephemeral `rule temp` overlays relative to the base profile.
 
 ## Importing Surge profiles
 
-Existing Surge configurations that invoke `bauta` as an `external` proxy can be converted losslessly with `velumctl import-surge`. Supply one `--bauta-toml <surge-config-arg>=<local-file>` flag per companion `bauta.toml` file referenced in the Surge profile, and optionally pass `--sgmodule <PATH>` (or `--surge-active-modules`) to install active Surge modules as runtime overlays (or add `--bake-modules` to inline them into the output `.conf`).
+Existing Surge configurations that invoke `bauta` as an `external` proxy can be converted and sanitized into pure Velum configuration with `velumctl import-surge` (or via the native file-picker Surge Import Wizard in `Velum.app`). Supply one `--bauta-toml <surge-config-arg>=<local-file>` flag per companion `bauta.toml` file referenced in the Surge profile, pass `--keep-detached` to preserve `#!include *.dconf` fragments as separate sanitized files rather than inlining them, and optionally pass `--sgmodule <PATH>` (or `--surge-active-modules`) to install active Surge modules as runtime overlays (or add `--bake-modules` to inline them into the output `.conf`).
 
 ```sh
 velumctl import-surge /path/to/Surge.conf \
   --bauta-toml /etc/bauta/edge.toml=/path/to/edge.toml \
+  --keep-detached \
   --out /path/to/velum.conf
 ```
 
-The importer translates each matching `external` `bauta` entry into a first-class `[Proxy]` `bauta` line carrying its SNI, certificate fingerprint pin, ML-DSA algorithm, ECH config, obfuscation key, FEC parameters, and Basic auth credentials, while preserving existing comments, sections, and non-`bauta` rules. Pass `--via-daemon <profile-name>` to submit the conversion directly to a running `velumd` instance.
+The importer translates each matching `external` `bauta` entry into a first-class `[Proxy]` `bauta` line carrying its SNI, certificate fingerprint pin, ML-DSA algorithm, ECH config, obfuscation key, FEC parameters, and Basic auth credentials, upgrades `url-test` and `fallback` groups to `smart`, and strips out-of-scope Surge sections (`[MITM]`, `[Script]`, `[URL Rewrite]`, etc.), unrecognized `[General]` keys, unsupported proxy protocols (`snell`, `trojan`, unconverted `external`), dead `[Proxy Group]` member references, and unsupported rules so the resulting `.conf` and `.dconf` files compile with zero warnings. Pass `--via-daemon <profile-name>` to submit the conversion directly to a running `velumd` instance, or run `velumctl profile clean` to scrub an already-installed profile in place (with automatic `.prev` backup).

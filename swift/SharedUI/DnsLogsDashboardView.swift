@@ -24,11 +24,15 @@ public struct DnsLogsDashboardView: View {
     @State private var encryptedDns: String = ""
     @State private var ruleDns: String = ""
     @State private var alwaysRealIp: String = ""
+    @State private var hijackDns: String = ""
+    @State private var readEtcHosts: Bool = false
+    @State private var useLocalHostItemForProxy: Bool = false
     @State private var hydratedDns: Bool = false
 
     // Local [Host] state
     @State private var selectedHostKey: String? = nil
     @State private var showAddHostSheet: Bool = false
+    @State private var editingOriginalHost: String? = nil
     @State private var newHostPattern: String = ""
     @State private var newHostValue: String = ""
 
@@ -37,6 +41,8 @@ public struct DnsLogsDashboardView: View {
     @State private var probeType: String = "A"
     @State private var fakeIpSearch: String = ""
     @State private var flushNotice: String? = nil
+    @State private var showDnsProbePopover: Bool = false
+    @State private var showFakeIpPopover: Bool = false
 
     public init(store: VelumStore, navigation: VelumNavigationState) {
         self.store = store
@@ -45,6 +51,16 @@ public struct DnsLogsDashboardView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
+            doctorCardStrip
+            Divider()
+            if let builder = VelumPlatformBridge.logsTableBuilder {
+                builder(store, store.logs)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                fallbackLogTable
+            }
+            #else
             topBar
             Divider()
             Group {
@@ -56,8 +72,76 @@ public struct DnsLogsDashboardView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #endif
         }
+        #if os(macOS)
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Picker(
+                    "Level",
+                    selection: Binding(
+                        get: { store.logLevelFilter?.rawValue ?? "all" },
+                        set: { value in
+                            store.logLevelFilter = LogLevel(rawValue: value)
+                            Task { await store.refreshLogs(reset: true) }
+                        }
+                    )
+                ) {
+                    Text("All Levels").tag("all")
+                    ForEach(LogLevel.allCases, id: \.self) { level in
+                        Text(level.displayName).tag(level.rawValue)
+                    }
+                }
+                .frame(width: 112)
+
+                VelumSearchField(
+                    prompt: "Subsystem",
+                    text: $store.logSubsystemFilter,
+                    width: 136,
+                    onSubmit: { Task { await store.refreshLogs(reset: true) } },
+                    onClear: { Task { await store.refreshLogs(reset: true) } }
+                )
+
+                VelumToolbarSecondaryButton(title: "DNS Probe", systemImage: "magnifyingglass.circle") {
+                    showDnsProbePopover.toggle()
+                }
+                .popover(isPresented: $showDnsProbePopover, arrowEdge: .bottom) {
+                    dnsProbePopoverContent
+                }
+
+                VelumToolbarSecondaryButton(
+                    title: "Fake-IP Pool",
+                    systemImage: "network.badge.shield.half.filled"
+                ) {
+                    showFakeIpPopover.toggle()
+                    if showFakeIpPopover {
+                        Task { await store.refreshFakeIp(query: nil, limit: 200) }
+                    }
+                }
+                .popover(isPresented: $showFakeIpPopover, arrowEdge: .bottom) {
+                    fakeIpPopoverContent
+                }
+
+                pcapToolbarControl
+
+                VelumToolbarPrimaryButton(
+                    title: "Export Bundle",
+                    systemImage: "square.and.arrow.up"
+                ) {
+                    Task {
+                        if let json = await store.exportDiagnosticsJSON() {
+                            exportedBundleJSON = json
+                            VelumClipboard.copy(json)
+                            showExportSheet = true
+                        }
+                    }
+                }
+            }
+        }
+        #endif
         .task {
+            await store.refreshDoctor()
+            await store.refreshEnginePerformance()
             await store.refreshLogs(reset: store.logs.isEmpty)
             await store.refreshPcapStatus()
             await store.refreshCompiledProfile()
@@ -70,6 +154,303 @@ public struct DnsLogsDashboardView: View {
         .sheet(isPresented: $showAddHostSheet) {
             addHostSheet
         }
+    }
+
+    // MARK: - V011 System Doctor Strip & Toolbar Popovers
+
+    private var doctorCardStrip: some View {
+        let report = store.doctorReport
+        let checks = report?.checks ?? []
+        let footprint = store.enginePerformance?.physFootprintBytes
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                VelumSectionEyebrow("System Doctor")
+
+                if let overall = report?.overallStatus {
+                    let color: Color = {
+                        switch overall {
+                        case .healthy: return .green
+                        case .degraded: return .orange
+                        case .unhealthy: return .red
+                        }
+                    }()
+                    CapabilityChip(overall.rawValue.capitalized, tint: color)
+                }
+
+                if let footprint {
+                    CapabilityChip("Memory \(VelumFormatters.bytes(footprint))", tint: .secondary)
+                }
+
+                if let status = store.pcapStatus,
+                   status.active || status.packetsWritten > 0
+                {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(status.active ? Color.green : Color.secondary)
+                            .frame(width: 6, height: 6)
+                        Text(
+                            status.active
+                                ? "Capturing \(status.packetsWritten) pkts (\(status.remainingSecs ?? 0)s)"
+                                : "Captured \(status.packetsWritten) pkts"
+                        )
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        #if os(macOS)
+                        if let path = status.filePath, !path.isEmpty {
+                            Button("Reveal .pcap") {
+                                VelumPlatformBridge.revealFileInFinder?(path)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        #endif
+                    }
+                }
+
+                Spacer()
+
+                Text("\(store.logs.count) log entries")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Button {
+                    Task {
+                        await store.refreshDoctor()
+                        await store.refreshEnginePerformance()
+                        await store.refreshLogs(reset: false)
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Refresh Doctor and Logs")
+            }
+
+            if !checks.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(checks) { check in
+                            doctorCheckPill(check)
+                        }
+                    }
+                }
+            }
+        }
+        .velumPane(padding: 12)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .velumCanvasBackground()
+    }
+
+    private func doctorCheckPill(_ check: DoctorCheck) -> some View {
+        let color: Color = {
+            switch check.status {
+            case .pass: return .green
+            case .warn: return .orange
+            case .fail: return .red
+            }
+        }()
+        let symbol: String = {
+            switch check.status {
+            case .pass: return "checkmark.circle.fill"
+            case .warn: return "exclamationmark.triangle.fill"
+            case .fail: return "xmark.octagon.fill"
+            }
+        }()
+        return HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5))
+                .foregroundStyle(color)
+            Text(check.id)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(color.opacity(0.10), in: Capsule())
+        .help(check.summary)
+    }
+
+    @ViewBuilder
+    private var pcapToolbarControl: some View {
+        let isActive = store.pcapStatus?.active ?? false
+        if isActive {
+            VelumToolbarSecondaryButton(
+                title: "Stop Capture (\(store.pcapStatus?.packetsWritten ?? 0))",
+                systemImage: "stop.circle.fill",
+                helpText: "Stop active utun packet capture",
+                isDestructive: true
+            ) {
+                Task { await store.stopPcapCapture() }
+            }
+        } else {
+            VelumToolbarSecondaryButton(
+                title: "60s Capture",
+                systemImage: "record.circle",
+                helpText: "Start a 60-second utun packet capture"
+            ) {
+                Task { await store.startPcapCapture() }
+            }
+        }
+    }
+
+    private var dnsProbePopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VelumSectionEyebrow("3-Way DNS Probe")
+
+            HStack(spacing: 8) {
+                TextField("Domain (e.g. example.com)", text: $probeDomain)
+                    .velumRoundedTextField()
+                    .onSubmit { runDnsProbe() }
+                Picker("Type", selection: $probeType) {
+                    Text("A").tag("A")
+                    Text("AAAA").tag("AAAA")
+                    Text("HTTPS").tag("HTTPS")
+                }
+                .frame(width: 82)
+                Button("Probe") { runDnsProbe() }
+                    .buttonStyle(.borderedProminent)
+            }
+
+            if let res = store.dnsProbeResult {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Fake-IP")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(res.fakeIp ?? "None")
+                            .font(.caption.monospaced())
+                    }
+                    HStack {
+                        Text("Tier-1 DoQ")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(
+                            res.tier1Error
+                                ?? (res.tier1Ips.isEmpty ? "--" : res.tier1Ips.joined(separator: ", "))
+                        )
+                        .font(.caption.monospaced())
+                        .lineLimit(2)
+                        if let rtt = res.tier1RttMs {
+                            CapabilityChip("\(rtt) ms", tint: .green)
+                        }
+                    }
+                    HStack {
+                        Text("Tier-2 Rule DNS")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(
+                            res.tier2Error
+                                ?? (res.tier2Ips.isEmpty ? "--" : res.tier2Ips.joined(separator: ", "))
+                        )
+                        .font(.caption.monospaced())
+                        .lineLimit(2)
+                        if let rtt = res.tier2RttMs {
+                            CapabilityChip("\(rtt) ms", tint: .blue)
+                        }
+                    }
+                }
+                .velumWell(padding: 8)
+            }
+        }
+        .padding(14)
+        .frame(width: 420)
+    }
+
+    private func runDnsProbe() {
+        let domain = probeDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !domain.isEmpty else { return }
+        Task {
+            await store.runDnsProbe(domain: domain, recordType: probeType)
+        }
+    }
+
+    private var fakeIpPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VelumSectionEyebrow("Fake-IP Pool (\(store.fakeIpEntries.count))")
+                Spacer()
+                Button("Flush DNS", role: .destructive) {
+                    Task {
+                        let cleared = await store.flushDns()
+                        flushNotice = cleared.map { "Cleared \($0) entries" } ?? "DNS cache flushed"
+                        await store.refreshFakeIp(query: fakeIpSearch.isEmpty ? nil : fakeIpSearch, limit: 200)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            HStack(spacing: 8) {
+                TextField("Filter domain or IP...", text: $fakeIpSearch)
+                    .velumRoundedTextField()
+                    .onSubmit {
+                        Task {
+                            await store.refreshFakeIp(
+                                query: fakeIpSearch.isEmpty ? nil : fakeIpSearch,
+                                limit: 200
+                            )
+                        }
+                    }
+                Button("Search") {
+                    Task {
+                        await store.refreshFakeIp(
+                            query: fakeIpSearch.isEmpty ? nil : fakeIpSearch,
+                            limit: 200
+                        )
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if let flushNotice {
+                Text(flushNotice)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if store.fakeIpEntries.isEmpty {
+                Text("No Fake-IP entries allocated.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 80)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(store.fakeIpEntries.prefix(120)) { entry in
+                            HStack {
+                                Text(entry.ip)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 112, alignment: .leading)
+                                Text(entry.domain)
+                                    .font(.caption.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                            }
+                        }
+                    }
+                }
+                .frame(height: 220)
+                .velumWell(padding: 8)
+            }
+        }
+        .padding(14)
+        .frame(width: 420)
     }
 
     private var topBar: some View {
@@ -140,13 +521,13 @@ public struct DnsLogsDashboardView: View {
                 .controlSize(.small)
                 .frame(maxWidth: 140)
 
-                TextField("Subsystem (e.g. dns)", text: $store.logSubsystemFilter)
-                    .velumRoundedTextField()
-                    .controlSize(.small)
-                    .frame(maxWidth: 210)
-                    .onSubmit {
-                        Task { await store.refreshLogs(reset: true) }
-                    }
+                VelumSearchField(
+                    prompt: "Subsystem",
+                    text: $store.logSubsystemFilter,
+                    width: 180,
+                    onSubmit: { Task { await store.refreshLogs(reset: true) } },
+                    onClear: { Task { await store.refreshLogs(reset: true) } }
+                )
 
                 Button("Reset") {
                     Task { await store.refreshLogs(reset: true) }
@@ -261,6 +642,7 @@ public struct DnsLogsDashboardView: View {
         let entries = Array(store.logs.reversed())
         if entries.isEmpty {
             ContentUnavailableView("No Log Entries", systemImage: "doc.plaintext")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             #if os(macOS)
             Table(entries) {
@@ -396,6 +778,14 @@ public struct DnsLogsDashboardView: View {
                 dnsFieldRow("Tier-1 DoQ (encrypted-dns-server)", text: $encryptedDns)
                 dnsFieldRow("Tier-2 Rule DNS (rule-dns-server)", text: $ruleDns)
                 dnsFieldRow("Fake-IP Exempt (always-real-ip)", text: $alwaysRealIp)
+                dnsFieldRow("Hijack DNS (hijack-dns)", text: $hijackDns)
+                Toggle("Read /etc/hosts (read-etc-hosts)", isOn: $readEtcHosts)
+                    .font(.caption)
+                Toggle(
+                    "Use Local [Host] for Proxy (use-local-host-item-for-proxy)",
+                    isOn: $useLocalHostItemForProxy
+                )
+                .font(.caption)
             }
         }
         .velumPane()
@@ -407,6 +797,7 @@ public struct DnsLogsDashboardView: View {
                 VelumSectionEyebrow("Local [Host] Mappings (\(hosts.count))")
                 Spacer()
                 Button {
+                    editingOriginalHost = nil
                     newHostPattern = ""
                     newHostValue = ""
                     showAddHostSheet = true
@@ -416,6 +807,18 @@ public struct DnsLogsDashboardView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
                 .disabled(store.isBusy)
+
+                Button("Edit") {
+                    if let entry = hosts.first(where: { $0.host == selectedHostKey }) {
+                        editingOriginalHost = entry.host
+                        newHostPattern = entry.host
+                        newHostValue = entry.value.surgeText
+                        showAddHostSheet = true
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(store.isBusy || selectedHostKey == nil)
 
                 Button {
                     if let key = selectedHostKey {
@@ -642,7 +1045,7 @@ public struct DnsLogsDashboardView: View {
 
     private var addHostSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Add Local DNS Mapping")
+            Text(editingOriginalHost == nil ? "Add Local DNS Mapping" : "Edit Local DNS Mapping")
                 .font(.headline)
             TextField("Host or wildcard (e.g. api.local or *.corp.local)", text: $newHostPattern)
                 .velumRoundedTextField()
@@ -654,11 +1057,17 @@ public struct DnsLogsDashboardView: View {
                 Spacer()
                 Button("Cancel") { showAddHostSheet = false }
                     .buttonStyle(.bordered)
-                Button("Add") {
+                Button(editingOriginalHost == nil ? "Add" : "Save") {
                     let host = newHostPattern.trimmingCharacters(in: .whitespacesAndNewlines)
                     let val = newHostValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    var mutations: [ConfigMutation] = []
+                    if let original = editingOriginalHost, original != host {
+                        mutations.append(.removeHost(host: original))
+                    }
+                    mutations.append(.upsertHost(host: host, value: val))
                     Task {
-                        if await store.applyMutations([.upsertHost(host: host, value: val)]) {
+                        if await store.applyMutations(mutations) {
+                            selectedHostKey = host
                             showAddHostSheet = false
                         }
                     }
@@ -666,7 +1075,7 @@ public struct DnsLogsDashboardView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(
                     store.isBusy
-                        || newHostPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || !isValidSurgeIdentifier(newHostPattern)
                         || newHostValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 )
             }
@@ -702,6 +1111,9 @@ public struct DnsLogsDashboardView: View {
         encryptedDns = g.encryptedDnsServer.joined(separator: ", ")
         ruleDns = g.ruleDnsServer.joined(separator: ", ")
         alwaysRealIp = g.alwaysRealIp.joined(separator: ", ")
+        hijackDns = g.hijackDns.joined(separator: ", ")
+        readEtcHosts = g.readEtcHosts
+        useLocalHostItemForProxy = g.useLocalHostItemForProxy
         hydratedDns = true
     }
 
@@ -725,6 +1137,12 @@ public struct DnsLogsDashboardView: View {
             optionalMutation(key: "encrypted-dns-server", raw: encryptedDns),
             optionalMutation(key: "rule-dns-server", raw: ruleDns),
             optionalMutation(key: "always-real-ip", raw: alwaysRealIp),
+            optionalMutation(key: "hijack-dns", raw: hijackDns),
+            .setGeneralKey(key: "read-etc-hosts", value: readEtcHosts ? "true" : "false"),
+            .setGeneralKey(
+                key: "use-local-host-item-for-proxy",
+                value: useLocalHostItemForProxy ? "true" : "false"
+            ),
         ]
         Task { _ = await store.applyMutations(mutations) }
     }

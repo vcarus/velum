@@ -8,19 +8,14 @@ public struct RulesDashboardView: View {
     @Bindable public var store: VelumStore
     public var navigation: VelumNavigationState?
 
-    private enum RuleSubTab: String, CaseIterable, Identifiable {
-        case rules = "Rules"
-        case resources = "External Resources"
-        case tempRules = "Temporary Rules"
-        var id: String { rawValue }
-    }
-
-    @State private var selectedTab: RuleSubTab = .rules
+    @State private var localSubSection: RulesSubSection = .rules
     @State private var searchText: String = ""
     @State private var localRuleSeed: RuleCreationSeed? = nil
+    @State private var showSimulatorPopover: Bool = false
     @FocusState private var isSearchFocused: Bool
 
-    // Upgraded 1-row Rule Simulator state.
+    // Rule Simulator state (hosted in toolbar popover on macOS so full vertical table height is
+    // preserved, V011).
     @State private var simHost: String = "example.com"
     @State private var simPort: String = "443"
     @State private var simProto: TransportProtocol = .tcp
@@ -34,6 +29,20 @@ public struct RulesDashboardView: View {
     public init(store: VelumStore, navigation: VelumNavigationState? = nil) {
         self.store = store
         self.navigation = navigation
+    }
+
+    private var selectedSubSection: RulesSubSection {
+        navigation?.rulesSubSection ?? localSubSection
+    }
+
+    private var selectedSubSectionBinding: Binding<RulesSubSection> {
+        Binding(
+            get: { navigation?.rulesSubSection ?? localSubSection },
+            set: { next in
+                localSubSection = next
+                navigation?.rulesSubSection = next
+            }
+        )
     }
 
     private func triggerRuleCreator(_ seed: RuleCreationSeed) {
@@ -63,7 +72,10 @@ public struct RulesDashboardView: View {
             if rule.options.preMatching { opts.append("pre-matching") }
             if rule.options.dnsFailed { opts.append("dns-failed") }
             if !rule.enabled { opts.append("disabled") }
-            if let mod = rule.sourceModule { opts.append("module:\(mod)") }
+            let formattedSource = rule.sourceModule.map { mod in
+                mod.hasPrefix("include:") ? mod : "module:\(mod)"
+            }
+            if let formattedSource { opts.append(formattedSource) }
             let optionsLabel = opts.joined(separator: ", ")
 
             if !query.isEmpty {
@@ -88,7 +100,7 @@ public struct RulesDashboardView: View {
                 hits: hits,
                 enabled: rule.enabled,
                 isModuleRule: rule.isModuleRule,
-                sourceLabel: rule.sourceModule.map { "module:\($0)" } ?? "profile",
+                sourceLabel: formattedSource ?? "profile",
                 parsed: rule
             )
         }
@@ -113,10 +125,12 @@ public struct RulesDashboardView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            #if !os(macOS)
             topBar
             Divider()
+            #endif
             Group {
-                switch selectedTab {
+                switch selectedSubSection {
                 case .rules:
                     rulesTab
                 case .resources:
@@ -127,6 +141,71 @@ public struct RulesDashboardView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("Section", selection: selectedSubSectionBinding) {
+                    Text("Rules").tag(RulesSubSection.rules)
+                    Text("Resources").tag(RulesSubSection.resources)
+                    Text("Temp Rules").tag(RulesSubSection.tempRules)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 252)
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                VelumSearchField(
+                    prompt: "Filter rules",
+                    text: $searchText,
+                    width: 164,
+                    isFocused: $isSearchFocused
+                )
+
+                if selectedSubSection == .rules {
+                    VelumToolbarSecondaryButton(title: "Simulate", systemImage: "play.circle") {
+                        showSimulatorPopover.toggle()
+                    }
+                    .popover(isPresented: $showSimulatorPopover, arrowEdge: .bottom) {
+                        simulatorPopoverContent
+                    }
+                }
+
+                switch selectedSubSection {
+                case .rules:
+                    VelumToolbarSecondaryButton(title: "Reset Hits") {
+                        Task { await store.refreshRuleStats(reset: true) }
+                    }
+                case .resources:
+                    VelumToolbarSecondaryButton(title: "Update All", systemImage: "arrow.clockwise") {
+                        Task { await store.refreshExternalResources(name: nil, fetchRemote: true) }
+                    }
+                case .tempRules:
+                    VelumToolbarSecondaryButton(
+                        title: "Clear Temp",
+                        isDestructive: true,
+                        isDisabled: store.tempRules.isEmpty
+                    ) {
+                        Task { await store.clearTempRules() }
+                    }
+                }
+
+                VelumToolbarPrimaryButton(
+                    title: selectedSubSection == .tempRules ? "New Temp Rule..." : "New Rule...",
+                    systemImage: "plus"
+                ) {
+                    triggerRuleCreator(
+                        RuleCreationSeed(
+                            kind: .domainSuffix,
+                            pattern: "",
+                            suggestedPolicy: "DIRECT",
+                            temporary: selectedSubSection == .tempRules
+                        )
+                    )
+                }
+            }
+        }
+        #endif
         .task {
             await store.refreshCompiledProfile()
             await store.refreshRuleStats(reset: false)
@@ -145,8 +224,8 @@ public struct RulesDashboardView: View {
 
     private var topBar: some View {
         HStack(spacing: 10) {
-            Picker("Section", selection: $selectedTab) {
-                ForEach(RuleSubTab.allCases) { tab in
+            Picker("Section", selection: selectedSubSectionBinding) {
+                ForEach(RulesSubSection.allCases) { tab in
                     Text(tab.rawValue).tag(tab)
                 }
             }
@@ -155,11 +234,12 @@ public struct RulesDashboardView: View {
             .controlSize(.small)
             .frame(maxWidth: 360)
 
-            TextField("Filter...", text: $searchText)
-                .velumRoundedTextField()
-                .controlSize(.small)
-                .focused($isSearchFocused)
-                .frame(maxWidth: 220)
+            VelumSearchField(
+                prompt: "Filter rules",
+                text: $searchText,
+                width: 164,
+                isFocused: $isSearchFocused
+            )
 
             Spacer()
 
@@ -169,14 +249,14 @@ public struct RulesDashboardView: View {
                         kind: .domainSuffix,
                         pattern: "",
                         suggestedPolicy: "DIRECT",
-                        temporary: selectedTab == .tempRules
+                        temporary: selectedSubSection == .tempRules
                     )
                 )
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
 
-            switch selectedTab {
+            switch selectedSubSection {
             case .rules:
                 Button("Reset Hit Counts") {
                     Task { await store.refreshRuleStats(reset: true) }
@@ -202,14 +282,96 @@ public struct RulesDashboardView: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: - Subtab 1: Compiled Rules + Live Hit Counts + Upgraded 1-Bar Simulator
+    // MARK: - Subtab 1: Compiled Rules + Live Hit Counts + Popover Rule Simulator
 
     private var rulesTab: some View {
         VStack(spacing: 0) {
+            #if !os(macOS)
             simulatorBar
             Divider()
+            #endif
             rulesTable
         }
+    }
+
+    private var simulatorPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VelumSectionEyebrow("Rule Simulator")
+                Spacer()
+                Text("\(compiledRows.count) rules")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                TextField("Host or IP", text: $simHost)
+                    .velumRoundedTextField()
+                    .onSubmit { runSimulation() }
+                TextField("Port", text: $simPort)
+                    .velumRoundedTextField()
+                    .frame(width: 64)
+                    .onSubmit { runSimulation() }
+                Picker("Protocol", selection: $simProto) {
+                    Text("TCP").tag(TransportProtocol.tcp)
+                    Text("UDP").tag(TransportProtocol.udp)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 96)
+            }
+
+            HStack(spacing: 8) {
+                TextField("Process (optional)", text: $simProcess)
+                    .velumRoundedTextField()
+                    .onSubmit { runSimulation() }
+                TextField("In-Port", text: $simInPort)
+                    .velumRoundedTextField()
+                    .frame(width: 80)
+                    .onSubmit { runSimulation() }
+                Button("Run") {
+                    runSimulation()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+
+            if showSimulatorResult, let res = store.dryRunResult {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        CapabilityChip(res.action, tint: .accentColor)
+                        Text("\(res.ruleSummary)")
+                            .font(.caption.monospaced())
+                            .lineLimit(2)
+                        Spacer()
+                        Text("\(res.evalMicros) us")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 6) {
+                        Text("#\(res.ruleIndex), line \(res.ruleLine)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        if let setName = res.ruleSetName {
+                            let suffix = res.ruleSetLine.map { ":\($0)" } ?? ""
+                            CapabilityChip("\(setName)\(suffix)", tint: .indigo)
+                        }
+                        if let resolvedIp = res.resolvedIp, !resolvedIp.isEmpty {
+                            CapabilityChip("IP \(resolvedIp)", tint: .teal)
+                        }
+                    }
+                    if !res.outboundChain.isEmpty {
+                        Text("Chain: \(res.outboundChain.joined(separator: " -> "))")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(8)
+                .velumWell(padding: 4)
+            }
+        }
+        .padding(14)
+        .frame(width: 440)
     }
 
     private var simulatorBar: some View {
@@ -324,6 +486,7 @@ public struct RulesDashboardView: View {
             builder(store, navigation, rows)
         } else if rows.isEmpty {
             ContentUnavailableView("No Matching Rules", systemImage: "checklist")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             #if os(macOS)
             Table(rows) {
@@ -392,6 +555,13 @@ public struct RulesDashboardView: View {
                     if !row.isModuleRule {
                         HStack(spacing: 4) {
                             Button {
+                                openRuleEditor(for: row)
+                            } label: {
+                                Image(systemName: "pencil")
+                            }
+                            .buttonStyle(.borderless)
+
+                            Button {
                                 Task { await store.reorderCompiledRule(at: row.compiledIndex, delta: -1) }
                             } label: {
                                 Image(systemName: "arrow.up")
@@ -418,7 +588,7 @@ public struct RulesDashboardView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .width(min: 74, ideal: 86, max: 110)
+                .width(min: 94, ideal: 108, max: 130)
             }
             .tableStyle(.inset(alternatesRowBackgrounds: true))
             #else
@@ -443,6 +613,30 @@ public struct RulesDashboardView: View {
         }
     }
 
+    private func openRuleEditor(for row: CompiledRuleTableRow) {
+        let kind: RuleKind
+        let pattern: String
+        if case let .leaf(leafKind, leafPattern, _) = row.parsed.expr {
+            kind = leafKind
+            pattern = leafPattern ?? ""
+        } else {
+            kind = .domainSuffix
+            pattern = row.matchLabel
+        }
+        let seed = RuleCreationSeed(
+            kind: kind,
+            pattern: pattern,
+            suggestedPolicy: row.policy,
+            noResolve: row.parsed.options.noResolve,
+            temporary: false,
+            editingCstIndex: row.parsed.cstIndex,
+            rawRuleLine: row.parsed.renderedRuleLine,
+            preMatching: row.parsed.options.preMatching,
+            dnsFailed: row.parsed.options.dnsFailed
+        )
+        triggerRuleCreator(seed)
+    }
+
     // MARK: - Subtab 2: External Resources
 
     @ViewBuilder
@@ -450,6 +644,7 @@ public struct RulesDashboardView: View {
         let rows = filteredResources
         if rows.isEmpty {
             ContentUnavailableView("No Cached External Resources", systemImage: "arrow.down.doc")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             #if os(macOS)
             Table(rows) {
@@ -458,6 +653,7 @@ public struct RulesDashboardView: View {
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help("\(res.name)\n\(res.urlRedacted)")
                 }
                 .width(min: 140, ideal: 210)
 
@@ -559,6 +755,7 @@ public struct RulesDashboardView: View {
                     "No Temporary Rules",
                     systemImage: "clock.arrow.circlepath"
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
                     ForEach(items, id: \.0) { idx, line in
@@ -572,6 +769,7 @@ public struct RulesDashboardView: View {
                                 .lineLimit(1)
                                 #if !os(tvOS)
                                 .textSelection(.enabled)
+                                .help(line)
                                 #endif
                             Spacer()
                             Button("Remove", role: .destructive) {

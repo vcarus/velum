@@ -4,12 +4,13 @@ import SwiftUI
 import AppKit
 #endif
 
-/// Unified `Settings` section (`Cmd+,`) with 5 clean sub-tabs (`General`, `Access & Ports`,
-/// `Appearance`, `Telegram & CLI`, and `Diagnostics`), including user-configurable two-domain
-/// latency color thresholds (`V008`).
+/// Dedicated native macOS Preferences window (`Cmd+,`, `680 x 520 pt`) organized into 5 toolbar
+/// icon tabs (`General`, `Listeners & Bypass`, `Virtual Interface`, `DNS & Policy`, `Appearance`)
+/// with instant auto-apply CST persistence and zero manual Save buttons (`V008`, `V010`, `V011`).
 public struct SettingsDashboardView: View {
     @Bindable public var store: VelumStore
     @Bindable public var navigation: VelumNavigationState
+    public let usesExternalToolbarTabs: Bool
 
     private enum LogLevelChoice: String, CaseIterable, Identifiable {
         case followProfile = "follow_profile"
@@ -55,218 +56,1097 @@ public struct SettingsDashboardView: View {
         }
     }
 
-    @State private var preferences = VelumPreferences.shared
+    private enum MtProtoIpv6Choice: String, CaseIterable, Identifiable {
+        case followProfile = "follow"
+        case enabled = "true"
+        case disabled = "false"
 
-    // General
+        var id: String { rawValue }
+
+        var displayLabel: String {
+            switch self {
+            case .followProfile: return "Follow Profile IPv6"
+            case .enabled: return "Enabled"
+            case .disabled: return "Disabled"
+            }
+        }
+
+        static func fromOptional(_ value: Bool?) -> Self {
+            switch value {
+            case nil: return .followProfile
+            case true?: return .enabled
+            case false?: return .disabled
+            }
+        }
+    }
+
+    private enum DnsServerMode: String, CaseIterable, Identifiable {
+        case system = "Use system DNS"
+        case custom = "Custom DNS"
+
+        var id: String { rawValue }
+    }
+
+    private enum ProfileLogLevelChoice: String, CaseIterable, Identifiable {
+        case defaultLevel = ""
+        case warning = "warning"
+        case notify = "notify"
+        case info = "info"
+        case verbose = "verbose"
+
+        var id: String { rawValue }
+
+        var displayLabel: String {
+            switch self {
+            case .defaultLevel: return "Default"
+            case .warning: return "warning"
+            case .notify: return "notify"
+            case .info: return "info"
+            case .verbose: return "verbose"
+            }
+        }
+
+        static func fromRaw(_ raw: String?) -> Self {
+            guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !normalized.isEmpty
+            else {
+                return .defaultLevel
+            }
+            return Self(rawValue: normalized) ?? .defaultLevel
+        }
+    }
+
+    private enum FocusedTextField: Hashable {
+        case profileGeoipUrl
+        case geoipCustomUrl
+        case httpListen
+        case socks5Listen
+        case mtprotoListen
+        case skipProxy
+        case tunExcludedRoutes
+        case customDnsServer
+        case encryptedDns
+        case ruleDns
+        case alwaysRealIp
+        case hijackDns
+        case internetTestUrl
+        case proxyTestUrl
+        case proxyTestUdp
+        case testTimeout
+    }
+
+    @State private var preferences = VelumPreferences.shared
+    @FocusState private var focusedField: FocusedTextField?
+    @State private var lastCommittedValues: [String: String] = [:]
+    @State private var saveIndicatorMessage: String? = nil
+    @State private var isHydrating: Bool = false
+    @State private var hydrated: Bool = false
+
+    // Tab 1: General
     @State private var launchAtLoginStatus: VelumLaunchAtLoginStatus = .notRegistered
     @State private var launchAtLoginError: String? = nil
-    @State private var ipv6: Bool = false
-    @State private var ipv6Vif: Bool = false
-    @State private var vifLockdown: Bool = true
-    @State private var utunMtuText: String = ""
+    @State private var autoReloadProfile: Bool = true
+    @State private var profileGeoipUrl: String = ""
     @State private var geoipCustomUrl: String = ""
     @State private var autoUpdateGeoipWeekly: Bool = true
 
-    // Access & Ports
+    // Tab 2: Listeners & Bypass
     @State private var allowWifiAccess: Bool = false
     @State private var httpListen: String = ""
     @State private var socks5Listen: String = ""
     @State private var mtprotoListen: String = ""
-
-    // Telegram & CLI
+    @State private var mtprotoIpv6: MtProtoIpv6Choice = .followProfile
+    @State private var skipProxy: String = ""
+    @State private var excludeSimpleHostnames: Bool = false
     @State private var coverDomain: String = ""
-    @State private var copiedShell: Bool = false
     @State private var copiedLink: String? = nil
 
-    // Diagnostics & Advanced
-    @State private var logLevelChoice: LogLevelChoice = .followProfile
+    // Tab 3: Virtual Interface
+    @State private var ipv6: Bool = false
+    @State private var ipv6Vif: Bool = false
+    @State private var vifLockdown: Bool = true
+    @State private var includeAllNetworks: Bool = false
+    @State private var includeLocalNetworks: Bool = false
+    @State private var tunExcludedRoutes: String = ""
+
+    // Tab 4: DNS & Policy
+    @State private var dnsMode: DnsServerMode = .system
+    @State private var customDnsServer: String = ""
+    @State private var encryptedDns: String = ""
+    @State private var ruleDns: String = ""
+    @State private var alwaysRealIp: String = ""
+    @State private var hijackDns: String = ""
+    @State private var readEtcHosts: Bool = false
+    @State private var useLocalHostItemForProxy: Bool = false
+    @State private var blockQuic: BlockQuicMode = .adaptive
+    @State private var udpUnsupported: UdpUnsupportedBehaviour = .reject
     @State private var internetTestUrl: String = ""
     @State private var proxyTestUrl: String = ""
-    @State private var testTimeoutText: String = "5"
-    @State private var blockQuic: BlockQuicMode = .adaptive
-    @State private var excludeSimpleHostnames: Bool = false
+    @State private var proxyTestUdp: String = ""
+    @State private var testTimeoutSecs: String = "5"
+    @State private var profileLogLevel: ProfileLogLevelChoice = .defaultLevel
+    @State private var logLevelChoice: LogLevelChoice = .followProfile
 
-    @State private var hydrated: Bool = false
-
-    public init(store: VelumStore, navigation: VelumNavigationState) {
+    public init(
+        store: VelumStore,
+        navigation: VelumNavigationState,
+        usesExternalToolbarTabs: Bool = false
+    ) {
         self.store = store
         self.navigation = navigation
+        self.usesExternalToolbarTabs = usesExternalToolbarTabs
+    }
+
+    @ViewBuilder
+    private var activeTabContent: some View {
+        switch navigation.settingsTab {
+        case .general:
+            generalTab
+        case .accessPorts:
+            listenersAndBypassTab
+        case .virtualInterface:
+            virtualInterfaceTab
+        case .dnsHosts:
+            dnsAndPolicyTab
+        case .appearance:
+            appearanceTab
+        }
     }
 
     public var body: some View {
         VStack(spacing: 0) {
-            tabBar
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    switch navigation.settingsTab {
-                    case .general:
-                        generalTab
-                    case .accessPorts:
-                        accessPortsTab
-                    case .appearance:
-                        appearanceTab
-                    case .telegramCli:
-                        telegramCliTab
-                    case .diagnostics:
-                        diagnosticsTab
-                    }
+            if usesExternalToolbarTabs {
+                activeTabContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                TabView(selection: $navigation.settingsTab) {
+                    generalTab
+                        .tabItem {
+                            Label(
+                                SettingsSectionTab.general.rawValue,
+                                systemImage: SettingsSectionTab.general.symbolName
+                            )
+                        }
+                        .tag(SettingsSectionTab.general)
+
+                    listenersAndBypassTab
+                        .tabItem {
+                            Label(
+                                SettingsSectionTab.accessPorts.rawValue,
+                                systemImage: SettingsSectionTab.accessPorts.symbolName
+                            )
+                        }
+                        .tag(SettingsSectionTab.accessPorts)
+
+                    virtualInterfaceTab
+                        .tabItem {
+                            Label(
+                                SettingsSectionTab.virtualInterface.rawValue,
+                                systemImage: SettingsSectionTab.virtualInterface.symbolName
+                            )
+                        }
+                        .tag(SettingsSectionTab.virtualInterface)
+
+                    dnsAndPolicyTab
+                        .tabItem {
+                            Label(
+                                SettingsSectionTab.dnsHosts.rawValue,
+                                systemImage: SettingsSectionTab.dnsHosts.symbolName
+                            )
+                        }
+                        .tag(SettingsSectionTab.dnsHosts)
+
+                    appearanceTab
+                        .tabItem {
+                            Label(
+                                SettingsSectionTab.appearance.rawValue,
+                                systemImage: SettingsSectionTab.appearance.symbolName
+                            )
+                        }
+                        .tag(SettingsSectionTab.appearance)
                 }
-                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+
+            Divider()
+            statusFooter
         }
+        #if os(macOS)
+        .frame(minWidth: 660, idealWidth: 680, minHeight: 500, idealHeight: 520)
+        #endif
         .task {
-            syncLaunchAtLoginStatus()
             await store.refreshCompiledProfile()
             await store.refreshDaemonSettings()
-            await store.refreshEnginePerformance()
             await store.refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
+            await store.refreshEnginePerformance()
+            syncLaunchAtLoginStatus()
             hydrate()
+        }
+        .onChange(of: store.activeProfileName) { _, _ in
+            focusedField = nil
+            hydrate()
+        }
+        .onChange(of: store.compiledProfile) { _, _ in
+            if focusedField == nil {
+                hydrate()
+            }
+        }
+        .onChange(of: store.daemonSettings) { _, _ in
+            if focusedField == nil {
+                hydrate()
+            }
+        }
+        .onChange(of: focusedField) { previous, _ in
+            if let previous {
+                commitField(previous)
+            }
         }
     }
 
-    private var tabBar: some View {
-        HStack {
-            Picker("Settings Tab", selection: $navigation.settingsTab) {
-                ForEach(SettingsSectionTab.allCases) { item in
-                    Text(item.rawValue).tag(item)
-                }
+    // MARK: - Status Footer
+
+    private var statusFooter: some View {
+        HStack(spacing: 8) {
+            if let err = store.lastError, !err.isEmpty {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                Spacer()
+                Button("Dismiss") { store.dismissError() }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+            } else if let msg = saveIndicatorMessage {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                Text(msg)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            } else if navigation.settingsTab == .appearance {
+                Text("Appearance and menu bar preferences apply immediately.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                Text("Changes apply immediately to \(store.activeProfileName.isEmpty ? "the active profile" : "\(store.activeProfileName).conf").")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .frame(maxWidth: 620)
-            Spacer()
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
+        #if !os(tvOS)
+        .background(.bar)
+        #endif
     }
 
     // MARK: - Tab 1: General
 
     private var generalTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Form {
-                if VelumPlatformBridge.launchAtLoginStatus != nil {
-                    Section("Startup") {
-                        Toggle(
-                            "Launch Velum at Login",
-                            isOn: Binding(
-                                get: {
-                                    launchAtLoginStatus == .enabled
-                                        || launchAtLoginStatus == .requiresApproval
-                                },
-                                set: { next in
-                                    updateLaunchAtLogin(enabled: next)
-                                }
-                            )
-                        )
-
-                        if launchAtLoginStatus == .requiresApproval {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                Text("Approval required in System Settings -> General -> Login Items")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                                Spacer()
-                                Button("Open Login Items...") {
-                                    VelumPlatformBridge.openLoginItemsSettings?()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-
-                        if let err = launchAtLoginError, !err.isEmpty {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                    }
-                }
-
-                Section("Network & VIF") {
-                    Toggle("IPv6 Underlay", isOn: $ipv6)
-                    Toggle("Velum VIF IPv6 (ipv6-vif)", isOn: $ipv6Vif)
-                    Toggle("VIF Lockdown (vif-lockdown)", isOn: $vifLockdown)
-                    HStack {
-                        Text("utun MTU")
-                        Spacer()
-                        Text(utunMtuText.isEmpty ? "--" : "\(utunMtuText) bytes")
-                            .font(.body.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Section("GeoIP Database") {
-                    TextField(
-                        "URL",
-                        text: $geoipCustomUrl,
-                        prompt: Text("Default (Country.mmdb)")
+        Form {
+            Section("Startup & Profile Sync") {
+                #if os(macOS)
+                Toggle(
+                    "Launch Velum at Login",
+                    isOn: Binding(
+                        get: { launchAtLoginStatus == .enabled },
+                        set: { enabled in updateLaunchAtLogin(enabled: enabled) }
                     )
-                    .font(.body.monospaced())
-
-                    Toggle(
-                        "Automatic updates GeoIP database weekly",
-                        isOn: Binding(
-                            get: { autoUpdateGeoipWeekly },
-                            set: { next in
-                                autoUpdateGeoipWeekly = next
-                                Task {
-                                    _ = await store.updateDaemonSettings(
-                                        DaemonSettingsPatch(autoUpdateGeoipWeekly: next)
-                                    )
-                                }
-                            }
-                        )
-                    )
-
+                )
+                if launchAtLoginStatus == .requiresApproval {
                     HStack {
-                        Text(geoipStatusLabel)
+                        Text("Requires approval in macOS System Settings -> Login Items.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.orange)
                         Spacer()
-                        Button("Update Now") {
-                            Task {
-                                _ = await store.updateDaemonSettings(
-                                    DaemonSettingsPatch(geoipCustomUrl: geoipCustomUrl)
-                                )
-                                _ = await store.updateGeoIpDatabase()
+                        Button("Open Login Items...") {
+                            VelumPlatformBridge.openLoginItemsSettings?()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                if let launchAtLoginError {
+                    Text(launchAtLoginError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                #endif
+
+                Toggle(
+                    "Auto-reload external profile edits",
+                    isOn: Binding(
+                        get: { autoReloadProfile },
+                        set: { next in
+                            autoReloadProfile = next
+                            applyDaemonPatch(DaemonSettingsPatch(autoReloadProfile: next))
+                        }
+                    )
+                )
+            }
+
+            Section("GeoIP Database (Country.mmdb)") {
+                HStack(spacing: 10) {
+                    Text("Status")
+                        .font(.body)
+                    Spacer()
+                    Text(geoipStatusLabel)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("Update Now") {
+                        Task {
+                            await store.refreshExternalResources(name: "geoip-mmdb", fetchRemote: true)
+                            await store.refreshDaemonSettings()
+                            flashSaved("GeoIP updated")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(store.isBusy)
+                }
+
+                stackedInputRow(
+                    "Profile GeoIP MMDB URL",
+                    subtitle: "Profile key: geoip-maxmind-url",
+                    prompt: "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/Country.mmdb",
+                    text: $profileGeoipUrl,
+                    field: .profileGeoipUrl,
+                    helpText: "Profile key: [General] geoip-maxmind-url"
+                )
+
+                stackedInputRow(
+                    "Local GeoIP URL Override",
+                    subtitle: "Machine-local override",
+                    prompt: "Optional machine-local MMDB URL (leaves .conf untouched)",
+                    text: $geoipCustomUrl,
+                    field: .geoipCustomUrl,
+                    helpText: "Stored in daemon-settings.json without modifying the profile"
+                )
+
+                Toggle(
+                    "Automatically update GeoIP weekly",
+                    isOn: Binding(
+                        get: { autoUpdateGeoipWeekly },
+                        set: { next in
+                            autoUpdateGeoipWeekly = next
+                            applyDaemonPatch(DaemonSettingsPatch(autoUpdateGeoipWeekly: next))
+                        }
+                    )
+                )
+            }
+
+            Section("Engine Memory Footprint") {
+                if let perf = store.enginePerformance {
+                    footprintRow(
+                        "Physical Footprint",
+                        perf.physFootprintBytes.map(VelumFormatters.bytes) ?? "--"
+                    )
+                    footprintRow(
+                        "Resident RSS",
+                        perf.residentSizeBytes.map(VelumFormatters.bytes) ?? "--"
+                    )
+                    footprintRow(
+                        "Active Flows",
+                        "\(perf.activeTcpFlows) TCP \u{00B7} \(perf.activeUdpFlows) UDP"
+                    )
+                    footprintRow(
+                        "Fake-IP Pool / DNS Cache",
+                        "\(perf.fakeIpAllocated)/\(perf.fakeIpCapacity) \u{00B7} \(perf.dnsCacheEntries) cached"
+                    )
+                } else {
+                    Text("Engine footprint metrics unavailable.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Tab 2: Listeners & Bypass
+
+    private var listenersAndBypassTab: some View {
+        Form {
+            Section("Local Listeners") {
+                Toggle(
+                    "Allow Wi-Fi & LAN Access",
+                    isOn: Binding(
+                        get: { allowWifiAccess },
+                        set: { next in
+                            allowWifiAccess = next
+                            commitGeneralKey("allow-wifi-access", value: next ? "true" : "false")
+                        }
+                    )
+                )
+                .velumHelp("Profile key: [General] allow-wifi-access")
+
+                inlineInputRow(
+                    "HTTP Proxy Listener",
+                    prompt: "127.0.0.1:23333",
+                    text: $httpListen,
+                    field: .httpListen,
+                    width: 204,
+                    helpText: "Profile key: [General] http-listen"
+                )
+
+                inlineInputRow(
+                    "SOCKS5 Proxy Listener",
+                    prompt: "127.0.0.1:1080",
+                    text: $socks5Listen,
+                    field: .socks5Listen,
+                    width: 204,
+                    helpText: "Profile key: [General] socks5-listen"
+                )
+
+                inlineInputRow(
+                    "Telegram MTProto Listener",
+                    prompt: "127.0.0.1:5753 (optional)",
+                    text: $mtprotoListen,
+                    field: .mtprotoListen,
+                    width: 204,
+                    helpText: "Profile key: [General] mtproto-listen"
+                )
+
+                Picker(
+                    "MTProto IPv6 Mode",
+                    selection: Binding(
+                        get: { mtprotoIpv6 },
+                        set: { next in
+                            mtprotoIpv6 = next
+                            switch next {
+                            case .followProfile:
+                                commitRemoveGeneralKey("mtproto-ipv6")
+                            case .enabled:
+                                commitGeneralKey("mtproto-ipv6", value: "true")
+                            case .disabled:
+                                commitGeneralKey("mtproto-ipv6", value: "false")
                             }
+                        }
+                    )
+                ) {
+                    ForEach(MtProtoIpv6Choice.allCases) { item in
+                        Text(item.displayLabel).tag(item)
+                    }
+                }
+                .velumHelp("Profile key: [General] mtproto-ipv6")
+            }
+
+            Section("System Proxy Bypass") {
+                stackedInputRow(
+                    "Bypass Hosts & Subnets",
+                    subtitle: "Comma-separated hosts, wildcards, and CIDRs",
+                    prompt: "127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, localhost, *.local",
+                    text: $skipProxy,
+                    field: .skipProxy,
+                    helpText: "Profile key: [General] skip-proxy"
+                )
+
+                Toggle(
+                    "Exclude Simple Hostnames",
+                    isOn: Binding(
+                        get: { excludeSimpleHostnames },
+                        set: { next in
+                            excludeSimpleHostnames = next
+                            commitGeneralKey(
+                                "exclude-simple-hostnames",
+                                value: next ? "true" : "false"
+                            )
+                        }
+                    )
+                )
+                .velumHelp("Profile key: [General] exclude-simple-hostnames")
+            }
+
+            Section("Telegram MTProto Deep Links") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Fake-TLS Cover Domain")
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                    HStack(spacing: 8) {
+                        TextField(
+                            "",
+                            text: $coverDomain,
+                            prompt: Text("Optional cover domain (e.g. www.apple.com)")
+                        )
+                        .labelsHidden()
+                        .velumRoundedTextField()
+                        .font(.system(size: 12.5, design: .monospaced))
+                        Button("Regenerate Secret") {
+                            Task { await store.regenerateTelegramSecret(coverDomain: coverDomain) }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
                         .disabled(store.isBusy)
                     }
                 }
-            }
-            .formStyle(.grouped)
+                .padding(.vertical, 2)
 
-            HStack {
-                Spacer()
-                Button("Save General Settings") {
-                    Task {
-                        _ = await store.applyMutations([
-                            .setGeneralKey(key: "ipv6", value: ipv6 ? "true" : "false"),
-                            .setGeneralKey(key: "ipv6-vif", value: ipv6Vif ? "true" : "false"),
-                            .setGeneralKey(key: "vif-lockdown", value: vifLockdown ? "true" : "false"),
-                        ])
-                        _ = await store.updateDaemonSettings(
-                            DaemonSettingsPatch(
-                                geoipCustomUrl: geoipCustomUrl,
-                                autoUpdateGeoipWeekly: autoUpdateGeoipWeekly
+                if let tg = store.telegramLinks, !tg.links.isEmpty {
+                    ForEach(tg.links, id: \.self) { link in
+                        HStack(spacing: 8) {
+                            Text(link)
+                                .font(.caption2.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button(copiedLink == link ? "Copied" : "Copy") {
+                                VelumClipboard.copy(link)
+                                copiedLink = link
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+
+                    if let first = tg.links.first,
+                       let qrImage = QRCodeGenerator.generateSwiftUIImage(from: first, scale: 4)
+                    {
+                        HStack {
+                            qrImage
+                                .frame(width: 92, height: 92)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            Text("Scan in Telegram on iOS or macOS to add this local MTProto proxy.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    Text("Configure mtproto-listen and regenerate a secret to generate tg://proxy links.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Tab 3: Virtual Interface
+
+    private var virtualInterfaceTab: some View {
+        Form {
+            Section("IPv6 & Lockdown") {
+                Toggle(
+                    "Enable IPv6 Outbound",
+                    isOn: Binding(
+                        get: { ipv6 },
+                        set: { next in
+                            ipv6 = next
+                            commitGeneralKey("ipv6", value: next ? "true" : "false")
+                        }
+                    )
+                )
+                .velumHelp("Profile key: [General] ipv6")
+
+                Toggle(
+                    "Enable IPv6 Virtual Interface",
+                    isOn: Binding(
+                        get: { ipv6Vif },
+                        set: { next in
+                            ipv6Vif = next
+                            commitGeneralKey("ipv6-vif", value: next ? "true" : "false")
+                        }
+                    )
+                )
+                .velumHelp("Profile key: [General] ipv6-vif")
+
+                Toggle(
+                    "Fail-Closed pf Lockdown",
+                    isOn: Binding(
+                        get: { vifLockdown },
+                        set: { next in
+                            vifLockdown = next
+                            commitGeneralKey("vif-lockdown", value: next ? "true" : "false")
+                        }
+                    )
+                )
+                .velumHelp("Profile key: [General] vif-lockdown")
+            }
+
+            Section("Routing Scope") {
+                Toggle(
+                    "Include All Networks",
+                    isOn: Binding(
+                        get: { includeAllNetworks },
+                        set: { next in
+                            includeAllNetworks = next
+                            commitGeneralKey(
+                                "include-all-networks",
+                                value: next ? "true" : "false"
                             )
-                        )
+                        }
+                    )
+                )
+                .velumHelp("Profile key: [General] include-all-networks")
+
+                Toggle(
+                    "Include Local LAN Subnets",
+                    isOn: Binding(
+                        get: { includeLocalNetworks },
+                        set: { next in
+                            includeLocalNetworks = next
+                            commitGeneralKey(
+                                "include-local-networks",
+                                value: next ? "true" : "false"
+                            )
+                        }
+                    )
+                )
+                .velumHelp("Profile key: [General] include-local-networks")
+
+                stackedInputRow(
+                    "Excluded TUN Routes",
+                    subtitle: "Comma-separated IPv4/IPv6 CIDRs bypassing utun",
+                    prompt: "e.g. 10.8.0.0/16, 172.20.0.0/14",
+                    text: $tunExcludedRoutes,
+                    field: .tunExcludedRoutes,
+                    helpText: "Profile key: [General] tun-excluded-routes"
+                )
+
+                HStack {
+                    Text("Live utun Interface")
+                        .font(.body)
+                    Spacer()
+                    let iface = store.overview?.utunInterface ?? "Inactive"
+                    let mtu = store.overview?.utunMtu.map { "MTU \($0)" } ?? ""
+                    Text(mtu.isEmpty ? iface : "\(iface) \u{00B7} \(mtu)")
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Tab 4: DNS & Policy
+
+    private var dnsAndPolicyTab: some View {
+        Form {
+            Section("DNS Resolvers & Fake-IP") {
+                Picker(
+                    "Bootstrap DNS",
+                    selection: Binding(
+                        get: { dnsMode },
+                        set: { next in
+                            dnsMode = next
+                            if next == .system {
+                                commitGeneralKey("dns-server", value: "system")
+                            } else if !customDnsServer.trimmingCharacters(in: .whitespaces).isEmpty {
+                                commitGeneralKey("dns-server", value: customDnsServer)
+                            }
+                        }
+                    )
+                ) {
+                    ForEach(DnsServerMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(store.isBusy)
+                .pickerStyle(.segmented)
+
+                if dnsMode == .custom {
+                    stackedInputRow(
+                        "Custom System DNS",
+                        subtitle: "Comma-separated plaintext bootstrap DNS IPs",
+                        prompt: "223.5.5.5, 119.29.29.29",
+                        text: $customDnsServer,
+                        field: .customDnsServer,
+                        helpText: "Profile key: [General] dns-server"
+                    )
+                }
+
+                stackedInputRow(
+                    "Encrypted DNS (Tier-1 DoQ)",
+                    subtitle: "Direct DNS-over-QUIC resolvers",
+                    prompt: "quic://223.5.5.5",
+                    text: $encryptedDns,
+                    field: .encryptedDns,
+                    helpText: "Profile key: [General] encrypted-dns-server"
+                )
+
+                stackedInputRow(
+                    "Proxied Rule DNS (Tier-2)",
+                    subtitle: "Remote DoQ resolvers queried through proxy",
+                    prompt: "quic://dns.adguard-dns.com",
+                    text: $ruleDns,
+                    field: .ruleDns,
+                    helpText: "Profile key: [General] rule-dns-server"
+                )
+
+                stackedInputRow(
+                    "Always Real-IP Domains",
+                    subtitle: "Comma-separated domains exempt from Fake-IP",
+                    prompt: "*.srv.nintendo.net, *.stun.playstation.net",
+                    text: $alwaysRealIp,
+                    field: .alwaysRealIp,
+                    helpText: "Profile key: [General] always-real-ip"
+                )
+
+                inlineInputRow(
+                    "Hijack Plaintext DNS",
+                    prompt: "*:53",
+                    text: $hijackDns,
+                    field: .hijackDns,
+                    width: 176,
+                    helpText: "Profile key: [General] hijack-dns"
+                )
+
+                Toggle(
+                    "Read /etc/hosts",
+                    isOn: Binding(
+                        get: { readEtcHosts },
+                        set: { next in
+                            readEtcHosts = next
+                            commitGeneralKey("read-etc-hosts", value: next ? "true" : "false")
+                        }
+                    )
+                )
+                .velumHelp("Profile key: [General] read-etc-hosts")
+
+                Toggle(
+                    "Use Local [Host] Items for Proxies",
+                    isOn: Binding(
+                        get: { useLocalHostItemForProxy },
+                        set: { next in
+                            useLocalHostItemForProxy = next
+                            commitGeneralKey(
+                                "use-local-host-item-for-proxy",
+                                value: next ? "true" : "false"
+                            )
+                        }
+                    )
+                )
+                .velumHelp("Profile key: [General] use-local-host-item-for-proxy")
             }
-            .padding(.horizontal, 20)
+
+            Section("QUIC, UDP & Latency Probing") {
+                Picker(
+                    "QUIC Blocking Policy",
+                    selection: Binding(
+                        get: { blockQuic },
+                        set: { next in
+                            blockQuic = next
+                            commitGeneralKey("block-quic", value: next.surgeValue)
+                        }
+                    )
+                ) {
+                    ForEach(BlockQuicMode.allCases, id: \.self) { mode in
+                        Text(mode.surgeValue).tag(mode)
+                    }
+                }
+                .velumHelp("Profile key: [General] block-quic")
+
+                Picker(
+                    "Unsupported UDP Behaviour",
+                    selection: Binding(
+                        get: { udpUnsupported },
+                        set: { next in
+                            udpUnsupported = next
+                            commitGeneralKey(
+                                "udp-policy-not-supported-behaviour",
+                                value: next.surgeValue
+                            )
+                        }
+                    )
+                ) {
+                    ForEach(UdpUnsupportedBehaviour.allCases, id: \.self) { beh in
+                        Text(beh.surgeValue).tag(beh)
+                    }
+                }
+                .velumHelp("Profile key: [General] udp-policy-not-supported-behaviour")
+
+                stackedInputRow(
+                    "Direct Connectivity Test URL",
+                    subtitle: "HTTP 204 endpoint for direct underlay checks",
+                    prompt: "http://wifi.vivo.com.cn/generate_204",
+                    text: $internetTestUrl,
+                    field: .internetTestUrl,
+                    helpText: "Profile key: [General] internet-test-url"
+                )
+
+                stackedInputRow(
+                    "Proxy Benchmark Test URL",
+                    subtitle: "HTTP 204 endpoint for proxy latency probes",
+                    prompt: "http://cp.cloudflare.com/generate_204",
+                    text: $proxyTestUrl,
+                    field: .proxyTestUrl,
+                    helpText: "Profile key: [General] proxy-test-url"
+                )
+
+                stackedInputRow(
+                    "UDP Relay Test Target",
+                    subtitle: "domain@dns_ip:port probed over UDP relay",
+                    prompt: "google.com@1.1.1.1:53",
+                    text: $proxyTestUdp,
+                    field: .proxyTestUdp,
+                    helpText: "Profile key: [General] proxy-test-udp"
+                )
+
+                inlineInputRow(
+                    "Test Timeout (Seconds)",
+                    prompt: "5",
+                    text: $testTimeoutSecs,
+                    field: .testTimeout,
+                    width: 88,
+                    digitsOnly: true,
+                    helpText: "Profile key: [General] test-timeout"
+                )
+            }
+
+            Section("Logging") {
+                Picker(
+                    "Profile Log Level",
+                    selection: Binding(
+                        get: { profileLogLevel },
+                        set: { next in
+                            profileLogLevel = next
+                            if next == .defaultLevel {
+                                commitRemoveGeneralKey("loglevel")
+                            } else {
+                                commitGeneralKey("loglevel", value: next.rawValue)
+                            }
+                        }
+                    )
+                ) {
+                    ForEach(ProfileLogLevelChoice.allCases) { item in
+                        Text(item.displayLabel).tag(item)
+                    }
+                }
+                .velumHelp("Profile key: [General] loglevel")
+
+                Picker(
+                    "Machine-local Log Override",
+                    selection: Binding(
+                        get: { logLevelChoice },
+                        set: { next in
+                            logLevelChoice = next
+                            let patch = next == .followProfile
+                                ? DaemonSettingsPatch(clearLogLevelOverride: true)
+                                : DaemonSettingsPatch(logLevelOverride: next.asLogLevel)
+                            applyDaemonPatch(patch)
+                        }
+                    )
+                ) {
+                    ForEach(LogLevelChoice.allCases) { item in
+                        Text(item.displayLabel).tag(item)
+                    }
+                }
+            }
         }
-        .onAppear {
-            syncLaunchAtLoginStatus()
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Tab 5: Appearance
+
+    private var appearanceTab: some View {
+        let goodMs = preferences.proxyGoodRttMs
+        let warnMs = preferences.proxyWarnRttMs
+
+        return Form {
+            Section("Theme & Menu Bar") {
+                Picker("Appearance", selection: $preferences.themeMode) {
+                    ForEach(VelumThemeMode.allCases) { theme in
+                        Text(theme.displayLabel).tag(theme)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Toggle(
+                    "Show live transfer rate in menu bar",
+                    isOn: $preferences.showSpeedInMenuBar
+                )
+                Toggle(
+                    "Show outbound mode badge (R / G / D) in menu bar",
+                    isOn: $preferences.showOutboundModeInMenuBar
+                )
+                Toggle(
+                    "Show connectivity quality in menu bar menu",
+                    isOn: $preferences.showConnectivityQualityInMenu
+                )
+                Toggle(
+                    "Show modules menu in menu bar",
+                    isOn: $preferences.showModulesMenuInMenuBar
+                )
+                Toggle(
+                    "Dim menu bar icon when proxy is inactive",
+                    isOn: $preferences.grayOutWhenInactive
+                )
+            }
+
+            Section("Window & Dock") {
+                Picker("Show Dock Icon", selection: $preferences.dockIconPolicy) {
+                    ForEach(VelumDockIconPolicy.allCases) { policy in
+                        Text(policy.displayLabel).tag(policy)
+                    }
+                }
+                Toggle(
+                    "Show main window on launch",
+                    isOn: $preferences.showMainWindowOnLaunch
+                )
+            }
+
+            Section("Latency Color Thresholds") {
+                HStack(spacing: 10) {
+                    VelumLatencyPillView(
+                        state: .measured(ms: max(goodMs - 10, 10), tier: .good)
+                    )
+                    Text("Good (< \(goodMs) ms)")
+                    Spacer()
+                    #if !os(tvOS)
+                    Stepper(
+                        "\(goodMs) ms",
+                        value: Binding(
+                            get: { Int(preferences.proxyGoodRttMs) },
+                            set: { preferences.proxyGoodRttMs = UInt64(max($0, 50)) }
+                        ),
+                        in: 50...1500,
+                        step: 25
+                    )
+                    .font(.callout.monospacedDigit())
+                    #else
+                    Text("\(goodMs) ms").font(.callout.monospacedDigit())
+                    #endif
+                }
+
+                HStack(spacing: 10) {
+                    VelumLatencyPillView(
+                        state: .measured(ms: goodMs + 25, tier: .warn)
+                    )
+                    Text("Warn (< \(warnMs) ms)")
+                    Spacer()
+                    #if !os(tvOS)
+                    Stepper(
+                        "\(warnMs) ms",
+                        value: Binding(
+                            get: { Int(preferences.proxyWarnRttMs) },
+                            set: { preferences.proxyWarnRttMs = UInt64(max($0, 100)) }
+                        ),
+                        in: Int(max(goodMs + 50, 100))...5000,
+                        step: 50
+                    )
+                    .font(.callout.monospacedDigit())
+                    #else
+                    Text("\(warnMs) ms").font(.callout.monospacedDigit())
+                    #endif
+                }
+
+                HStack(spacing: 10) {
+                    VelumLatencyPillView(
+                        state: .measured(ms: warnMs + 100, tier: .critical)
+                    )
+                    Text("Critical (>= \(warnMs) ms or Failed)")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reset (200 / 500 ms)") {
+                        preferences.resetLatencyThresholdsToDefaults()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Instant Auto-Apply Helpers
+
+    private func commitGeneralKey(_ key: String, value: String) {
+        guard !isHydrating && hydrated else { return }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if lastCommittedValues[key] == trimmed { return }
+        let mutation: ConfigMutation = trimmed.isEmpty
+            ? .removeGeneralKey(key: key)
+            : .setGeneralKey(key: key, value: trimmed)
+        Task {
+            if await store.applyMutations([mutation]) {
+                lastCommittedValues[key] = trimmed
+                flashSaved("Saved")
+            }
+        }
+    }
+
+    private func commitRemoveGeneralKey(_ key: String) {
+        guard !isHydrating && hydrated else { return }
+        Task {
+            if await store.applyMutations([.removeGeneralKey(key: key)]) {
+                lastCommittedValues[key] = ""
+                flashSaved("Saved")
+            }
+        }
+    }
+
+    private func applyDaemonPatch(_ patch: DaemonSettingsPatch, committedKey: (String, String)? = nil) {
+        guard !isHydrating && hydrated else { return }
+        Task {
+            if await store.updateDaemonSettings(patch) {
+                if let (k, v) = committedKey {
+                    lastCommittedValues[k] = v
+                }
+                flashSaved("Saved")
+            }
+        }
+    }
+
+    private func commitField(_ field: FocusedTextField) {
+        guard !isHydrating && hydrated else { return }
+        switch field {
+        case .profileGeoipUrl:
+            commitGeneralKey("geoip-maxmind-url", value: profileGeoipUrl)
+        case .geoipCustomUrl:
+            let trimmed = geoipCustomUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            if lastCommittedValues["__geoip_custom"] == trimmed { return }
+            applyDaemonPatch(
+                DaemonSettingsPatch(geoipCustomUrl: trimmed),
+                committedKey: ("__geoip_custom", trimmed)
+            )
+        case .httpListen:
+            commitGeneralKey("http-listen", value: httpListen)
+        case .socks5Listen:
+            commitGeneralKey("socks5-listen", value: socks5Listen)
+        case .mtprotoListen:
+            commitGeneralKey("mtproto-listen", value: mtprotoListen)
+        case .skipProxy:
+            commitGeneralKey("skip-proxy", value: skipProxy)
+        case .tunExcludedRoutes:
+            commitGeneralKey("tun-excluded-routes", value: tunExcludedRoutes)
+        case .customDnsServer:
+            if dnsMode == .custom {
+                commitGeneralKey("dns-server", value: customDnsServer)
+            }
+        case .encryptedDns:
+            commitGeneralKey("encrypted-dns-server", value: encryptedDns)
+        case .ruleDns:
+            commitGeneralKey("rule-dns-server", value: ruleDns)
+        case .alwaysRealIp:
+            commitGeneralKey("always-real-ip", value: alwaysRealIp)
+        case .hijackDns:
+            commitGeneralKey("hijack-dns", value: hijackDns)
+        case .internetTestUrl:
+            commitGeneralKey("internet-test-url", value: internetTestUrl)
+        case .proxyTestUrl:
+            commitGeneralKey("proxy-test-url", value: proxyTestUrl)
+        case .proxyTestUdp:
+            commitGeneralKey("proxy-test-udp", value: proxyTestUdp)
+        case .testTimeout:
+            let trimmed = testTimeoutSecs.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let secs = UInt64(trimmed), secs > 0 {
+                commitGeneralKey("test-timeout", value: String(secs))
+            }
+        }
+    }
+
+    private func flashSaved(_ message: String) {
+        saveIndicatorMessage = message
+        Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            if saveIndicatorMessage == message {
+                saveIndicatorMessage = nil
+            }
         }
     }
 
@@ -296,450 +1176,187 @@ public struct SettingsDashboardView: View {
                 dateStyle: .medium,
                 timeStyle: .short
             )
-            return "\(installedText) · Updated \(formatted)"
+            return "\(installedText) \u{00B7} Updated \(formatted)"
         }
         return installedText
     }
 
-    // MARK: - Tab 2: Access & Ports
-
-    private var accessPortsTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Form {
-                Section("Local Inbound Listeners") {
-                    Toggle("Allow LAN Proxy Access", isOn: $allowWifiAccess)
-                    TextField("HTTP Listen (http-listen)", text: $httpListen)
-                        .font(.body.monospaced())
-                    TextField("SOCKS5 Listen (socks5-listen)", text: $socks5Listen)
-                        .font(.body.monospaced())
-                    TextField("MTProto Listen (mtproto-listen)", text: $mtprotoListen)
-                        .font(.body.monospaced())
-                }
-            }
-            .formStyle(.grouped)
-
-            HStack {
-                Spacer()
-                Button("Save Access & Ports") {
-                    func optionalKey(_ key: String, _ raw: String) -> ConfigMutation {
-                        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                        return trimmed.isEmpty
-                            ? .removeGeneralKey(key: key)
-                            : .setGeneralKey(key: key, value: trimmed)
-                    }
-                    Task {
-                        _ = await store.applyMutations([
-                            .setGeneralKey(
-                                key: "allow-wifi-access",
-                                value: allowWifiAccess ? "true" : "false"
-                            ),
-                            optionalKey("http-listen", httpListen),
-                            optionalKey("socks5-listen", socks5Listen),
-                            optionalKey("mtproto-listen", mtprotoListen),
-                        ])
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(store.isBusy)
-            }
-            .padding(.horizontal, 20)
-        }
-    }
-
-    // MARK: - Tab 3: Appearance & Latency Thresholds
-
-    private var appearanceTab: some View {
-        let goodMs = preferences.proxyGoodRttMs
-        let warnMs = preferences.proxyWarnRttMs
-
-        return Form {
-            Section("Color Theme") {
-                Picker("Theme", selection: $preferences.themeMode) {
-                    ForEach(VelumThemeMode.allCases) { mode in
-                        Text(mode.displayLabel).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
-
-            Section("Menu Bar Icon") {
-                Picker("Display Mode", selection: $preferences.menuBarDisplayMode) {
-                    ForEach(VelumMenuBarDisplayMode.allCases) { mode in
-                        Text(mode.displayLabel).tag(mode)
-                    }
-                }
-                Toggle(
-                    "Display current outbound mode",
-                    isOn: $preferences.showOutboundModeInMenuBar
-                )
-                Toggle(
-                    "Gray out when inactive",
-                    isOn: $preferences.grayOutWhenInactive
-                )
-                Toggle(
-                    "Show connectivity quality in menu",
-                    isOn: $preferences.showConnectivityQualityInMenu
-                )
-                Toggle(
-                    "Show modules menu in menu bar",
-                    isOn: $preferences.showModulesMenuInMenuBar
-                )
-            }
-
-            Section("Window & Dock") {
-                Picker("Show Dock Icon", selection: $preferences.dockIconPolicy) {
-                    ForEach(VelumDockIconPolicy.allCases) { policy in
-                        Text(policy.displayLabel).tag(policy)
-                    }
-                }
-                Toggle(
-                    "Show main window on launch",
-                    isOn: $preferences.showMainWindowOnLaunch
-                )
-            }
-
-            Section("Latency Color Thresholds") {
-                HStack(spacing: 10) {
-                    VelumLatencyPillView(
-                        state: .measured(ms: max(goodMs - 10, 10), tier: .good)
-                    )
-                    Text("Good (< \(goodMs) ms)")
-                        .font(.subheadline)
-                    Spacer()
-                    #if !os(tvOS)
-                    Stepper(
-                        "\(goodMs) ms",
-                        value: Binding(
-                            get: { Int(preferences.proxyGoodRttMs) },
-                            set: { preferences.proxyGoodRttMs = UInt64(max($0, 50)) }
-                        ),
-                        in: 50...1500,
-                        step: 25
-                    )
-                    .font(.caption.monospacedDigit())
-                    #else
-                    HStack(spacing: 6) {
-                        Button("-") { preferences.proxyGoodRttMs = max(preferences.proxyGoodRttMs - 25, 50) }
-                        Text("\(goodMs) ms").font(.caption.monospacedDigit())
-                        Button("+") { preferences.proxyGoodRttMs = min(preferences.proxyGoodRttMs + 25, 1500) }
-                    }
-                    #endif
-                }
-
-                HStack(spacing: 10) {
-                    VelumLatencyPillView(
-                        state: .measured(ms: goodMs + 25, tier: .warn)
-                    )
-                    Text("Warn (< \(warnMs) ms)")
-                        .font(.subheadline)
-                    Spacer()
-                    #if !os(tvOS)
-                    Stepper(
-                        "\(warnMs) ms",
-                        value: Binding(
-                            get: { Int(preferences.proxyWarnRttMs) },
-                            set: { preferences.proxyWarnRttMs = UInt64(max($0, 100)) }
-                        ),
-                        in: Int(max(goodMs + 50, 100))...5000,
-                        step: 50
-                    )
-                    .font(.caption.monospacedDigit())
-                    #else
-                    HStack(spacing: 6) {
-                        Button("-") { preferences.proxyWarnRttMs = max(preferences.proxyWarnRttMs - 50, goodMs + 50) }
-                        Text("\(warnMs) ms").font(.caption.monospacedDigit())
-                        Button("+") { preferences.proxyWarnRttMs = min(preferences.proxyWarnRttMs + 50, 5000) }
-                    }
-                    #endif
-                }
-
-                HStack(spacing: 10) {
-                    VelumLatencyPillView(
-                        state: .measured(ms: warnMs + 100, tier: .critical)
-                    )
-                    Text("Critical (>= \(warnMs) ms or Failed)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Reset to Defaults (200 / 500 ms)") {
-                        preferences.resetLatencyThresholdsToDefaults()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    // MARK: - Tab 4: Telegram & CLI
-
-    private var telegramCliTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    VelumSectionEyebrow("Telegram MTProto")
-                    Spacer()
-                    if let listen = store.telegramLinks?.listen {
-                        Text(listen)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    TextField("Fake-TLS cover domain (optional)", text: $coverDomain)
-                        .velumRoundedTextField()
-                        .controlSize(.small)
-                        .frame(maxWidth: 280)
-                    Button("Regenerate Secret") {
-                        Task { await store.regenerateTelegramSecret(coverDomain: coverDomain) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if let links = store.telegramLinks?.links, !links.isEmpty {
-                    HStack(alignment: .top, spacing: 16) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(links, id: \.self) { link in
-                                HStack(spacing: 8) {
-                                    Text(link)
-                                        .font(.caption.monospaced())
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                        #if !os(tvOS)
-                                        .textSelection(.enabled)
-                                        #endif
-                                    Spacer()
-                                    Button(copiedLink == link ? "Copied" : "Copy") {
-                                        VelumClipboard.copy(link)
-                                        copiedLink = link
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        #if canImport(CoreImage)
-                        if let first = links.first,
-                           let qr = QRCodeGenerator.generateSwiftUIImage(from: first, scale: 6)
-                        {
-                            qr
-                                .frame(width: 132, height: 132)
-                                .padding(6)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
-                        }
-                        #endif
-                    }
-                } else {
-                    Text("Configure mtproto-listen and regenerate a secret to enable Telegram deep links.")
+    /// Two-line grouped-form row pairing a standard `Font.body` San Francisco title (matching
+    /// adjacent `Toggle` and `Picker` rows) with a full-width rounded monospaced input box below
+    /// for URLs, comma-separated CIDRs, domain lists, and DoQ endpoints (`V011`).
+    private func stackedInputRow(
+        _ title: String,
+        subtitle: String? = nil,
+        prompt: String,
+        text: Binding<String>,
+        field: FocusedTextField,
+        helpText: String? = nil
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 4)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
-            .velumPane()
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    VelumSectionEyebrow("Shell Export Command")
-                    Spacer()
-                    Button(copiedShell ? "Copied" : "Copy Shell Export") {
-                        VelumClipboard.copy(store.shellExportCommand)
-                        copiedShell = true
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
-
-                Text(store.shellExportCommand)
-                    .font(.caption.monospaced())
-                    #if !os(tvOS)
-                    .textSelection(.enabled)
-                    #endif
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .velumWell(padding: 8)
-            }
-            .velumPane()
+            TextField("", text: text, prompt: Text(prompt))
+                .labelsHidden()
+                .velumRoundedTextField()
+                .font(.system(size: 12.5, design: .monospaced))
+                .focused($focusedField, equals: field)
+                .onSubmit { commitField(field) }
+                .frame(maxWidth: .infinity)
         }
-        .padding(16)
+        .padding(.vertical, 3)
+        .velumOptionalHelp(helpText)
     }
 
-    // MARK: - Tab 5: Diagnostics
-
-    private var diagnosticsTab: some View {
-        let stateDir = store.daemonSettings?.stateDir ?? ""
-
-        return VStack(alignment: .leading, spacing: 14) {
-            Form {
-                Section("Engine Memory & Table Footprint") {
-                    if let perf = store.enginePerformance {
-                        footprintRow(
-                            "Physical Footprint",
-                            perf.physFootprintBytes.map(VelumFormatters.bytes) ?? "--"
-                        )
-                        footprintRow(
-                            "Resident RSS",
-                            perf.residentSizeBytes.map(VelumFormatters.bytes) ?? "--"
-                        )
-                        footprintRow(
-                            "Active / Closed Flows",
-                            "\(perf.activeTcpFlows) TCP · \(perf.activeUdpFlows) UDP · \(perf.retainedClosedFlows) closed"
-                        )
-                        footprintRow(
-                            "Fake-IP Pool",
-                            "\(perf.fakeIpAllocated) / \(perf.fakeIpCapacity)"
-                        )
-                        footprintRow("DNS Cache", "\(perf.dnsCacheEntries)")
-                        footprintRow(
-                            "Compiled Rules (+Temp)",
-                            "\(perf.compiledRules) (+\(perf.tempRules) temp)"
-                        )
-                        footprintRow("Avoided Policies", "\(perf.avoidedPolicies)")
-                        footprintRow("Smart Decisions", "\(perf.smartDecisionEntries)")
-                    } else {
-                        Text("Engine footprint metrics unavailable.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    HStack {
-                        Spacer()
-                        Button("Refresh") {
-                            Task { await store.refreshEnginePerformance() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                Section("Daemon Logging (Machine-Local)") {
-                    Picker(
-                        "Log Level",
-                        selection: Binding(
-                            get: { logLevelChoice },
-                            set: { next in
-                                logLevelChoice = next
-                                Task {
-                                    let patch = next == .followProfile
-                                        ? DaemonSettingsPatch(clearLogLevelOverride: true)
-                                        : DaemonSettingsPatch(logLevelOverride: next.asLogLevel)
-                                    _ = await store.updateDaemonSettings(patch)
-                                }
-                            }
-                        )
-                    ) {
-                        ForEach(LogLevelChoice.allCases) { item in
-                            Text(item.displayLabel).tag(item)
-                        }
-                    }
-
-                    HStack(spacing: 10) {
-                        Button("Open Logbook") {
-                            navigation.openLogs()
-                        }
-                        .buttonStyle(.bordered)
-
-                        #if os(macOS)
-                        Button("Reveal State Folder in Finder") {
-                            if !stateDir.isEmpty {
-                                NSWorkspace.shared.open(URL(fileURLWithPath: stateDir))
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(stateDir.isEmpty)
-                        #endif
-                    }
-                }
-
-                Section("Connectivity & Policy") {
-                    TextField("Internet Testing URL", text: $internetTestUrl)
-                        .font(.body.monospaced())
-                    TextField("Proxy Testing URL", text: $proxyTestUrl)
-                        .font(.body.monospaced())
-                    TextField("Testing Timeout (s)", text: $testTimeoutText)
-                        .font(.body.monospacedDigit())
-                    Picker("QUIC Blocking Policy", selection: $blockQuic) {
-                        ForEach(BlockQuicMode.allCases, id: \.self) { mode in
-                            Text(mode.surgeValue).tag(mode)
-                        }
-                    }
-                    Toggle("Exclude Simple Hostnames", isOn: $excludeSimpleHostnames)
-                }
-            }
-            .formStyle(.grouped)
-
-            HStack {
-                Spacer()
-                Button("Save Diagnostics & Policy") {
-                    func optionalKey(_ key: String, _ raw: String) -> ConfigMutation {
-                        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                        return trimmed.isEmpty
-                            ? .removeGeneralKey(key: key)
-                            : .setGeneralKey(key: key, value: trimmed)
-                    }
-                    var mutations: [ConfigMutation] = [
-                        optionalKey("internet-test-url", internetTestUrl),
-                        optionalKey("proxy-test-url", proxyTestUrl),
-                        .setGeneralKey(key: "block-quic", value: blockQuic.surgeValue),
-                        .setGeneralKey(
-                            key: "exclude-simple-hostnames",
-                            value: excludeSimpleHostnames ? "true" : "false"
-                        ),
-                    ]
-                    let timeoutTrim = testTimeoutText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let secs = UInt64(timeoutTrim), secs > 0 {
-                        mutations.append(.setGeneralKey(key: "test-timeout", value: String(secs)))
-                    }
-                    Task { _ = await store.applyMutations(mutations) }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(store.isBusy)
-            }
-            .padding(.horizontal, 20)
+    /// Single-line grouped-form row pairing a standard `Font.body` San Francisco title with a
+    /// fixed-width trailing rounded monospaced input box so applying `.monospaced()` never alters
+    /// the row title font (`V011`).
+    private func inlineInputRow(
+        _ title: String,
+        prompt: String,
+        text: Binding<String>,
+        field: FocusedTextField,
+        width: CGFloat = 196,
+        digitsOnly: Bool = false,
+        helpText: String? = nil
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(title)
+                .font(.body)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 8)
+            TextField("", text: text, prompt: Text(prompt))
+                .labelsHidden()
+                .velumRoundedTextField()
+                .font(
+                    digitsOnly
+                        ? .system(size: 12.5).monospacedDigit()
+                        : .system(size: 12.5, design: .monospaced)
+                )
+                .focused($focusedField, equals: field)
+                .onSubmit { commitField(field) }
+                .frame(width: width)
         }
-        .task {
-            await store.refreshEnginePerformance()
-        }
+        .velumOptionalHelp(helpText)
     }
 
     private func footprintRow(_ label: String, _ value: String) -> some View {
         HStack {
             Text(label)
+                .font(.body)
             Spacer()
             Text(value)
-                .font(.body.monospacedDigit())
+                .font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)
         }
     }
 
     private func hydrate() {
-        if let g = store.compiledProfile?.general, !hydrated {
+        isHydrating = true
+        defer {
+            isHydrating = false
+            hydrated = true
+        }
+        if let g = store.compiledProfile?.general {
             ipv6 = g.ipv6
             ipv6Vif = g.ipv6Vif
             vifLockdown = g.vifLockdown
+            includeAllNetworks = g.includeAllNetworks
+            includeLocalNetworks = g.includeLocalNetworks
+            tunExcludedRoutes = g.tunExcludedRoutes.joined(separator: ", ")
+            profileGeoipUrl = g.geoipMaxmindUrl ?? ""
+
             allowWifiAccess = g.allowWifiAccess
-            blockQuic = g.blockQuic
-            excludeSimpleHostnames = g.excludeSimpleHostnames
             httpListen = g.httpListen ?? ""
             socks5Listen = g.socks5Listen ?? ""
             mtprotoListen = g.mtprotoListen ?? ""
+            mtprotoIpv6 = MtProtoIpv6Choice.fromOptional(g.mtprotoIpv6)
+            skipProxy = g.skipProxy.joined(separator: ", ")
+            excludeSimpleHostnames = g.excludeSimpleHostnames
+
+            let trimmedDns = g.dnsServer.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if trimmedDns.isEmpty
+                || (trimmedDns.count == 1 && trimmedDns[0].lowercased() == "system")
+            {
+                dnsMode = .system
+                customDnsServer = ""
+            } else {
+                dnsMode = .custom
+                customDnsServer = trimmedDns.joined(separator: ", ")
+            }
+            encryptedDns = g.encryptedDnsServer.joined(separator: ", ")
+            ruleDns = g.ruleDnsServer.joined(separator: ", ")
+            alwaysRealIp = g.alwaysRealIp.joined(separator: ", ")
+            hijackDns = g.hijackDns.joined(separator: ", ")
+            readEtcHosts = g.readEtcHosts
+            useLocalHostItemForProxy = g.useLocalHostItemForProxy
+
+            blockQuic = g.blockQuic
+            udpUnsupported = g.udpPolicyNotSupportedBehaviour
             internetTestUrl = g.internetTestUrl ?? ""
             proxyTestUrl = g.proxyTestUrl ?? ""
-            testTimeoutText = String(g.testTimeoutSecs)
-            utunMtuText = store.overview?.utunMtu.map(String.init) ?? ""
-            hydrated = true
+            proxyTestUdp = g.proxyTestUdp ?? ""
+            testTimeoutSecs = String(g.testTimeoutSecs)
+            profileLogLevel = ProfileLogLevelChoice.fromRaw(g.loglevel)
+
+            lastCommittedValues = [
+                "geoip-maxmind-url": profileGeoipUrl,
+                "http-listen": httpListen,
+                "socks5-listen": socks5Listen,
+                "mtproto-listen": mtprotoListen,
+                "skip-proxy": skipProxy,
+                "tun-excluded-routes": tunExcludedRoutes,
+                "dns-server": dnsMode == .system ? "system" : customDnsServer,
+                "encrypted-dns-server": encryptedDns,
+                "rule-dns-server": ruleDns,
+                "always-real-ip": alwaysRealIp,
+                "hijack-dns": hijackDns,
+                "internet-test-url": internetTestUrl,
+                "proxy-test-url": proxyTestUrl,
+                "proxy-test-udp": proxyTestUdp,
+                "test-timeout": testTimeoutSecs,
+            ]
         }
         if let settings = store.daemonSettings {
+            autoReloadProfile = settings.autoReloadProfile
             geoipCustomUrl = settings.geoipCustomUrl ?? ""
             autoUpdateGeoipWeekly = settings.autoUpdateGeoipWeekly
             logLevelChoice = LogLevelChoice.fromOverride(settings.logLevelOverride)
+            lastCommittedValues["__geoip_custom"] = geoipCustomUrl
         }
-        if coverDomain.isEmpty, let existing = store.telegramLinks?.coverDomain {
-            coverDomain = existing
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func velumHelp(_ text: String) -> some View {
+        #if !os(tvOS)
+        self.help(text)
+        #else
+        self
+        #endif
+    }
+
+    @ViewBuilder
+    func velumOptionalHelp(_ text: String?) -> some View {
+        #if !os(tvOS)
+        if let text, !text.isEmpty {
+            self.help(text)
+        } else {
+            self
         }
+        #else
+        self
+        #endif
     }
 }
 #endif

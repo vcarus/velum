@@ -18,14 +18,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use velum_config_surge::{
     BuiltInPolicy, MtProtoSecret, ProfileDocument, ProfileWarning, ProxyConfig, ProxyGroupConfig,
     ProxyGroupKind, SgModuleInput, SurgeImportOptions, VelumProfile, WarningCode,
-    expand_inline_group_members, expand_surge_includes,
-    import_surge_profile_with_raw_toml_and_options, parse_sgmodule_meta, proxy_underlying_name,
-    tg_proxy_links,
+    expand_inline_group_members, expand_surge_includes, extract_include_targets,
+    import_surge_detached_bundle, import_surge_profile_with_raw_toml_and_options,
+    parse_sgmodule_meta, proxy_underlying_name, tg_proxy_links,
 };
 use velum_control::{
     ConfigMutation, ConnectionFilter, ControlClient, ControlRequest, ControlResponse,
     DEFAULT_CONTROL_SOCKET, DaemonSettingsPatch, DoctorCheck, DoctorCheckStatus,
-    DoctorOverallStatus, DoctorReport, LogLevel, OutboundMode, ProfileView,
+    DoctorOverallStatus, DoctorReport, LogLevel, OutboundMode, ProfileView, TrafficStatPeriod,
 };
 use velum_core_types::TransportProtocol;
 use velum_platform_apple::{
@@ -234,6 +234,12 @@ enum ProfileCommand {
         /// Profile name to remove.
         name: String,
     },
+    /// Physically strip incompatible Surge directives from a stored profile and referenced `.dconf`
+    /// fragments (`V011`).
+    Clean {
+        /// Optional profile name (defaults to the currently active profile when omitted).
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -401,10 +407,27 @@ enum PcapCommand {
     Status,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TrafficStatsAction {
+    /// Show statistics for today (local calendar day).
+    Today,
+    /// Show statistics for the current local calendar month.
+    ThisMonth,
+    /// Show statistics for the previous local calendar month.
+    LastMonth,
+    /// Reset all accumulated traffic statistics immediately.
+    Reset,
+}
+
 #[derive(Debug, Subcommand)]
 enum ModuleCommand {
     /// List all installed runtime `.sgmodule` overlays and their apply status.
     List,
+    /// Print the raw `.sgmodule` source text of an installed runtime module (`V011`).
+    Show {
+        /// Module identifier reported by `velumctl module list`.
+        id: String,
+    },
     /// Install or update a runtime `.sgmodule` overlay from a local file path or HTTPS URL.
     Add {
         /// Local `.sgmodule` file path or remote `https://` URL.
@@ -430,6 +453,17 @@ enum ModuleCommand {
     Remove {
         /// Module identifier reported by `velumctl module list`.
         id: String,
+    },
+    /// Set or clear `{{{arg}}}` argument overrides for an installed `.sgmodule` overlay (`V010`).
+    Args {
+        /// Module identifier reported by `velumctl module list`.
+        id: String,
+        /// Replacement `KEY=VALUE` argument overrides.
+        #[arg(value_name = "KEY=VALUE")]
+        pairs: Vec<String>,
+        /// Clear all argument overrides back to module `#!arguments` defaults.
+        #[arg(long)]
+        clear: bool,
     },
 }
 
@@ -469,6 +503,10 @@ enum Command {
         /// separate runtime overlay files under `<out-dir>/modules/`.
         #[arg(long = "bake-modules")]
         bake_modules: bool,
+        /// Keep `#!include` detached `.dconf` fragments separate instead of flattening them into
+        /// the master `.conf` (`V011`).
+        #[arg(long = "keep-detached")]
+        keep_detached: bool,
         /// Write converted profile atomically to this output file instead of stdout.
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
@@ -699,6 +737,14 @@ enum Command {
     /// Show daemon physical memory footprint (`phys_footprint`, RSS) and internal table counts.
     #[command(name = "performance")]
     Performance,
+    /// Query or reset persistent Surge-style traffic statistics (`today`, `this-month`,
+    /// `last-month`, or `reset`, `V010`).
+    #[command(name = "traffic-stats")]
+    TrafficStats {
+        /// Reporting window or `reset` action (defaults to `today`).
+        #[arg(value_enum, default_value_t = TrafficStatsAction::Today)]
+        action: TrafficStatsAction,
+    },
 }
 
 #[tokio::main]
@@ -738,6 +784,7 @@ async fn run(cli: Cli) -> Result<()> {
             surge_cli,
             state_dir,
             bake_modules,
+            keep_detached,
             out,
             via_daemon,
         } => {
@@ -749,6 +796,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &surge_cli,
                 state_dir.as_deref(),
                 bake_modules,
+                keep_detached,
                 out.as_deref(),
                 via_daemon.as_deref(),
                 &socket,
@@ -998,6 +1046,22 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Performance => {
             let resp = rpc_call(&socket, ControlRequest::GetEnginePerformance).await?;
+            print_response(&resp, json)
+        }
+        Command::TrafficStats { action } => {
+            let req = match action {
+                TrafficStatsAction::Today => ControlRequest::GetTrafficStats {
+                    period: TrafficStatPeriod::Today,
+                },
+                TrafficStatsAction::ThisMonth => ControlRequest::GetTrafficStats {
+                    period: TrafficStatPeriod::ThisMonth,
+                },
+                TrafficStatsAction::LastMonth => ControlRequest::GetTrafficStats {
+                    period: TrafficStatPeriod::LastMonth,
+                },
+                TrafficStatsAction::Reset => ControlRequest::ResetTrafficStats,
+            };
+            let resp = rpc_call(&socket, req).await?;
             print_response(&resp, json)
         }
         Command::HttpProbe {
@@ -1257,6 +1321,7 @@ async fn cmd_import_surge(
     surge_cli: &Path,
     state_dir_opt: Option<&Path>,
     bake_modules: bool,
+    keep_detached: bool,
     out_path: Option<&Path>,
     via_daemon: Option<&str>,
     socket: &Path,
@@ -1269,12 +1334,40 @@ async fn cmd_import_surge(
         )
     })?;
     let base_dir = surge_conf_path.parent().unwrap_or_else(|| Path::new("."));
-    let surge_conf = expand_surge_includes(&raw_surge_conf, base_dir).map_err(|err| {
-        anyhow!(
-            "failed to expand #!include directives in '{}': {err}",
-            surge_conf_path.display()
-        )
-    })?;
+    let mut detached_files: BTreeMap<String, String> = BTreeMap::new();
+    let surge_conf = if keep_detached {
+        for (_sec, rel_name) in extract_include_targets(&raw_surge_conf) {
+            if detached_files.contains_key(&rel_name) {
+                continue;
+            }
+            let rel_path = Path::new(&rel_name);
+            if rel_path.is_absolute()
+                || rel_name.contains("..")
+                || rel_name.contains('/')
+                || rel_name.contains('\\')
+            {
+                bail!(
+                    "detached #!include target '{rel_name}' must be a sibling filename when using --keep-detached"
+                );
+            }
+            let full_path = base_dir.join(rel_path);
+            let content = std::fs::read_to_string(&full_path).with_context(|| {
+                format!(
+                    "failed to read detached #!include file '{}'",
+                    full_path.display()
+                )
+            })?;
+            detached_files.insert(rel_name, content);
+        }
+        raw_surge_conf
+    } else {
+        expand_surge_includes(&raw_surge_conf, base_dir).map_err(|err| {
+            anyhow!(
+                "failed to expand #!include directives in '{}': {err}",
+                surge_conf_path.display()
+            )
+        })?
+    };
     let mut toml_map = BTreeMap::new();
     for spec in bauta_tomls {
         let Some((config_key, local_file)) = spec.split_once('=') else {
@@ -1306,7 +1399,7 @@ async fn cmd_import_surge(
     }
 
     if let Some(profile_name) = via_daemon {
-        if bake_modules && !module_sources.is_empty() {
+        if bake_modules && !module_sources.is_empty() && !keep_detached {
             let options = SurgeImportOptions { module_sources };
             let (doc, _report) =
                 import_surge_profile_with_raw_toml_and_options(&surge_conf, &toml_map, &options)
@@ -1317,6 +1410,7 @@ async fn cmd_import_surge(
                     profile_name: profile_name.to_owned(),
                     surge_conf: doc.to_string(),
                     bauta_tomls: BTreeMap::new(),
+                    detached_files: BTreeMap::new(),
                 },
             )
             .await?;
@@ -1329,6 +1423,7 @@ async fn cmd_import_surge(
                 profile_name: profile_name.to_owned(),
                 surge_conf,
                 bauta_tomls: toml_map,
+                detached_files,
             },
         )
         .await?;
@@ -1367,9 +1462,15 @@ async fn cmd_import_surge(
         SurgeImportOptions::default()
     };
 
-    let (doc, report) =
-        import_surge_profile_with_raw_toml_and_options(&surge_conf, &toml_map, &import_options)
-            .map_err(|err| anyhow!("Surge import failed: {err}"))?;
+    let (doc, converted_detached, report) = if keep_detached {
+        import_surge_detached_bundle(&surge_conf, &detached_files, &toml_map)
+            .map_err(|err| anyhow!("Surge detached bundle import failed: {err}"))?
+    } else {
+        let (doc, report) =
+            import_surge_profile_with_raw_toml_and_options(&surge_conf, &toml_map, &import_options)
+                .map_err(|err| anyhow!("Surge import failed: {err}"))?;
+        (doc, BTreeMap::new(), report)
+    };
     let converted_conf = doc.to_string();
 
     let mut installed_modules: Vec<String> = Vec::new();
@@ -1380,6 +1481,9 @@ async fn cmd_import_surge(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        for (filename, content) in &converted_detached {
+            atomic_write_file(&out_profile_dir.join(filename), content.as_bytes())?;
+        }
         let state_dir = state_dir_opt
             .map(Path::to_path_buf)
             .unwrap_or_else(|| out_profile_dir.join(".velum-state"));
@@ -1532,6 +1636,10 @@ async fn cmd_profile(action: ProfileCommand, socket: &Path, json: bool) -> Resul
             let resp = rpc_call(socket, ControlRequest::DeleteProfile { name }).await?;
             print_response(&resp, json)
         }
+        ProfileCommand::Clean { name } => {
+            let resp = rpc_call(socket, ControlRequest::SanitizeProfile { name }).await?;
+            print_response(&resp, json)
+        }
     }
 }
 
@@ -1619,6 +1727,10 @@ async fn cmd_module(action: ModuleCommand, socket: &Path, json: bool) -> Result<
             let resp = rpc_call(socket, ControlRequest::ListModules).await?;
             print_response(&resp, json)
         }
+        ModuleCommand::Show { id } => {
+            let resp = rpc_call(socket, ControlRequest::GetModuleContent { id }).await?;
+            print_response(&resp, json)
+        }
         ModuleCommand::Add {
             source,
             id,
@@ -1675,6 +1787,29 @@ async fn cmd_module(action: ModuleCommand, socket: &Path, json: bool) -> Result<
         }
         ModuleCommand::Remove { id } => {
             let resp = rpc_call(socket, ControlRequest::RemoveModule { id }).await?;
+            print_response(&resp, json)
+        }
+        ModuleCommand::Args { id, pairs, clear } => {
+            let mut arguments = BTreeMap::new();
+            if !clear {
+                if pairs.is_empty() {
+                    bail!(
+                        "provide at least one KEY=VALUE argument override or pass --clear to reset"
+                    );
+                }
+                for pair in pairs {
+                    let Some((k, v)) = pair.split_once('=') else {
+                        bail!("invalid argument '{pair}': expected KEY=VALUE");
+                    };
+                    let key = k.trim();
+                    if key.is_empty() {
+                        bail!("invalid argument '{pair}': key must not be empty");
+                    }
+                    arguments.insert(key.to_owned(), v.trim().to_owned());
+                }
+            }
+            let resp =
+                rpc_call(socket, ControlRequest::SetModuleArguments { id, arguments }).await?;
             print_response(&resp, json)
         }
     }
@@ -1765,9 +1900,11 @@ async fn cmd_config(action: ConfigCommand, socket: &Path, json: bool) -> Result<
                     ConfigMutation::UpsertProxy { name, spec_rhs }
                 }
                 ConfigCommand::RemoveProxy { name } => ConfigMutation::RemoveProxy { name },
-                ConfigCommand::UpsertGroup { name, spec_rhs } => {
-                    ConfigMutation::UpsertProxyGroup { name, spec_rhs }
-                }
+                ConfigCommand::UpsertGroup { name, spec_rhs } => ConfigMutation::UpsertProxyGroup {
+                    name,
+                    spec_rhs,
+                    preserve_policy_paths: false,
+                },
                 ConfigCommand::RemoveGroup { name } => ConfigMutation::RemoveProxyGroup { name },
                 ConfigCommand::AddRule { rule_line, index } => {
                     ConfigMutation::InsertRule { index, rule_line }
@@ -2945,6 +3082,35 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
                 report.converted_proxies.len()
             );
         }
+        ControlResponse::ProfileSanitized {
+            profile_name,
+            summary,
+        } => {
+            println!(
+                "cleaned profile '{profile_name}': removed {} sections, {} general keys, {} proxies, {} groups, {} rules; pruned {} dead group members",
+                summary.removed_sections.len(),
+                summary.removed_general_keys.len(),
+                summary.removed_proxies.len(),
+                summary.removed_groups.len(),
+                summary.removed_rules,
+                summary.pruned_group_members,
+            );
+        }
+        ControlResponse::DetachedConfigs(items) => {
+            if items.is_empty() {
+                println!("no detached .dconf files found");
+            } else {
+                for item in items {
+                    let marker = if item.referenced_by_active {
+                        "referenced"
+                    } else {
+                        "unreferenced"
+                    };
+                    println!("{:<32} {:>8} B  [{marker}]", item.filename, item.size_bytes);
+                }
+            }
+        }
+        ControlResponse::DetachedConfig { content, .. } => print!("{content}"),
         ControlResponse::ExternalResources(list) => {
             for r in list {
                 println!(
@@ -2971,6 +3137,12 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
                 "installed module '{}' ({}, enabled={}, applied={})",
                 module.id, module.name, module.enabled, module.applied
             );
+        }
+        ControlResponse::ModuleContent { content, .. } => {
+            print!("{content}");
+            if !content.ends_with('\n') {
+                println!();
+            }
         }
         ControlResponse::TempRules { rules } => {
             if rules.is_empty() {
@@ -3206,6 +3378,74 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
                 perf.smart_decision_entries,
                 perf.retained_logs,
             );
+        }
+        ControlResponse::TrafficStats(report) => {
+            let active = match report.period {
+                TrafficStatPeriod::Today => &report.today_summary,
+                TrafficStatPeriod::ThisMonth => &report.this_month_summary,
+                TrafficStatPeriod::LastMonth => &report.last_month_summary,
+            };
+            println!(
+                "traffic-stats ({:?}, {}): direct_tx={} direct_rx={} proxy_tx={} proxy_rx={} requests={}",
+                report.period,
+                active.label,
+                active.direct_tx,
+                active.direct_rx,
+                active.proxy_tx,
+                active.proxy_rx,
+                active.requests,
+            );
+            println!(
+                "  summaries: today={} (total={}) this_month={} (total={}) last_month={} (total={})",
+                report.today_summary.label,
+                report
+                    .today_summary
+                    .direct_tx
+                    .saturating_add(report.today_summary.direct_rx)
+                    .saturating_add(report.today_summary.proxy_tx)
+                    .saturating_add(report.today_summary.proxy_rx),
+                report.this_month_summary.label,
+                report
+                    .this_month_summary
+                    .direct_tx
+                    .saturating_add(report.this_month_summary.direct_rx)
+                    .saturating_add(report.this_month_summary.proxy_tx)
+                    .saturating_add(report.this_month_summary.proxy_rx),
+                report.last_month_summary.label,
+                report
+                    .last_month_summary
+                    .direct_tx
+                    .saturating_add(report.last_month_summary.direct_rx)
+                    .saturating_add(report.last_month_summary.proxy_tx)
+                    .saturating_add(report.last_month_summary.proxy_rx),
+            );
+            if !report.by_policy.is_empty() {
+                println!("  top policies:");
+                for row in report.by_policy.iter().take(10) {
+                    println!(
+                        "    {:<24} tx={} rx={} reqs={}",
+                        row.name, row.tx_bytes, row.rx_bytes, row.requests
+                    );
+                }
+            }
+            if !report.by_process.is_empty() {
+                println!("  top processes:");
+                for row in report.by_process.iter().take(10) {
+                    println!(
+                        "    {:<24} tx={} rx={} reqs={}",
+                        row.name, row.tx_bytes, row.rx_bytes, row.requests
+                    );
+                }
+            }
+            if !report.by_host.is_empty() {
+                println!("  top hosts:");
+                for row in report.by_host.iter().take(10) {
+                    println!(
+                        "    {:<32} tx={} rx={} reqs={}",
+                        row.name, row.tx_bytes, row.rx_bytes, row.requests
+                    );
+                }
+            }
         }
         ControlResponse::Error { code, message } => {
             bail!("daemon error ({code:?}): {message}")
@@ -3591,5 +3831,72 @@ app.local = 127.0.0.1
 
         let perf = Cli::try_parse_from(["velumctl", "performance"]).expect("parse performance");
         assert!(matches!(perf.command, Command::Performance));
+
+        let stats_default =
+            Cli::try_parse_from(["velumctl", "traffic-stats"]).expect("parse traffic-stats");
+        assert!(matches!(
+            stats_default.command,
+            Command::TrafficStats {
+                action: TrafficStatsAction::Today
+            }
+        ));
+        let stats_reset = Cli::try_parse_from(["velumctl", "traffic-stats", "reset"])
+            .expect("parse traffic-stats reset");
+        assert!(matches!(
+            stats_reset.command,
+            Command::TrafficStats {
+                action: TrafficStatsAction::Reset
+            }
+        ));
+        let mod_args = Cli::try_parse_from([
+            "velumctl",
+            "module",
+            "args",
+            "dns-boost",
+            "DNS=223.5.5.5",
+            "MODE=fast",
+        ])
+        .expect("parse module args");
+        assert!(matches!(
+            mod_args.command,
+            Command::Module {
+                action: ModuleCommand::Args {
+                    ref id,
+                    ref pairs,
+                    clear: false,
+                }
+            } if id == "dns-boost" && pairs.len() == 2
+        ));
+
+        let clean_default =
+            Cli::try_parse_from(["velumctl", "profile", "clean"]).expect("parse profile clean");
+        assert!(matches!(
+            clean_default.command,
+            Command::Profile {
+                action: ProfileCommand::Clean { name: None }
+            }
+        ));
+        let clean_named = Cli::try_parse_from(["velumctl", "profile", "clean", "work"])
+            .expect("parse profile clean named");
+        assert!(matches!(
+            clean_named.command,
+            Command::Profile {
+                action: ProfileCommand::Clean { name: Some(ref n) }
+            } if n == "work"
+        ));
+        let keep_detached = Cli::try_parse_from([
+            "velumctl",
+            "import-surge",
+            "/tmp/surge.conf",
+            "--keep-detached",
+        ])
+        .expect("parse import-surge --keep-detached");
+        assert!(matches!(
+            keep_detached.command,
+            Command::ImportSurge {
+                keep_detached: true,
+                ..
+            }
+        ));
     }
 }

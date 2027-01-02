@@ -120,7 +120,7 @@ pub fn parse_sgmodule_meta(src: &str) -> SgModuleMeta {
         }
         match key.as_str() {
             "name" => meta.name = Some(val.to_owned()),
-            "desc" | "description" => meta.description = Some(val.to_owned()),
+            "desc" | "description" => meta.description = Some(unescape_sgmodule_desc(val)),
             "system" => meta.system = Some(val.to_owned()),
             "category" => meta.category = Some(val.to_owned()),
             "arguments" => {
@@ -130,6 +130,35 @@ pub fn parse_sgmodule_meta(src: &str) -> SgModuleMeta {
         }
     }
     meta
+}
+
+/// Unescapes Surge `.sgmodule` `#!desc` inline escape sequences (`\n`, `\t`, `\\`) so multi-line
+/// module descriptions render with real line breaks instead of literal `\n` tokens (`V011`).
+#[must_use]
+pub fn unescape_sgmodule_desc(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => {}
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Returns `true` when `#!system=<raw_system>` permits applying the module on the current OS.

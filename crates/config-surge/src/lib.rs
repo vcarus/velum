@@ -20,9 +20,10 @@ pub use compile::{compile_proxy_line, parse_ss_cipher};
 pub use cst::{ProfileDocument, RawLine, Section, VELUM_DISABLED_PREFIX};
 pub use error::{ConfigError, ProfileWarning, WarningCode};
 pub use import::{
-    BautaTomlSummary, ConvertedProxy, ImportReport, SurgeImportOptions, expand_surge_includes,
+    BautaTomlSummary, ConvertedProxy, ImportReport, SanitizeSummary, SurgeImportOptions,
+    expand_surge_includes, extract_include_targets, import_surge_detached_bundle,
     import_surge_profile, import_surge_profile_with_options, import_surge_profile_with_raw_toml,
-    import_surge_profile_with_raw_toml_and_options,
+    import_surge_profile_with_raw_toml_and_options, sanitize_profile_document,
 };
 pub use model::{
     BautaDatapath, BautaProxyConfig, BlockQuicMode, BuiltInPolicy, DEFAULT_TEST_TIMEOUT_SECS,
@@ -36,5 +37,5 @@ pub use model::{
 pub use mtproto::{MtProtoSecret, MtProtoSecretMode, tg_proxy_links};
 pub use sgmodule::{
     SgModuleInput, SgModuleMeta, SgModuleOverlayReport, parse_sgmodule_meta,
-    sgmodule_system_matches_current_os, substitute_sgmodule_arguments,
+    sgmodule_system_matches_current_os, substitute_sgmodule_arguments, unescape_sgmodule_desc,
 };

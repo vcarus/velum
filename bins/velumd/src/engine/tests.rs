@@ -1213,18 +1213,30 @@ async fn listener_addr_in_use_coexists_with_sibling_proxy_and_recovers_on_reload
     let profile_path = root.join("profiles/Default.conf");
     atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
 
-    // Occupied explicit ports must be skipped with a Doctor warning rather than aborting velumd.
+    // Occupied primary HTTP port must bind a live ephemeral fallback port so System Proxy still
+    // works while a sibling proxy holds the configured port, whereas MTProto skips cleanly.
     let _ = state
         .apply_profile("Default".to_owned(), profile_path, conf)
         .await
         .expect("apply profile with occupied sibling ports");
 
     let bound_initial = state.bound_addrs().await;
-    assert_eq!(bound_initial.http, None);
+    let fallback_http = bound_initial.http.expect("ephemeral fallback http bound");
+    assert_ne!(fallback_http, held_http_addr);
+    assert!(fallback_http.port() > 0);
     assert_eq!(bound_initial.mtproto, None);
     assert_eq!(bound_initial.socks5, Some(free_socks_addr));
 
     let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let ControlResponse::Overview(ov_fallback) = handler.handle(ControlRequest::GetOverview).await
+    else {
+        panic!("expected Overview response");
+    };
+    assert_eq!(
+        ov_fallback.http_listen.as_deref(),
+        Some(fallback_http.to_string().as_str())
+    );
+
     let ControlResponse::Doctor(degraded) = handler.handle(ControlRequest::Doctor).await else {
         panic!("expected Doctor response");
     };
@@ -1236,18 +1248,23 @@ async fn listener_addr_in_use_coexists_with_sibling_proxy_and_recovers_on_reload
         .find(|c| c.id == "listeners")
         .expect("listeners check");
     assert_eq!(listener_check.status, DoctorCheckStatus::Warn);
-    assert!(
-        listener_check
-            .summary
-            .contains(&format!("http-listen {held_http_addr}"))
-    );
+    assert!(listener_check.summary.contains(&format!(
+        "http-listen {held_http_addr} (using fallback {fallback_http})"
+    )));
     assert!(
         listener_check
             .summary
             .contains(&format!("mtproto-listen {held_mtp_addr}"))
     );
 
-    // Releasing the sibling ports and reloading must bind both listeners and restore Healthy status.
+    // Reloading while the sibling still holds the port must preserve the same fallback socket.
+    let _ = state
+        .reload_from_disk()
+        .await
+        .expect("reload while sibling still holds port");
+    assert_eq!(state.bound_addrs().await.http, Some(fallback_http));
+
+    // Releasing the sibling ports and reloading must reclaim canonical ports and restore Healthy.
     drop(held_http);
     drop(held_mtp);
     let _ = state
@@ -1270,6 +1287,521 @@ async fn listener_addr_in_use_coexists_with_sibling_proxy_and_recovers_on_reload
         .find(|c| c.id == "listeners")
         .expect("listeners check");
     assert_eq!(recovered_check.status, DoctorCheckStatus::Pass);
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn v010_traffic_stats_persistence_reset_and_module_arguments_rpc() {
+    let (state, root) = make_test_daemon_state("v010-stats-and-mod-args").await;
+    let conf = "[General]\nloglevel = info\n[Rule]\nFINAL,DIRECT\n";
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path, conf.to_owned())
+        .await
+        .expect("apply profile");
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+
+    // 1. Register a flow through FlowTracker, record bytes, and verify GetTrafficStats flushes
+    //    active deltas and persists across reconstructing TrafficStatsStore.
+    let (flow_handle, _cancel) = state.flow_tracker.register_flow(velum_inbound::FlowInit {
+        protocol: velum_core_types::TransportProtocol::Tcp,
+        inbound: velum_core_types::InboundSource::Http,
+        src_addr: None,
+        process_pid: Some(1001),
+        process_name: Some(Arc::from("velum-test")),
+        process_path: Some(Arc::from("/usr/bin/velum-test")),
+        target: velum_core_types::TargetAddr::from_domain("traffic.example.com", 443),
+        domain_source: Some(velum_core_types::DomainSource::ProxyLiteral),
+        rule_action: "DIRECT".to_owned(),
+        rule_summary: Arc::from("FINAL,DIRECT"),
+        rule_index: 0,
+        rule_line: 1,
+        rule_set_name: None,
+        rule_set_line: None,
+        eval_micros: 5,
+        outbound_chain: vec!["DIRECT".to_owned()],
+        handshake_ms: Some(1),
+        is_direct: true,
+    });
+    flow_handle.add_tx(512);
+    flow_handle.add_rx(1_536);
+    drop(flow_handle);
+
+    let ControlResponse::TrafficStats(report) = handler
+        .handle(ControlRequest::GetTrafficStats {
+            period: velum_control::TrafficStatPeriod::Today,
+        })
+        .await
+    else {
+        panic!("expected TrafficStats response");
+    };
+    assert_eq!(report.today_summary.direct_tx, 512);
+    assert_eq!(report.today_summary.direct_rx, 1_536);
+    assert_eq!(report.today_summary.requests, 1);
+    assert_eq!(report.by_host.len(), 1);
+    assert_eq!(report.by_host[0].name, "traffic.example.com");
+    assert_eq!(report.by_process[0].name, "velum-test");
+    assert_eq!(
+        report.by_process[0].path.as_deref(),
+        Some("/usr/bin/velum-test")
+    );
+
+    state.traffic_stats.save_if_dirty().expect("save stats");
+    let reloaded_store = crate::traffic_stats::TrafficStatsStore::load_or_new(&state.state_dir);
+    let persisted = reloaded_store.build_report(velum_control::TrafficStatPeriod::Today);
+    assert_eq!(persisted.today_summary.direct_tx, 512);
+    assert_eq!(persisted.today_summary.direct_rx, 1_536);
+
+    let ControlResponse::TrafficStats(reset_report) =
+        handler.handle(ControlRequest::ResetTrafficStats).await
+    else {
+        panic!("expected reset TrafficStats response");
+    };
+    assert_eq!(reset_report.today_summary.direct_tx, 0);
+    assert_eq!(reset_report.today_summary.direct_rx, 0);
+    assert!(reset_report.by_host.is_empty());
+
+    // 2. Install an `.sgmodule` with `#!arguments`, inspect `default_arguments`, and override via
+    //    `SetModuleArguments` to verify `{{{arg}}}` substitution takes effect on hot reload.
+    let mod_src = "\
+#!name=Param Rule
+#!desc=Parameterized domain rule
+#!arguments=TARGET:blocked.example.com,ACTION:REJECT
+[Rule]
+DOMAIN,{{{TARGET}}},{{{ACTION}}}
+";
+    let ControlResponse::ModuleInstalled { module } = handler
+        .handle(ControlRequest::InstallModule {
+            id: Some("param-rule".to_owned()),
+            content: Some(mod_src.to_owned()),
+            url: None,
+            enabled: true,
+        })
+        .await
+    else {
+        panic!("expected ModuleInstalled");
+    };
+    assert_eq!(
+        module.default_arguments.get("TARGET").map(String::as_str),
+        Some("blocked.example.com")
+    );
+    assert_eq!(
+        module.default_arguments.get("ACTION").map(String::as_str),
+        Some("REJECT")
+    );
+
+    let ControlResponse::DryRunRule(before_override) = handler
+        .handle(ControlRequest::DryRunRule {
+            host: "blocked.example.com".to_owned(),
+            port: 443,
+            protocol: velum_core_types::TransportProtocol::Tcp,
+            process_name: None,
+            inbound_port: None,
+        })
+        .await
+    else {
+        panic!("expected DryRunRule");
+    };
+    assert_eq!(before_override.action, "REJECT");
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert("TARGET".to_owned(), "custom.example.org".to_owned());
+    let ControlResponse::Modules { modules } = handler
+        .handle(ControlRequest::SetModuleArguments {
+            id: "param-rule".to_owned(),
+            arguments: overrides,
+        })
+        .await
+    else {
+        panic!("expected Modules response");
+    };
+    let updated = modules
+        .iter()
+        .find(|m| m.id == "param-rule")
+        .expect("param-rule module");
+    assert_eq!(
+        updated.arguments.get("TARGET").map(String::as_str),
+        Some("custom.example.org")
+    );
+    assert_eq!(
+        updated.default_arguments.get("ACTION").map(String::as_str),
+        Some("REJECT")
+    );
+
+    let ControlResponse::DryRunRule(after_override) = handler
+        .handle(ControlRequest::DryRunRule {
+            host: "custom.example.org".to_owned(),
+            port: 443,
+            protocol: velum_core_types::TransportProtocol::Tcp,
+            process_name: None,
+            inbound_port: None,
+        })
+        .await
+    else {
+        panic!("expected DryRunRule after override");
+    };
+    assert_eq!(after_override.action, "REJECT");
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn v011_detached_include_runtime_save_and_sanitize_profile() {
+    let (state, root) = make_test_daemon_state("v011-detached").await;
+    let profile_dir = root.join("profiles");
+
+    std::fs::write(
+        profile_dir.join("nodes.dconf"),
+        "LiveSS = ss, 198.51.100.1, 443, encrypt-method=aes-256-gcm, password=secret, udp-relay=true\n\
+         DeadSnell = snell, 198.51.100.2, 443, psk=abc, version=4\n",
+    )
+    .expect("write nodes.dconf");
+    std::fs::write(
+        profile_dir.join("rules.dconf"),
+        "DOMAIN,blocked.example.com,REJECT\n\
+         USER-AGENT,LegacyAgent*,DIRECT\n",
+    )
+    .expect("write rules.dconf");
+
+    let master_path = profile_dir.join("default.conf");
+    let master_conf = "\
+[General]
+http-listen = 127.0.0.1:0
+wifi-assist = true
+udp-policy-not-supported-behaviour = REJECT
+
+[Proxy]
+#!include nodes.dconf
+
+[Proxy Group]
+SMART = url-test, LiveSS, DeadSnell, interval=300
+
+[Rule]
+#!include rules.dconf
+FINAL,DIRECT
+
+[MITM]
+enable = true
+";
+    std::fs::write(&master_path, master_conf).expect("write default.conf");
+
+    let raw = std::fs::read_to_string(&master_path).expect("read master");
+    state
+        .apply_profile("default".to_owned(), master_path.clone(), raw)
+        .await
+        .expect("apply detached profile");
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+
+    // 1. GetRawProfile stays unflattened with `#!include` intact, while compiled rules include
+    //    `rules.dconf` and proxies include `nodes.dconf`.
+    let ControlResponse::RawProfile { content, .. } =
+        handler.handle(ControlRequest::GetRawProfile).await
+    else {
+        panic!("expected RawProfile");
+    };
+    assert!(content.contains("#!include nodes.dconf"));
+    assert!(content.contains("#!include rules.dconf"));
+
+    let ControlResponse::DryRunRule(rule_before) = handler
+        .handle(ControlRequest::DryRunRule {
+            host: "blocked.example.com".to_owned(),
+            port: 443,
+            protocol: velum_core_types::TransportProtocol::Tcp,
+            process_name: None,
+            inbound_port: None,
+        })
+        .await
+    else {
+        panic!("expected DryRunRule");
+    };
+    assert_eq!(rule_before.action, "REJECT");
+
+    // 2. ListDetachedConfigs marks referenced files; DeleteDetachedConfig refuses deletion while
+    //    referenced.
+    let ControlResponse::DetachedConfigs(listed) =
+        handler.handle(ControlRequest::ListDetachedConfigs).await
+    else {
+        panic!("expected DetachedConfigs");
+    };
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|item| item.referenced_by_active));
+
+    let del_ref = handler
+        .handle(ControlRequest::DeleteDetachedConfig {
+            filename: "rules.dconf".to_owned(),
+        })
+        .await;
+    assert!(matches!(
+        del_ref,
+        ControlResponse::Error {
+            code: velum_control::ControlErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+
+    // 3. SaveDetachedConfig hot-reloads active rules immediately.
+    let ControlResponse::CompiledProfile(_) = handler
+        .handle(ControlRequest::SaveDetachedConfig {
+            filename: "rules.dconf".to_owned(),
+            content: "DOMAIN,updated-detached.example.com,REJECT\nUSER-AGENT,Legacy*,DIRECT\n"
+                .to_owned(),
+        })
+        .await
+    else {
+        panic!("expected CompiledProfile from SaveDetachedConfig");
+    };
+    let ControlResponse::DryRunRule(rule_after_save) = handler
+        .handle(ControlRequest::DryRunRule {
+            host: "updated-detached.example.com".to_owned(),
+            port: 443,
+            protocol: velum_core_types::TransportProtocol::Tcp,
+            process_name: None,
+            inbound_port: None,
+        })
+        .await
+    else {
+        panic!("expected DryRunRule after SaveDetachedConfig");
+    };
+    assert_eq!(rule_after_save.action, "REJECT");
+
+    // 4. SanitizeProfile cleans both default.conf and referenced `.dconf` files to 0 warnings.
+    let ControlResponse::ProfileSanitized {
+        profile_name,
+        summary,
+    } = handler
+        .handle(ControlRequest::SanitizeProfile { name: None })
+        .await
+    else {
+        panic!("expected ProfileSanitized");
+    };
+    assert_eq!(profile_name, "default");
+    assert_eq!(summary.removed_sections, vec!["MITM".to_owned()]);
+    assert_eq!(summary.removed_general_keys, vec!["wifi-assist".to_owned()]);
+    assert_eq!(summary.removed_proxies, vec!["DeadSnell".to_owned()]);
+    assert_eq!(summary.pruned_group_members, 1);
+    assert_eq!(summary.removed_rules, 1);
+
+    let ControlResponse::CompiledProfile(view_after) =
+        handler.handle(ControlRequest::GetCompiledProfile).await
+    else {
+        panic!("expected CompiledProfile");
+    };
+    assert!(
+        view_after.warnings.is_empty(),
+        "sanitized profile must have 0 warnings: {:?}",
+        view_after.warnings
+    );
+
+    let ControlResponse::RawProfile {
+        content: cleaned_raw,
+        ..
+    } = handler.handle(ControlRequest::GetRawProfile).await
+    else {
+        panic!("expected RawProfile after sanitize");
+    };
+    assert!(cleaned_raw.contains("#!include nodes.dconf"));
+    assert!(cleaned_raw.contains("#!include rules.dconf"));
+    assert!(!cleaned_raw.contains("[MITM]"));
+    assert!(!cleaned_raw.contains("wifi-assist"));
+
+    // 5. Adding and clearing temporary rules must preserve detached `#!include` rules, and
+    //    master `.conf` CST rule mutations must target exact master slots without shifting onto
+    //    included `.dconf` lines (`V011`).
+    let ControlResponse::TempRules { .. } = handler
+        .handle(ControlRequest::AddTempRule {
+            rule_line: "DOMAIN,temp-only.example.com,REJECT".to_owned(),
+        })
+        .await
+    else {
+        panic!("expected TempRules from AddTempRule");
+    };
+    let ControlResponse::DryRunRule(detached_during_temp) = handler
+        .handle(ControlRequest::DryRunRule {
+            host: "updated-detached.example.com".to_owned(),
+            port: 443,
+            protocol: velum_core_types::TransportProtocol::Tcp,
+            process_name: None,
+            inbound_port: None,
+        })
+        .await
+    else {
+        panic!("expected DryRunRule while temp rule active");
+    };
+    assert_eq!(
+        detached_during_temp.action, "REJECT",
+        "temp rule rebuild must not drop detached #!include rules"
+    );
+    let _ = handler.handle(ControlRequest::ClearTempRules).await;
+
+    let ControlResponse::CompiledProfile(remapped_view) =
+        handler.handle(ControlRequest::GetCompiledProfile).await
+    else {
+        panic!("expected CompiledProfile");
+    };
+    assert_eq!(
+        remapped_view.total_cst_rules, 1,
+        "master .conf contains 1 editable CST rule (FINAL,DIRECT)"
+    );
+    assert_eq!(remapped_view.rules.len(), 2);
+    assert_eq!(
+        remapped_view.rules[0].source_module.as_deref(),
+        Some("include:rules.dconf")
+    );
+    assert_eq!(
+        remapped_view.rules[0].cst_index,
+        velum_config_surge::MODULE_OVERLAY_CST_INDEX
+    );
+    assert_eq!(remapped_view.rules[1].source_module, None);
+    assert_eq!(remapped_view.rules[1].cst_index, 0);
+
+    // 6. Symlinked `.dconf` files inside `profile_dir` must be rejected by `GetDetachedConfig`
+    //    and omitted from `ListDetachedConfigs`.
+    #[cfg(unix)]
+    {
+        let outside = root.join("secret-outside.txt");
+        std::fs::write(&outside, "secret").expect("write outside");
+        let sym = profile_dir.join("evil.dconf");
+        std::os::unix::fs::symlink(&outside, &sym).expect("create symlink");
+        assert!(matches!(
+            handler
+                .handle(ControlRequest::GetDetachedConfig {
+                    filename: "evil.dconf".to_owned(),
+                })
+                .await,
+            ControlResponse::Error {
+                code: velum_control::ControlErrorCode::InvalidRequest,
+                ..
+            }
+        ));
+        let ControlResponse::DetachedConfigs(listed_after_sym) =
+            handler.handle(ControlRequest::ListDetachedConfigs).await
+        else {
+            panic!("expected DetachedConfigs");
+        };
+        assert!(
+            !listed_after_sym.iter().any(|i| i.filename == "evil.dconf"),
+            "symlinked .dconf must not appear in ListDetachedConfigs"
+        );
+    }
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn module_content_read_save_desc_unescape_and_rollback() {
+    let (state, root) = make_test_daemon_state("module-content").await;
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+
+    let initial_sgmodule = concat!(
+        "#!name=HTTP Download Optimization\n",
+        "#!desc=First line.\\nSecond line for Steam.\n",
+        "\n",
+        "[Rule]\n",
+        "DOMAIN,mod-v1.example.com,REJECT\n",
+    );
+    let ControlResponse::ModuleInstalled { module: installed } = handler
+        .handle(ControlRequest::InstallModule {
+            id: Some("http-opt".to_owned()),
+            content: Some(initial_sgmodule.to_owned()),
+            url: None,
+            enabled: true,
+        })
+        .await
+    else {
+        panic!("expected ModuleInstalled");
+    };
+    assert_eq!(
+        installed.description.as_deref(),
+        Some("First line.\nSecond line for Steam."),
+        "literal \\n in #!desc must unescape to newline"
+    );
+
+    let ControlResponse::ModuleContent { id, content } = handler
+        .handle(ControlRequest::GetModuleContent {
+            id: "http-opt".to_owned(),
+        })
+        .await
+    else {
+        panic!("expected ModuleContent");
+    };
+    assert_eq!(id, "http-opt");
+    assert_eq!(content, initial_sgmodule);
+
+    // Invalid edit (malformed `[General]` boolean) must fail and roll back both file and runtime.
+    let invalid_sgmodule = concat!(
+        "#!name=Broken Overlay\n",
+        "[General]\n",
+        "ipv6 = not-a-boolean\n",
+    );
+    assert!(matches!(
+        handler
+            .handle(ControlRequest::SaveModuleContent {
+                id: "http-opt".to_owned(),
+                content: invalid_sgmodule.to_owned(),
+            })
+            .await,
+        ControlResponse::Error {
+            code: velum_control::ControlErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    let ControlResponse::ModuleContent {
+        content: after_failed_save,
+        ..
+    } = handler
+        .handle(ControlRequest::GetModuleContent {
+            id: "http-opt".to_owned(),
+        })
+        .await
+    else {
+        panic!("expected ModuleContent after rollback");
+    };
+    assert_eq!(after_failed_save, initial_sgmodule);
+
+    // Valid edit updates `.sgmodule`, refreshes `#!name`/`#!desc`, and hot-reloads rules in place.
+    let updated_sgmodule = concat!(
+        "#!name=HTTP Optimization v2\n",
+        "#!desc=Updated line 1.\\nUpdated line 2.\n",
+        "\n",
+        "[Rule]\n",
+        "DOMAIN,mod-v2.example.com,REJECT\n",
+    );
+    let ControlResponse::ModuleInstalled { module: saved } = handler
+        .handle(ControlRequest::SaveModuleContent {
+            id: "http-opt".to_owned(),
+            content: updated_sgmodule.to_owned(),
+        })
+        .await
+    else {
+        panic!("expected ModuleInstalled from SaveModuleContent");
+    };
+    assert_eq!(saved.name, "HTTP Optimization v2");
+    assert_eq!(
+        saved.description.as_deref(),
+        Some("Updated line 1.\nUpdated line 2.")
+    );
+    assert_eq!(saved.rules_added, 1);
+
+    let ControlResponse::DryRunRule(dry_v2) = handler
+        .handle(ControlRequest::DryRunRule {
+            host: "mod-v2.example.com".to_owned(),
+            port: 443,
+            protocol: velum_core_types::TransportProtocol::Tcp,
+            process_name: None,
+            inbound_port: None,
+        })
+        .await
+    else {
+        panic!("expected DryRunRule");
+    };
+    assert_eq!(dry_v2.action, "REJECT");
 
     state.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);

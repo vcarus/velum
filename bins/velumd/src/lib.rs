@@ -12,6 +12,7 @@ pub mod modules;
 pub mod pcap;
 pub mod resources;
 pub mod settings;
+pub mod traffic_stats;
 pub mod tun_bridge;
 
 pub use cli::{Cli, ResolvedPaths};
