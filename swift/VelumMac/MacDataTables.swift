@@ -16,10 +16,32 @@ public enum MacNativeComponentsRegistrar {
         MacAppIconCache.shared.registerWithSharedUI()
 
         VelumPlatformBridge.requestsTableBuilder = { store, navigation, rows in
-            AnyView(MacRequestsTableView(store: store, navigation: navigation, rows: rows))
+            AnyView(
+                ZStack {
+                    MacRequestsTableView(store: store, navigation: navigation, rows: rows)
+                    if rows.isEmpty {
+                        ContentUnavailableView(
+                            "No Matching Requests",
+                            systemImage: "list.bullet.rectangle"
+                        )
+                        .allowsHitTesting(false)
+                    }
+                }
+            )
         }
         VelumPlatformBridge.rulesTableBuilder = { store, navigation, rows in
-            AnyView(MacRulesTableView(store: store, navigation: navigation, rows: rows))
+            AnyView(
+                ZStack {
+                    MacRulesTableView(store: store, navigation: navigation, rows: rows)
+                    if rows.isEmpty {
+                        ContentUnavailableView(
+                            "No Matching Rules",
+                            systemImage: "checklist"
+                        )
+                        .allowsHitTesting(false)
+                    }
+                }
+            )
         }
         VelumPlatformBridge.logsTableBuilder = { store, entries in
             AnyView(MacLogsTableView(store: store, entries: entries))
@@ -34,41 +56,6 @@ public enum MacNativeComponentsRegistrar {
 }
 
 // MARK: - Shared AppKit Table Helpers
-
-/// Pure Swift IP literal classifier avoiding `inet_pton` pointer casts while covering IPv4 and IPv6
-/// targets for rule creation context menus (`V008`).
-private enum HostLiteralClassifier {
-    case domain
-    case ipv4
-    case ipv6
-
-    static func classify(_ rawHost: String) -> HostLiteralClassifier {
-        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        if host.contains(":") {
-            return .ipv6
-        }
-        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
-        if parts.count == 4, parts.allSatisfy({ UInt8($0) != nil }) {
-            return .ipv4
-        }
-        return .domain
-    }
-
-    static func suggestedSuffix(for rawHost: String) -> String {
-        let trimmed = rawHost
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        let labels = trimmed.split(separator: ".")
-        guard labels.count >= 2 else { return trimmed }
-        let last = labels[labels.count - 1].lowercased()
-        let secondLast = labels[labels.count - 2].lowercased()
-        let multiPartSlds: Set<String> = ["co", "com", "net", "org", "gov", "edu", "ac"]
-        if labels.count >= 3, last.count == 2, multiPartSlds.contains(secondLast) {
-            return labels.suffix(3).joined(separator: ".")
-        }
-        return labels.suffix(2).joined(separator: ".")
-    }
-}
 
 @MainActor
 private func policyColor(for policy: String) -> NSColor {
@@ -372,7 +359,7 @@ public struct MacRequestsTableView: NSViewRepresentable {
                 return
             }
             let asc = descriptor.ascending
-            let rates = store.flowRates
+            let rates = store.displayedFlowRates
             displayedRows = rawRows.sorted { lhs, rhs in
                 if lhs.flowId == rhs.flowId { return false }
                 let (a, b) = asc ? (lhs, rhs) : (rhs, lhs)
@@ -380,8 +367,8 @@ public struct MacRequestsTableView: NSViewRepresentable {
                 case "flowId":
                     return a.flowId < b.flowId
                 case "client":
-                    let aName = a.processName ?? "System"
-                    let bName = b.processName ?? "System"
+                    let aName = a.clientDisplayName
+                    let bName = b.clientDisplayName
                     let cmp = aName.localizedCaseInsensitiveCompare(bName)
                     return cmp == .orderedSame ? lhs.flowId > rhs.flowId : cmp == .orderedAscending
                 case "target":
@@ -515,7 +502,7 @@ public struct MacRequestsTableView: NSViewRepresentable {
                     font: monoDigit,
                     alignment: .right
                 )
-                let upBps = store.flowRates[conn.flowId]?.txBps ?? 0
+                let upBps = store.displayedFlowRates[conn.flowId]?.txBps ?? 0
                 if upBps > 0 {
                     cell.textField?.stringValue = VelumFormatters.compactRate(upBps)
                     cell.textField?.textColor = .labelColor
@@ -532,7 +519,7 @@ public struct MacRequestsTableView: NSViewRepresentable {
                     font: monoDigit,
                     alignment: .right
                 )
-                let downBps = store.flowRates[conn.flowId]?.rxBps ?? 0
+                let downBps = store.displayedFlowRates[conn.flowId]?.rxBps ?? 0
                 if downBps > 0 {
                     cell.textField?.stringValue = VelumFormatters.compactRate(downBps)
                     cell.textField?.textColor = .labelColor
@@ -596,8 +583,10 @@ public struct MacRequestsTableView: NSViewRepresentable {
                 ])
             }
             if let dot = cell.subviews.first(where: { $0.identifier?.rawValue == "dot" }) {
-                dot.layer?.backgroundColor =
-                    (conn.active ? NSColor.systemGreen : NSColor.tertiaryLabelColor).cgColor
+                tableView.effectiveAppearance.performAsCurrentDrawingAppearance {
+                    dot.layer?.backgroundColor =
+                        (conn.active ? NSColor.systemGreen : NSColor.tertiaryLabelColor).cgColor
+                }
             }
             cell.textField?.stringValue = "\(conn.flowId)"
             cell.textField?.textColor = conn.active ? .labelColor : .secondaryLabelColor
@@ -644,7 +633,7 @@ public struct MacRequestsTableView: NSViewRepresentable {
                 processPath: conn.processPath,
                 pointSize: 16
             )
-            let name = conn.processName ?? "System"
+            let name = conn.clientDisplayName
             cell.textField?.stringValue = name
             cell.textField?.textColor = .labelColor
             if let path = conn.processPath, !path.isEmpty {
@@ -707,7 +696,7 @@ public struct MacRequestsTableView: NSViewRepresentable {
 
             menu.addItem(.separator())
 
-            let clientName = conn.processName ?? "System"
+            let clientName = conn.clientDisplayName
             let filterItem = NSMenuItem(
                 title: "Filter by Client \"\(clientName)\"",
                 action: #selector(filterByClient),

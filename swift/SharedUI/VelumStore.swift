@@ -71,14 +71,28 @@ public final class VelumStore {
 
     /// Client-side derived live per-flow `B/s` rates keyed by `flowId` (`V008`).
     public private(set) var flowRates: [UInt64: FlowRateSample] = [:]
+    /// Frozen snapshot of `flowRates` captured when `isRequestsPaused` becomes `true` so paused
+    /// tables sorted by `Up`/`Down` never jump rows (`V011`).
+    public private(set) var pausedFlowRates: [UInt64: FlowRateSample]? = nil
+    /// Effective per-flow rates for `Requests` table rendering and sorting.
+    public var displayedFlowRates: [UInt64: FlowRateSample] {
+        isRequestsPaused ? (pausedFlowRates ?? flowRates) : flowRates
+    }
     /// Client-side derived live per-process `B/s` rates keyed by display process name (`V008`).
     public private(set) var processRates: [String: FlowRateSample] = [:]
     /// Freezes the `Requests` table array during live inspection while continuing rate sampling.
     public var isRequestsPaused: Bool = false {
         didSet {
-            if !isRequestsPaused, let buffered = pausedConnectionsBuffer {
-                connections = buffered
-                pausedConnectionsBuffer = nil
+            if isRequestsPaused {
+                if pausedFlowRates == nil {
+                    pausedFlowRates = flowRates
+                }
+            } else {
+                pausedFlowRates = nil
+                if let buffered = pausedConnectionsBuffer {
+                    connections = buffered
+                    pausedConnectionsBuffer = nil
+                }
             }
         }
     }
@@ -86,6 +100,7 @@ public final class VelumStore {
     /// `V011`).
     public var isMainWindowVisible: Bool = false
     public var isDashboardWindowVisible: Bool = false
+    public var isSettingsWindowVisible: Bool = false
     public var isTrayMenuOpen: Bool = false
     public var activeDashboardSection: DashboardSection = .console
 
@@ -217,6 +232,7 @@ public final class VelumStore {
                 guard let self else { return }
                 let windowOpen = self.isMainWindowVisible
                 let dashboardOpen = self.isDashboardWindowVisible
+                let settingsOpen = self.isSettingsWindowVisible
                 let menuOpen = self.isTrayMenuOpen
                 let section = self.activeDashboardSection
 
@@ -228,19 +244,28 @@ public final class VelumStore {
                     await self.pollModulesSilently()
                     await self.refreshProfiles()
                     await self.refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
-                } else if !windowOpen && !dashboardOpen && !menuOpen {
-                    // Headless menu-bar residency: poll `get_overview` only (every 1s when live
-                    // speed is shown in the tray, or every 5s as a lightweight lockdown heartbeat).
-                    let showSpeed = VelumPreferences.shared.showSpeedInMenuBar
+                } else if menuOpen {
+                    // StatusBarController's 1 Hz RunLoop.Mode.common timer already drives live
+                    // telemetry while the menu is expanded; skip duplicate polling here (`V011`).
+                } else if !windowOpen && !dashboardOpen && !settingsOpen {
+                    // Headless menu-bar residency: poll every 1s only when live speed is visible
+                    // and traffic takeover is active; drop to 5s when inactive or icon-only.
+                    let activeTraffic =
+                        (self.overview?.systemProxyEnabled ?? false)
+                        || (self.overview?.enhancedModeEnabled ?? false)
+                    let showSpeed = VelumPreferences.shared.showSpeedInMenuBar && activeTraffic
                     if showSpeed || !self.daemonReachable || tick % 5 == 0 {
                         await self.refreshOverview()
                     }
-                } else if windowOpen || dashboardOpen {
+                } else {
                     await self.refreshOverview()
                     var polledConnections = false
                     if dashboardOpen {
                         await self.pollConnectionsSilently()
                         polledConnections = true
+                    }
+                    if settingsOpen && tick % 5 == 0 {
+                        await self.refreshEnginePerformance(silent: true)
                     }
                     if windowOpen {
                         switch section {
@@ -249,36 +274,46 @@ public final class VelumStore {
                                 await self.pollConnectionsSilently()
                             }
                             if tick % 2 == 0 {
-                                await self.refreshPolicies()
+                                await self.refreshPolicies(silent: true)
+                            }
+                            if tick % 5 == 0 {
+                                await self.refreshTrafficStats(silent: true)
                             }
                         case .policies:
                             if tick % 2 == 0 {
-                                await self.refreshPolicies()
+                                await self.refreshPolicies(silent: true)
                             }
-                        case .requests, .traffic:
+                        case .requests:
                             if !polledConnections {
                                 await self.pollConnectionsSilently()
                             }
+                        case .traffic:
+                            if !polledConnections {
+                                await self.pollConnectionsSilently()
+                            }
+                            if tick % 5 == 0 {
+                                await self.refreshTrafficStats(silent: true)
+                            }
                         case .rules:
                             if tick % 2 == 0 {
-                                await self.refreshRuleStats(reset: false)
+                                await self.refreshRuleStats(reset: false, silent: true)
                             }
                         case .profiles:
                             if tick % 5 == 0 {
-                                await self.refreshDetachedConfigs()
+                                await self.refreshDetachedConfigs(silent: true)
                             }
                         case .modulesAndHosts:
                             if tick % 5 == 0 {
                                 await self.pollModulesSilently()
                             }
                         case .diagnostics:
-                            await self.refreshLogs(reset: false)
+                            await self.refreshLogs(reset: false, silent: true)
                             if self.pcapStatus?.active == true && tick % 2 == 0 {
-                                await self.refreshPcapStatus()
+                                await self.refreshPcapStatus(silent: true)
                             }
                         case .settings:
                             if tick % 5 == 0 {
-                                await self.refreshEnginePerformance()
+                                await self.refreshEnginePerformance(silent: true)
                             }
                         }
                     }
@@ -366,13 +401,31 @@ public final class VelumStore {
 
     public func setSystemProxy(_ enabled: Bool) async {
         overviewGeneration &+= 1
-        await performControlMutation(.setSystemProxy(enabled: enabled))
+        let previous = overview?.systemProxyEnabled
+        if var current = overview {
+            current.systemProxyEnabled = enabled
+            overview = current
+        }
+        let ok = await performControlMutation(.setSystemProxy(enabled: enabled))
+        if !ok, let previous, var current = overview {
+            current.systemProxyEnabled = previous
+            overview = current
+        }
         await refreshOverview()
     }
 
     public func setEnhancedMode(_ enabled: Bool) async {
         overviewGeneration &+= 1
-        await performControlMutation(.setEnhancedMode(enabled: enabled))
+        let previous = overview?.enhancedModeEnabled
+        if var current = overview {
+            current.enhancedModeEnabled = enabled
+            overview = current
+        }
+        let ok = await performControlMutation(.setEnhancedMode(enabled: enabled))
+        if !ok, let previous, var current = overview {
+            current.enhancedModeEnabled = previous
+            overview = current
+        }
         await refreshOverview()
     }
 
@@ -527,7 +580,7 @@ public final class VelumStore {
 
     // MARK: - Policies & Latency Probing
 
-    public func refreshPolicies() async {
+    public func refreshPolicies(silent: Bool = false) async {
         do {
             let response = try await controlTransport.send(.listPolicies)
             switch response {
@@ -541,7 +594,12 @@ public final class VelumStore {
                 ).sorted()
                 daemonReachable = true
             case let .error(code, message):
-                lastError = "Failed to load policies (\(code.rawValue)): \(message)"
+                let msg = "Failed to load policies (\(code.rawValue)): \(message)"
+                if silent {
+                    connectionError = msg
+                } else {
+                    lastError = msg
+                }
             default:
                 break
             }
@@ -926,7 +984,15 @@ public final class VelumStore {
     public func setModuleEnabled(id: String, enabled: Bool) async {
         isBusy = true
         defer { isBusy = false }
-        await performControlMutation(.setModuleEnabled(id: id, enabled: enabled))
+        let idx = modules.firstIndex(where: { $0.id == id })
+        let previous = idx.map { modules[$0].enabled }
+        if let idx {
+            modules[idx].enabled = enabled
+        }
+        let ok = await performControlMutation(.setModuleEnabled(id: id, enabled: enabled))
+        if !ok, let idx, let previous, modules.indices.contains(idx), modules[idx].id == id {
+            modules[idx].enabled = previous
+        }
         await refreshModules()
         await refreshCompiledProfile()
         await refreshPolicies()
@@ -1065,20 +1131,22 @@ public final class VelumStore {
 
     // MARK: - Rule Hit Counters, Ephemeral Temp Rules, & Fake-IP Diagnostics
 
-    public func refreshRuleStats(reset: Bool = false) async {
+    public func refreshRuleStats(reset: Bool = false, silent: Bool = false) async {
         do {
             let response = try await controlTransport.send(.ruleStats(reset: reset))
             switch response {
             case let .ruleStats(items):
                 ruleStats = items
-                lastError = nil
+                if !silent { lastError = nil }
             case let .error(code, message):
-                lastError = "Failed to load rule stats (\(code.rawValue)): \(message)"
+                let msg = "Failed to load rule stats (\(code.rawValue)): \(message)"
+                if silent { connectionError = msg } else { lastError = msg }
             default:
                 break
             }
         } catch {
-            lastError = error.localizedDescription
+            if isDisconnectError(error) { daemonReachable = false }
+            if silent { connectionError = error.localizedDescription } else { lastError = error.localizedDescription }
         }
     }
 
@@ -1529,20 +1597,22 @@ public final class VelumStore {
         }
     }
 
-    public func refreshDetachedConfigs() async {
+    public func refreshDetachedConfigs(silent: Bool = false) async {
         do {
             let response = try await controlTransport.send(.listDetachedConfigs)
             switch response {
             case let .detachedConfigs(items):
                 detachedConfigs = items
-                lastError = nil
+                if !silent { lastError = nil }
             case let .error(code, message):
-                lastError = "Detached configs failed (\(code.rawValue)): \(message)"
+                let msg = "Detached configs failed (\(code.rawValue)): \(message)"
+                if silent { connectionError = msg } else { lastError = msg }
             default:
                 break
             }
         } catch {
-            lastError = error.localizedDescription
+            if isDisconnectError(error) { daemonReachable = false }
+            if silent { connectionError = error.localizedDescription } else { lastError = error.localizedDescription }
         }
     }
 
@@ -1741,7 +1811,7 @@ public final class VelumStore {
     }
 
     /// Queries redacted logs incrementally using the `after_seq` cursor unless `reset == true`.
-    public func refreshLogs(reset: Bool = false, limit: Int = 200) async {
+    public func refreshLogs(reset: Bool = false, limit: Int = 200, silent: Bool = false) async {
         if reset {
             logGeneration &+= 1
             logs = []
@@ -1773,9 +1843,10 @@ public final class VelumStore {
                         logCursorSeq = max(logCursorSeq ?? 0, maxSeq)
                     }
                 }
-                lastError = nil
+                if !silent { lastError = nil }
             case let .error(code, message):
-                lastError = "Log query failed (\(code.rawValue)): \(message)"
+                let msg = "Log query failed (\(code.rawValue)): \(message)"
+                if silent { connectionError = msg } else { lastError = msg }
             default:
                 break
             }
@@ -1784,7 +1855,11 @@ public final class VelumStore {
             if isDisconnectError(error) {
                 daemonReachable = false
             }
-            lastError = error.localizedDescription
+            if silent {
+                connectionError = error.localizedDescription
+            } else {
+                lastError = error.localizedDescription
+            }
         }
     }
 
@@ -1903,7 +1978,7 @@ public final class VelumStore {
                 }
                 nextFlowRates[row.flowId] = sample
 
-                let procKey = row.processName ?? "System"
+                let procKey = row.clientDisplayName
                 let cur = nextProcessRates[procKey] ?? (0, 0)
                 nextProcessRates[procKey] = (cur.tx &+ sample.txBps, cur.rx &+ sample.rxBps)
             }
@@ -1925,22 +2000,26 @@ public final class VelumStore {
         }
     }
 
-    private func performControlMutation(_ request: ControlRequest) async {
+    @discardableResult
+    private func performControlMutation(_ request: ControlRequest) async -> Bool {
         do {
             let response = try await controlTransport.send(request)
             switch response {
             case .ok:
                 lastError = nil
+                return true
             case let .error(code, message):
                 lastError = "Request failed (\(code.rawValue)): \(message)"
+                return false
             default:
-                break
+                return true
             }
         } catch {
             if isDisconnectError(error) {
                 daemonReachable = false
             }
             lastError = error.localizedDescription
+            return false
         }
     }
 
@@ -2072,14 +2151,15 @@ public final class VelumStore {
         }
     }
 
-    public func refreshPcapStatus() async {
+    public func refreshPcapStatus(silent: Bool = false) async {
         do {
             let response = try await controlTransport.send(.getPcapStatus)
             switch response {
             case let .pcapStatus(status):
                 pcapStatus = status
             case let .error(code, message):
-                lastError = "PCAP status failed (\(code.rawValue)): \(message)"
+                let msg = "PCAP status failed (\(code.rawValue)): \(message)"
+                if silent { connectionError = msg } else { lastError = msg }
             default:
                 break
             }
@@ -2087,6 +2167,7 @@ public final class VelumStore {
             if isDisconnectError(error) {
                 daemonReachable = false
             }
+            if silent { connectionError = error.localizedDescription }
         }
     }
 
@@ -2134,14 +2215,15 @@ public final class VelumStore {
         }
     }
 
-    public func refreshEnginePerformance() async {
+    public func refreshEnginePerformance(silent: Bool = false) async {
         do {
             let response = try await controlTransport.send(.getEnginePerformance)
             switch response {
             case let .enginePerformance(report):
                 enginePerformance = report
             case let .error(code, message):
-                lastError = "Engine performance query failed (\(code.rawValue)): \(message)"
+                let msg = "Engine performance query failed (\(code.rawValue)): \(message)"
+                if silent { connectionError = msg } else { lastError = msg }
             default:
                 break
             }
@@ -2149,12 +2231,13 @@ public final class VelumStore {
             if isDisconnectError(error) {
                 daemonReachable = false
             }
+            if silent { connectionError = error.localizedDescription }
         }
     }
 
     // MARK: - V010 Persistent Traffic Statistics
 
-    public func refreshTrafficStats(period: TrafficStatPeriod? = nil) async {
+    public func refreshTrafficStats(period: TrafficStatPeriod? = nil, silent: Bool = false) async {
         let targetPeriod = period ?? selectedTrafficPeriod
         selectedTrafficPeriod = targetPeriod
         do {
@@ -2162,9 +2245,10 @@ public final class VelumStore {
             switch response {
             case let .trafficStats(report):
                 trafficStats = report
-                lastError = nil
+                if !silent { lastError = nil }
             case let .error(code, message):
-                lastError = "Failed to load traffic statistics (\(code.rawValue)): \(message)"
+                let msg = "Failed to load traffic statistics (\(code.rawValue)): \(message)"
+                if silent { connectionError = msg } else { lastError = msg }
             default:
                 break
             }
@@ -2172,6 +2256,7 @@ public final class VelumStore {
             if isDisconnectError(error) {
                 daemonReachable = false
             }
+            if silent { connectionError = error.localizedDescription }
         }
     }
 

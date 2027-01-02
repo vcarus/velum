@@ -112,6 +112,7 @@ final class VelumAppRuntime {
     private var settingsWindow: NSWindow?
     private var settingsToolbarController: SettingsPreferencesToolbarController?
     private var windowCloseObserver: NSObjectProtocol?
+    private var windowOcclusionObserver: NSObjectProtocol?
 
     private init() {
         MacNativeComponentsRegistrar.registerAll()
@@ -137,6 +138,15 @@ final class VelumAppRuntime {
                 self?.handleWindowWillClose(closing)
             }
         }
+        self.windowOcclusionObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncWindowVisibilityFlags()
+            }
+        }
     }
 
     private func isMainDashboardWindow(_ window: NSWindow) -> Bool {
@@ -145,6 +155,10 @@ final class VelumAppRuntime {
 
     private func isStandaloneDashboardWindow(_ window: NSWindow) -> Bool {
         window.identifier?.rawValue == "dashboard"
+    }
+
+    private func isSettingsWindow(_ window: NSWindow) -> Bool {
+        window.identifier?.rawValue == "settings"
     }
 
     func configureMainWindowChrome(_ window: NSWindow) {
@@ -175,6 +189,35 @@ final class VelumAppRuntime {
         }
     }
 
+    func hasVisibleSettingsWindow(excluding closing: NSWindow? = nil) -> Bool {
+        NSApp.windows.contains { win in
+            win !== closing
+                && isSettingsWindow(win)
+                && (win.isVisible || win.isMiniaturized)
+        }
+    }
+
+    func syncWindowVisibilityFlags(excluding closing: NSWindow? = nil) {
+        store.isMainWindowVisible = NSApp.windows.contains { win in
+            win !== closing
+                && isMainDashboardWindow(win)
+                && win.isVisible
+                && win.occlusionState.contains(.visible)
+        }
+        store.isDashboardWindowVisible = NSApp.windows.contains { win in
+            win !== closing
+                && isStandaloneDashboardWindow(win)
+                && win.isVisible
+                && win.occlusionState.contains(.visible)
+        }
+        store.isSettingsWindowVisible = NSApp.windows.contains { win in
+            win !== closing
+                && isSettingsWindow(win)
+                && win.isVisible
+                && win.occlusionState.contains(.visible)
+        }
+    }
+
     func syncDockIconPolicy(excluding closing: NSWindow? = nil) {
         guard let app = NSApp else { return }
         let desired: NSApplication.ActivationPolicy
@@ -187,6 +230,7 @@ final class VelumAppRuntime {
             let hasAny =
                 hasVisibleMainWindow(excluding: closing)
                 || hasVisibleDashboardWindow(excluding: closing)
+                || hasVisibleSettingsWindow(excluding: closing)
             desired = hasAny ? .regular : .accessory
         }
         if app.activationPolicy() != desired {
@@ -195,8 +239,7 @@ final class VelumAppRuntime {
     }
 
     private func handleWindowWillClose(_ closing: NSWindow?) {
-        store.isMainWindowVisible = hasVisibleMainWindow(excluding: closing)
-        store.isDashboardWindowVisible = hasVisibleDashboardWindow(excluding: closing)
+        syncWindowVisibilityFlags(excluding: closing)
         if preferences.dockIconPolicy == .whenMainWindowOpen {
             syncDockIconPolicy(excluding: closing)
         }
@@ -358,6 +401,7 @@ final class VelumAppRuntime {
             }
         }
         NSApp.activate(ignoringOtherApps: true)
+        store.isSettingsWindowVisible = true
         if let settingsWindow {
             preferences.applyToWindow(settingsWindow)
             settingsToolbarController?.syncToolbarSelection()
@@ -365,6 +409,7 @@ final class VelumAppRuntime {
                 settingsWindow.deminiaturize(nil)
             }
             settingsWindow.makeKeyAndOrderFront(nil)
+            syncDockIconPolicy()
             return
         }
         let hosting = NSHostingController(
@@ -392,6 +437,7 @@ final class VelumAppRuntime {
         window.makeKeyAndOrderFront(nil)
         self.settingsToolbarController = toolbarController
         self.settingsWindow = window
+        syncDockIconPolicy()
     }
 
     func openCommandPalette() {
@@ -453,26 +499,52 @@ private struct StandaloneDashboardRootView: View {
     @Bindable var preferences: VelumPreferences
 
     var body: some View {
-        ActivityDashboardView(store: store, navigation: navigation)
-            .preferredColorScheme(preferences.preferredColorScheme)
-            .sheet(item: $navigation.pendingRuleSeed) { seed in
-                RuleEditorSheet(store: store, seed: seed) {
-                    navigation.pendingRuleSeed = nil
+        VStack(spacing: 0) {
+            if let err = store.lastError, !err.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(err)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Dismiss") { store.dismissError() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.12))
+                Divider()
             }
-            .onAppear {
-                store.isDashboardWindowVisible = true
-                store.startPolling()
+
+            ActivityDashboardView(store: store, navigation: navigation)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .preferredColorScheme(preferences.effectiveColorScheme)
+        .environment(\.colorScheme, preferences.effectiveColorScheme)
+        .sheet(item: $navigation.pendingRuleSeed) { seed in
+            RuleEditorSheet(store: store, seed: seed) {
+                navigation.pendingRuleSeed = nil
             }
-            .onDisappear {
-                store.isDashboardWindowVisible = false
-            }
+            .velumPresentationAppearance()
+        }
+        .onAppear {
+            store.isDashboardWindowVisible = true
+            store.startPolling()
+        }
+        .onDisappear {
+            store.isDashboardWindowVisible = false
+        }
     }
 }
 
 /// Standalone root wrapper for `Velum Settings` (`Cmd+,`) binding `@Observable`
-/// `VelumPreferences.preferredColorScheme` directly onto the `NSHostingController` root so live
-/// theme toggles update Settings immediately without touching `NSApp.appearance` (`V011`).
+/// `VelumPreferences.effectiveColorScheme` directly onto the `NSHostingController` root so live
+/// theme toggles (including `.light -> .auto`) update Settings immediately without touching
+/// `NSApp.appearance` (`V011`).
 private struct SettingsRootView: View {
     @Bindable var store: VelumStore
     @Bindable var navigation: VelumNavigationState
@@ -484,14 +556,22 @@ private struct SettingsRootView: View {
             navigation: navigation,
             usesExternalToolbarTabs: true
         )
-        .preferredColorScheme(preferences.preferredColorScheme)
+        .preferredColorScheme(preferences.effectiveColorScheme)
+        .environment(\.colorScheme, preferences.effectiveColorScheme)
+        .onAppear {
+            store.isSettingsWindowVisible = true
+            store.startPolling()
+        }
+        .onDisappear {
+            store.isSettingsWindowVisible = false
+        }
     }
 }
 
 /// SwiftUI view wrapper capturing `@Environment(\.openWindow)` so menu bar actions can reopen the
 /// main `Window("Velum", id: "main")` scene reliably even after the user closes it. Applying
-/// `.preferredColorScheme` at the root eliminates the initial Light-to-Dark flash before
-/// `onAppear` configures the AppKit window chrome (`V011`).
+/// `.preferredColorScheme` + `.environment(\.colorScheme)` at the root eliminates the initial
+/// Light-to-Dark flash and guarantees `.light -> .auto` resets cleanly (`V011`).
 private struct MainWindowRootView: View {
     @Environment(\.openWindow) private var openWindow
     let runtime: VelumAppRuntime
@@ -499,7 +579,8 @@ private struct MainWindowRootView: View {
 
     var body: some View {
         VelumDashboardView(store: runtime.store, navigation: runtime.navigation)
-            .preferredColorScheme(preferences.preferredColorScheme)
+            .preferredColorScheme(preferences.effectiveColorScheme)
+            .environment(\.colorScheme, preferences.effectiveColorScheme)
             .onAppear {
                 runtime.openMainWindowAction = {
                     openWindow(id: "main")
@@ -572,7 +653,7 @@ struct VelumMacApplication: App {
 
                 Divider()
 
-                Button("Quick Switcher...") {
+                Button("Quick Switcher") {
                     VelumAppRuntime.shared.openCommandPalette()
                 }
                 .keyboardShortcut("k", modifiers: .command)
@@ -582,10 +663,34 @@ struct VelumMacApplication: App {
                 }
                 .keyboardShortcut("f", modifiers: .command)
 
+                Divider()
+
+                Button("Enhanced Mode") {
+                    let store = VelumAppRuntime.shared.store
+                    let next = !(store.overview?.enhancedModeEnabled ?? false)
+                    Task { await store.setEnhancedMode(next) }
+                }
+                .keyboardShortcut("e", modifiers: .command)
+
                 Button("Reload Profile") {
                     Task { await VelumAppRuntime.shared.store.reloadProfile() }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+
+                Button("Restart Engine") {
+                    let store = VelumAppRuntime.shared.store
+                    Task {
+                        await store.refreshExternalResources(name: nil, fetchRemote: true)
+                        await store.reloadProfile()
+                    }
+                }
+                .keyboardShortcut("r", modifiers: [.command, .option])
+            }
+
+            CommandGroup(replacing: .windowSize) {
+                Button("Zoom") {
+                    NSApp.keyWindow?.performZoom(nil)
+                }
             }
 
             CommandGroup(after: .windowArrangement) {

@@ -52,6 +52,8 @@ public struct ProxyEditorSheet: View {
     @State private var testingLatency: Bool = false
     @State private var latencyStatusText: String? = nil
     @State private var latencyIsError: Bool = false
+    @State private var temporaryTestProxyName: String? = nil
+    @State private var didSaveProxy: Bool = false
 
     private static let builtinTargets = ["direct", "reject", "reject-tinygif", "reject-drop"]
 
@@ -207,7 +209,7 @@ public struct ProxyEditorSheet: View {
             Divider()
 
             HStack(spacing: 10) {
-                Button("Test Current Settings...") {
+                Button("Test Current Settings") {
                     testCurrentSettings()
                 }
                 .buttonStyle(.bordered)
@@ -228,8 +230,12 @@ public struct ProxyEditorSheet: View {
                 }
 
                 Spacer()
-                Button("Cancel") { isPresented = false }
-                    .buttonStyle(.bordered)
+                Button("Cancel") {
+                    cleanupTemporaryTestProxyIfNeeded()
+                    isPresented = false
+                }
+                .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
                 Button("Done") { saveProxy() }
                     .buttonStyle(.borderedProminent)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -239,8 +245,15 @@ public struct ProxyEditorSheet: View {
         #if os(macOS)
         .frame(minWidth: 640)
         #endif
+        .onAppear { store.dismissError() }
+        .onDisappear {
+            if !didSaveProxy {
+                cleanupTemporaryTestProxyIfNeeded()
+            }
+        }
         .sheet(isPresented: $showShareLinkSheet) {
             shareLinkImportSheet
+                .velumPresentationAppearance()
         }
     }
 
@@ -363,6 +376,7 @@ public struct ProxyEditorSheet: View {
                 Spacer()
                 Button("Cancel") { showShareLinkSheet = false }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("Apply") { applyShareLink() }
                     .buttonStyle(.borderedProminent)
                     .disabled(shareLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -433,40 +447,35 @@ public struct ProxyEditorSheet: View {
         }
     }
 
-    private func saveProxy() {
+    private enum ProxySpecBuildResult {
+        case valid(name: String, spec: String)
+        case invalid(String)
+    }
+
+    /// Validates all form fields and builds `(proxyName, specRhs)` for both `saveProxy()` and
+    /// `testCurrentSettings()`, returning an error message when validation fails (`V011`).
+    private func buildValidatedProxySpec() -> ProxySpecBuildResult {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isValidSurgeIdentifier(trimmedName) else {
-            store.lastError = "Invalid proxy name: cannot be empty or contain '=', CR, or LF."
-            return
+            return .invalid("Invalid proxy name: cannot be empty or contain '=', CR, or LF.")
         }
         if protocolKind == "builtin" {
-            store.dismissError()
-            Task {
-                if await store.applyMutations([
-                    .upsertProxy(name: trimmedName, specRhs: builtinTarget)
-                ]) {
-                    isPresented = false
-                }
-            }
-            return
+            return .valid(name: trimmedName, spec: builtinTarget)
         }
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedHost.isEmpty, !trimmedHost.contains("\r"), !trimmedHost.contains("\n") else {
-            store.lastError = "Server host must be a non-empty single-line hostname or IP."
-            return
+            return .invalid("Server host must be a non-empty single-line hostname or IP.")
         }
         let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsedPort = UInt16(trimmedPort), parsedPort > 0 else {
-            store.lastError = "Port must be an integer between 1 and 65535."
-            return
+            return .invalid("Port must be an integer between 1 and 65535.")
         }
 
         var parts = [protocolKind, formatSurgeValue(trimmedHost), String(parsedPort)]
 
         if protocolKind == "ss" {
             guard !password.isEmpty else {
-                store.lastError = "Shadowsocks password / PSK must not be empty."
-                return
+                return .invalid("Shadowsocks password / PSK must not be empty.")
             }
             parts.append("encrypt-method=\(ssCipher.surgeMethodName)")
             parts.append("password=\(formatSurgeValue(password))")
@@ -480,31 +489,25 @@ public struct ProxyEditorSheet: View {
         } else {
             let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedUser.isEmpty != !password.isEmpty {
-                store.lastError = "Username and password must both be set or both left empty."
-                return
+                return .invalid("Username and password must both be set or both left empty.")
             }
             if !trimmedUser.isEmpty && trimmedUser.contains(":") {
-                store.lastError = "Username must not contain ':'."
-                return
+                return .invalid("Username must not contain ':'.")
             }
             let trimmedSni = sni.trimmingCharacters(in: .whitespacesAndNewlines)
             if velumIsIpLiteral(trimmedHost) && trimmedSni.isEmpty {
-                store.lastError = "TLS SNI is required when server host is an IP literal."
-                return
+                return .invalid("TLS SNI is required when server host is an IP literal.")
             }
             let trimmedCertPin = certPin.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedMlDsaPin = mlDsaPin.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedCertPin.isEmpty && !trimmedMlDsaPin.isEmpty {
-                store.lastError = "SHA-256 Leaf Pin and ML-DSA Leaf Pin are mutually exclusive."
-                return
+                return .invalid("SHA-256 Leaf Pin and ML-DSA Leaf Pin are mutually exclusive.")
             }
             if protocolKind == "bauta" && trimmedCertPin.isEmpty && trimmedMlDsaPin.isEmpty {
-                store.lastError = "bauta requires either a SHA-256 Leaf Pin or an ML-DSA Leaf Pin."
-                return
+                return .invalid("bauta requires either a SHA-256 Leaf Pin or an ML-DSA Leaf Pin.")
             }
             if !mlDsaAlgorithm.isEmpty && trimmedMlDsaPin.isEmpty {
-                store.lastError = "ML-DSA Algorithm requires an ML-DSA Leaf Pin."
-                return
+                return .invalid("ML-DSA Algorithm requires an ML-DSA Leaf Pin.")
             }
             if !trimmedUser.isEmpty {
                 parts.append("username=\(formatSurgeValue(trimmedUser))")
@@ -530,8 +533,7 @@ public struct ProxyEditorSheet: View {
             if protocolKind == "bauta" {
                 let trimmedObf = obfuscationKey.trimmingCharacters(in: .whitespacesAndNewlines)
                 if fec && trimmedObf.isEmpty {
-                    store.lastError = "bauta requires an Obfuscation Key when FEC is enabled."
-                    return
+                    return .invalid("bauta requires an Obfuscation Key when FEC is enabled.")
                 }
                 if !trimmedObf.isEmpty {
                     parts.append("obfuscation-key=\(formatSurgeValue(trimmedObf))")
@@ -539,8 +541,7 @@ public struct ProxyEditorSheet: View {
                 let rttTrim = initialRttMs.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !rttTrim.isEmpty {
                     guard let ms = UInt64(rttTrim), (10...10_000).contains(ms) else {
-                        store.lastError = "Initial RTT must be between 10 and 10000 ms."
-                        return
+                        return .invalid("Initial RTT must be between 10 and 10000 ms.")
                     }
                     parts.append("initial-rtt-ms=\(ms)")
                 }
@@ -549,16 +550,14 @@ public struct ProxyEditorSheet: View {
                     let burst = fecBurstMb.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !burst.isEmpty {
                         guard let mb = UInt32(burst), (1...16).contains(mb) else {
-                            store.lastError = "FEC Burst MB must be between 1 and 16."
-                            return
+                            return .invalid("FEC Burst MB must be between 1 and 16.")
                         }
                         parts.append("fec-burst-mb=\(mb)")
                     }
                     let rate = fecRateMbps.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !rate.isEmpty {
                         guard let mbps = UInt32(rate), (1...32).contains(mbps) else {
-                            store.lastError = "FEC Rate Mbps must be between 1 and 32."
-                            return
+                            return .invalid("FEC Rate Mbps must be between 1 and 32.")
                         }
                         parts.append("fec-rate-mbps=\(mbps)")
                     }
@@ -583,86 +582,39 @@ public struct ProxyEditorSheet: View {
             parts.append("underlying-proxy=\(formatSurgeValue(trimmedUnderlying))")
         }
 
-        let spec = parts.joined(separator: ", ")
-        store.dismissError()
+        return .valid(name: trimmedName, spec: parts.joined(separator: ", "))
+    }
+
+    private func cleanupTemporaryTestProxyIfNeeded() {
+        guard let tempName = temporaryTestProxyName else { return }
+        temporaryTestProxyName = nil
         Task {
-            if await store.applyMutations([.upsertProxy(name: trimmedName, specRhs: spec)]) {
-                isPresented = false
-            }
+            _ = await store.applyMutations([.removeProxy(name: tempName)])
         }
     }
 
-    private func buildSpecForTest() -> (String, String)? {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isValidSurgeIdentifier(trimmedName) else { return nil }
-        if protocolKind == "builtin" {
-            return (trimmedName, builtinTarget)
-        }
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty,
-              let parsedPort = UInt16(trimmedPort),
-              parsedPort > 0
-        else { return nil }
-
-        var parts = [protocolKind, formatSurgeValue(trimmedHost), String(parsedPort)]
-        if protocolKind == "ss" {
-            guard !password.isEmpty else { return nil }
-            parts.append("encrypt-method=\(ssCipher.surgeMethodName)")
-            parts.append("password=\(formatSurgeValue(password))")
-            parts.append("udp-relay=\(udpRelay ? "true" : "false")")
-            if ssCipher.surgeMethodName.hasPrefix("2022-") {
-                let trimmedEih = ssEihKeys.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedEih.isEmpty { parts.append("eih=\(formatSurgeValue(trimmedEih))") }
+    private func saveProxy() {
+        switch buildValidatedProxySpec() {
+        case let .invalid(message):
+            store.lastError = message
+        case let .valid(builtName, builtSpec):
+            store.dismissError()
+            var mutations: [ConfigMutation] = []
+            if let existing, existing.name != builtName {
+                mutations.append(.removeProxy(name: existing.name))
             }
-        } else {
-            let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedUser.isEmpty != !password.isEmpty { return nil }
-            if !trimmedUser.isEmpty {
-                parts.append("username=\(formatSurgeValue(trimmedUser))")
-                parts.append("password=\(formatSurgeValue(password))")
+            if let tempName = temporaryTestProxyName, tempName != builtName {
+                mutations.append(.removeProxy(name: tempName))
             }
-            let trimmedSni = sni.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedSni.isEmpty { parts.append("sni=\(formatSurgeValue(trimmedSni))") }
-            let trimmedCertPin = certPin.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedCertPin.isEmpty {
-                parts.append("server-cert-fingerprint-sha256=\(formatSurgeValue(trimmedCertPin))")
-            }
-            let trimmedMlDsaPin = mlDsaPin.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedMlDsaPin.isEmpty {
-                parts.append("ml-dsa-cert-fingerprint-sha256=\(formatSurgeValue(trimmedMlDsaPin))")
-            }
-            if !mlDsaAlgorithm.isEmpty {
-                parts.append("ml-dsa-algorithm=\(mlDsaAlgorithm)")
-            }
-            let trimmedEch = echConfig.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedEch.isEmpty { parts.append("ech-config=\(formatSurgeValue(trimmedEch))") }
-            if datapath != "auto" && !datapath.isEmpty {
-                parts.append("datapath=\(datapath)")
-            }
-            if protocolKind == "bauta" {
-                let trimmedObf = obfuscationKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedObf.isEmpty {
-                    parts.append("obfuscation-key=\(formatSurgeValue(trimmedObf))")
+            mutations.append(.upsertProxy(name: builtName, specRhs: builtSpec))
+            Task {
+                if await store.applyMutations(mutations) {
+                    temporaryTestProxyName = nil
+                    didSaveProxy = true
+                    isPresented = false
                 }
-                let rttTrim = initialRttMs.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let ms = UInt64(rttTrim), (10...10_000).contains(ms) {
-                    parts.append("initial-rtt-ms=\(ms)")
-                }
-                if fec { parts.append("fec=true") }
             }
         }
-        if !ipVersion.isEmpty { parts.append("ip-version=\(ipVersion)") }
-        if !blockQuic.isEmpty { parts.append("block-quic=\(blockQuic)") }
-        let trimmedInterface = networkInterface.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedInterface.isEmpty {
-            parts.append("interface=\(formatSurgeValue(trimmedInterface))")
-        }
-        let trimmedUnderlying = underlyingProxy.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedUnderlying.isEmpty {
-            parts.append("underlying-proxy=\(formatSurgeValue(trimmedUnderlying))")
-        }
-        return (trimmedName, parts.joined(separator: ", "))
     }
 
     private func testCurrentSettings() {
@@ -673,23 +625,31 @@ public struct ProxyEditorSheet: View {
         latencyIsError = false
         Task {
             defer { testingLatency = false }
-            let isExisting = existing?.name == trimmedName
-            if !isExisting {
-                guard let (policyName, spec) = buildSpecForTest() else {
-                    latencyStatusText = "Complete required fields before testing"
+            let isUnchangedExisting = existing?.name == trimmedName
+            var probeName = trimmedName
+            if !isUnchangedExisting {
+                switch buildValidatedProxySpec() {
+                case let .invalid(message):
+                    latencyStatusText = message
                     latencyIsError = true
                     return
-                }
-                let saved = await store.applyMutations([
-                    .upsertProxy(name: policyName, specRhs: spec)
-                ])
-                guard saved else {
-                    latencyStatusText = store.lastError ?? "Failed to apply settings"
-                    latencyIsError = true
-                    return
+                case let .valid(builtName, builtSpec):
+                    var mutations: [ConfigMutation] = []
+                    if let prevTemp = temporaryTestProxyName, prevTemp != builtName {
+                        mutations.append(.removeProxy(name: prevTemp))
+                    }
+                    mutations.append(.upsertProxy(name: builtName, specRhs: builtSpec))
+                    let saved = await store.applyMutations(mutations)
+                    guard saved else {
+                        latencyStatusText = store.lastError ?? "Failed to apply settings"
+                        latencyIsError = true
+                        return
+                    }
+                    temporaryTestProxyName = builtName
+                    probeName = builtName
                 }
             }
-            let results = await store.testPolicyLatency(policy: trimmedName, udp: false)
+            let results = await store.testPolicyLatency(policy: probeName, udp: false)
             if let first = results.first {
                 if let rtt = first.tcpRttMs {
                     latencyStatusText = "\(rtt) ms"
@@ -966,6 +926,7 @@ public struct ProxyGroupEditorSheet: View {
                 Spacer()
                 Button("Cancel") { isPresented = false }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("Save Group") { saveGroup() }
                     .buttonStyle(.borderedProminent)
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -975,6 +936,7 @@ public struct ProxyGroupEditorSheet: View {
         #if os(macOS)
         .frame(minWidth: 560)
         #endif
+        .onAppear { store.dismissError() }
     }
 
     private var groupAdvancedFields: some View {
@@ -1129,14 +1091,19 @@ public struct ProxyGroupEditorSheet: View {
         }
 
         store.dismissError()
+        var mutations: [ConfigMutation] = []
+        if let existing, existing.name != trimmedName {
+            mutations.append(.removeProxyGroup(name: existing.name))
+        }
+        mutations.append(
+            .upsertProxyGroup(
+                name: trimmedName,
+                specRhs: parts.joined(separator: ", "),
+                preservePolicyPaths: keepExistingPolicyPaths
+            )
+        )
         Task {
-            if await store.applyMutations([
-                .upsertProxyGroup(
-                    name: trimmedName,
-                    specRhs: parts.joined(separator: ", "),
-                    preservePolicyPaths: keepExistingPolicyPaths
-                )
-            ]) {
+            if await store.applyMutations(mutations) {
                 isPresented = false
             }
         }
@@ -2362,6 +2329,7 @@ public struct RuleEditorSheet: View {
 
                 Button("Cancel") { onDismiss() }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                     #if !os(tvOS)
                     .keyboardShortcut(.cancelAction)
                     #endif
@@ -3361,6 +3329,7 @@ public struct SurgeImportWizardSheet: View {
                 #endif
                 Button("Close") { isPresented = false }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
             }
 
             SheetErrorBanner(store: store)
@@ -3639,7 +3608,7 @@ public struct SurgeImportWizardSheet: View {
 
 // MARK: - Shared Helpers
 
-private struct SheetErrorBanner: View {
+struct SheetErrorBanner: View {
     @Bindable var store: VelumStore
 
     var body: some View {

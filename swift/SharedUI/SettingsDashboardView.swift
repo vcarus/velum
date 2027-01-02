@@ -215,6 +215,26 @@ public struct SettingsDashboardView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            if let err = store.lastError, !err.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Dismiss") { store.dismissError() }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.10))
+                Divider()
+            }
+
             if usesExternalToolbarTabs {
                 activeTabContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -267,12 +287,18 @@ public struct SettingsDashboardView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-
-            Divider()
-            statusFooter
         }
         #if os(macOS)
         .frame(minWidth: 660, idealWidth: 680, minHeight: 500, idealHeight: 520)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if let win = note.object as? NSWindow,
+               win.identifier?.rawValue == "settings",
+               let activeField = focusedField
+            {
+                focusedField = nil
+                commitField(activeField)
+            }
+        }
         #endif
         .task {
             await store.refreshCompiledProfile()
@@ -281,6 +307,12 @@ public struct SettingsDashboardView: View {
             await store.refreshEnginePerformance()
             syncLaunchAtLoginStatus()
             hydrate()
+        }
+        .onChange(of: navigation.settingsTab) { _, _ in
+            if let activeField = focusedField {
+                focusedField = nil
+                commitField(activeField)
+            }
         }
         .onChange(of: store.activeProfileName) { _, _ in
             focusedField = nil
@@ -301,49 +333,6 @@ public struct SettingsDashboardView: View {
                 commitField(previous)
             }
         }
-    }
-
-    // MARK: - Status Footer
-
-    private var statusFooter: some View {
-        HStack(spacing: 8) {
-            if let err = store.lastError, !err.isEmpty {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .lineLimit(1)
-                Spacer()
-                Button("Dismiss") { store.dismissError() }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-            } else if let msg = saveIndicatorMessage {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.green)
-                Text(msg)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            } else if navigation.settingsTab == .appearance {
-                Text("Appearance and menu bar preferences apply immediately.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            } else {
-                Text("Changes apply immediately to \(store.activeProfileName.isEmpty ? "the active profile" : "\(store.activeProfileName).conf").")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        #if !os(tvOS)
-        .background(.bar)
-        #endif
     }
 
     // MARK: - Tab 1: General
@@ -400,9 +389,9 @@ public struct SettingsDashboardView: View {
                         .foregroundStyle(.secondary)
                     Button("Update Now") {
                         Task {
-                            await store.refreshExternalResources(name: "geoip-mmdb", fetchRemote: true)
-                            await store.refreshDaemonSettings()
-                            flashSaved("GeoIP updated")
+                            if await store.updateGeoIpDatabase() {
+                                flashSaved("GeoIP updated")
+                            }
                         }
                     }
                     .buttonStyle(.bordered)
@@ -708,17 +697,6 @@ public struct SettingsDashboardView: View {
                     field: .tunExcludedRoutes,
                     helpText: "Profile key: [General] tun-excluded-routes"
                 )
-
-                HStack {
-                    Text("Live utun Interface")
-                        .font(.body)
-                    Spacer()
-                    let iface = store.overview?.utunInterface ?? "Inactive"
-                    let mtu = store.overview?.utunMtu.map { "MTU \($0)" } ?? ""
-                    Text(mtu.isEmpty ? iface : "\(iface) \u{00B7} \(mtu)")
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
             }
         }
         .formStyle(.grouped)
@@ -761,8 +739,8 @@ public struct SettingsDashboardView: View {
                 }
 
                 stackedInputRow(
-                    "Encrypted DNS (Tier-1 DoQ)",
-                    subtitle: "Direct DNS-over-QUIC resolvers",
+                    "Encrypted DNS (Direct)",
+                    subtitle: "DoQ resolvers for DIRECT traffic, proxy servers, and Always Real-IP",
                     prompt: "quic://223.5.5.5",
                     text: $encryptedDns,
                     field: .encryptedDns,
@@ -770,8 +748,8 @@ public struct SettingsDashboardView: View {
                 )
 
                 stackedInputRow(
-                    "Proxied Rule DNS (Tier-2)",
-                    subtitle: "Remote DoQ resolvers queried through proxy",
+                    "Remote DNS for IP Rules (Optional)",
+                    subtitle: "Queried via proxy for non-no-resolve IP/GEOIP rules; leave empty for zero-RTT Fake-IP",
                     prompt: "quic://dns.adguard-dns.com",
                     text: $ruleDns,
                     field: .ruleDns,

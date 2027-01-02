@@ -64,6 +64,7 @@ public struct VelumIOSRootView: View {
             RuleEditorSheet(store: store, seed: seed) {
                 navigation.pendingRuleSeed = nil
             }
+            .velumPresentationAppearance()
         }
     }
 }

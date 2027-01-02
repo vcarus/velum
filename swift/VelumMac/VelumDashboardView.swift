@@ -78,6 +78,7 @@ public struct VelumDashboardView: View {
             RuleEditorSheet(store: store, seed: seed) {
                 navigation.pendingRuleSeed = nil
             }
+            .velumPresentationAppearance()
         }
         .onAppear {
             store.isMainWindowVisible = true

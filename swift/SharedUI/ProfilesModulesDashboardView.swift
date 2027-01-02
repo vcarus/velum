@@ -86,28 +86,50 @@ public struct ProfilesDashboardView: View {
         #if os(macOS)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                VelumToolbarSecondaryButton(title: "New Profile...", systemImage: "plus") {
-                    newProfileName = suggestedProfileName()
-                    showCreateSheet = true
+                Menu {
+                    Button("New Profile...") {
+                        store.dismissError()
+                        newProfileName = suggestedProfileName()
+                        showCreateSheet = true
+                    }
+                    Button("Import Surge...") {
+                        store.dismissError()
+                        showImportWizard = true
+                    }
+                    Button("From URL...") {
+                        store.dismissError()
+                        remoteProfileUrl = ""
+                        remoteProfileName = ""
+                        activateInstalledProfile = true
+                        showInstallUrlSheet = true
+                    }
+                    Divider()
+                    Button("Clean Surge Items") {
+                        runSanitize(name: nil)
+                    }
+                    .disabled(store.isBusy)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Profile")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(Color.primary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(0.07))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                    )
                 }
-
-                VelumToolbarSecondaryButton(title: "Import Surge...") {
-                    showImportWizard = true
-                }
-
-                VelumToolbarSecondaryButton(title: "From URL...") {
-                    remoteProfileUrl = ""
-                    remoteProfileName = ""
-                    activateInstalledProfile = true
-                    showInstallUrlSheet = true
-                }
-
-                VelumToolbarSecondaryButton(
-                    title: "Clean Surge Items",
-                    isDisabled: store.isBusy
-                ) {
-                    runSanitize(name: nil)
-                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Create, Import, or Clean Profiles")
 
                 VelumToolbarSecondaryButton(
                     title: "Revert",
@@ -135,12 +157,15 @@ public struct ProfilesDashboardView: View {
         }
         .sheet(isPresented: $showImportWizard) {
             SurgeImportWizardSheet(store: store, isPresented: $showImportWizard)
+                .velumPresentationAppearance()
         }
         .sheet(isPresented: $showCreateSheet) {
             createProfileSheet
+                .velumPresentationAppearance()
         }
         .sheet(isPresented: $showInstallUrlSheet) {
             installFromUrlSheet
+                .velumPresentationAppearance()
         }
         .alert("Unsaved Changes in \(currentFilenameLabel)", isPresented: $showUnsavedSwitchAlert) {
             Button("Save & Switch") {
@@ -666,12 +691,14 @@ public struct ProfilesDashboardView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("New Profile")
                 .font(.headline)
+            SheetErrorBanner(store: store)
             TextField("Profile Name", text: $newProfileName)
                 .velumRoundedTextField()
             HStack {
                 Spacer()
                 Button("Cancel") { showCreateSheet = false }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("Create") {
                     let trimmed = newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
@@ -691,12 +718,14 @@ public struct ProfilesDashboardView: View {
         #if os(macOS)
         .frame(minWidth: 340)
         #endif
+        .onAppear { store.dismissError() }
     }
 
     private var installFromUrlSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Install Profile from URL")
                 .font(.headline)
+            SheetErrorBanner(store: store)
             TextField("https://example.com/profile.conf", text: $remoteProfileUrl)
                 .velumRoundedTextField()
                 .font(.caption.monospaced())
@@ -707,6 +736,7 @@ public struct ProfilesDashboardView: View {
                 Spacer()
                 Button("Cancel") { showInstallUrlSheet = false }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("Install") {
                     let url = remoteProfileUrl.trimmingCharacters(in: .whitespacesAndNewlines)
                     let nameTrim = remoteProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -731,6 +761,7 @@ public struct ProfilesDashboardView: View {
         #if os(macOS)
         .frame(minWidth: 440)
         #endif
+        .onAppear { store.dismissError() }
     }
 
     private func suggestedProfileName() -> String {
@@ -833,6 +864,8 @@ public struct ModulesAndHostsDashboardView: View {
     @State private var isLoadingModuleSource: Bool = false
     @State private var moduleSourceSavedNotice: Bool = false
     @State private var updatingModuleTarget: String? = nil
+    @State private var pendingModuleSelectionId: String? = nil
+    @State private var showUnsavedModuleSwitchAlert: Bool = false
 
     // Local [Host] state
     @State private var showAddHostSheet: Bool = false
@@ -909,12 +942,12 @@ public struct ModulesAndHostsDashboardView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                if subSection == .modules {
+                if subSection == .modules && hasRemoteModules {
                     VelumToolbarSecondaryButton(
                         title: updatingModuleTarget == "__all__" ? "Updating..." : "Update All",
                         systemImage: "arrow.clockwise",
                         helpText: "Refresh all remote HTTP(S) modules (also auto-checked every 12h)",
-                        isDisabled: store.isBusy || updatingModuleTarget != nil || !hasRemoteModules
+                        isDisabled: store.isBusy || updatingModuleTarget != nil
                     ) {
                         triggerRemoteModuleRefresh(id: nil)
                     }
@@ -942,9 +975,25 @@ public struct ModulesAndHostsDashboardView: View {
         }
         .sheet(isPresented: $showInstallModuleSheet) {
             InstallSgModuleSheet(store: store, isPresented: $showInstallModuleSheet)
+                .velumPresentationAppearance()
         }
         .sheet(isPresented: $showAddHostSheet) {
             hostEditorSheet
+                .velumPresentationAppearance()
+        }
+        .alert("Unsaved Changes in Module Source", isPresented: $showUnsavedModuleSwitchAlert) {
+            Button("Discard Changes", role: .destructive) {
+                moduleSourceDraft = moduleSourceOriginal
+                if let next = pendingModuleSelectionId {
+                    selectedModuleId = next
+                }
+                pendingModuleSelectionId = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingModuleSelectionId = nil
+            }
+        } message: {
+            Text("Discard your unsaved .sgmodule edits before switching to another module?")
         }
     }
 
@@ -1080,8 +1129,26 @@ public struct ModulesAndHostsDashboardView: View {
         }
     }
 
+    private var moduleSelectionBinding: Binding<String?> {
+        Binding(
+            get: { selectedModuleId },
+            set: { next in
+                guard next != selectedModuleId else { return }
+                if let loadedId = loadedModuleSourceId,
+                   loadedId == selectedModule?.id,
+                   moduleSourceDraft != moduleSourceOriginal
+                {
+                    pendingModuleSelectionId = next
+                    showUnsavedModuleSwitchAlert = true
+                } else {
+                    selectedModuleId = next
+                }
+            }
+        )
+    }
+
     private var moduleListPane: some View {
-        List(store.modules, selection: $selectedModuleId) { mod in
+        List(store.modules, selection: moduleSelectionBinding) { mod in
             let isSelected = selectedModule?.id == mod.id
             let info = Self.describeOverlay(for: mod)
             let subtitleWithTime: String = {
@@ -1552,6 +1619,7 @@ public struct ModulesAndHostsDashboardView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(editingOriginalHost == nil ? "Add [Host] Mapping" : "Edit [Host] Mapping")
                 .font(.headline)
+            SheetErrorBanner(store: store)
             TextField("Host pattern (e.g. *.lan or router.local)", text: $newHostPattern)
                 .velumRoundedTextField()
                 .font(.caption.monospaced())
@@ -1562,6 +1630,7 @@ public struct ModulesAndHostsDashboardView: View {
                 Spacer()
                 Button("Cancel") { showAddHostSheet = false }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("Save") {
                     saveHostMapping()
                 }
@@ -1577,6 +1646,7 @@ public struct ModulesAndHostsDashboardView: View {
         #if os(macOS)
         .frame(minWidth: 420)
         #endif
+        .onAppear { store.dismissError() }
     }
 
     private func saveHostMapping() {

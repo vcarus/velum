@@ -168,6 +168,7 @@ public struct RulesDashboardView: View {
                     }
                     .popover(isPresented: $showSimulatorPopover, arrowEdge: .bottom) {
                         simulatorPopoverContent
+                            .velumPresentationAppearance()
                     }
                 }
 
@@ -219,6 +220,7 @@ public struct RulesDashboardView: View {
             RuleEditorSheet(store: store, seed: seed) {
                 localRuleSeed = nil
             }
+            .velumPresentationAppearance()
         }
     }
 

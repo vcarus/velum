@@ -66,7 +66,7 @@ public struct ActivityDashboardView: View {
         var map: [String: (path: String?, count: Int, active: Bool)] = [:]
         for conn in store.connections {
             if scope == .active && !conn.active { continue }
-            let name = conn.processName ?? "System / Unknown"
+            let name = conn.clientDisplayName
             let cur = map[name] ?? (conn.processPath, 0, false)
             map[name] = (cur.path ?? conn.processPath, cur.count + 1, cur.active || conn.active)
         }
@@ -86,8 +86,9 @@ public struct ActivityDashboardView: View {
     }
 
     private var filteredConnections: [ConnectionSnapshot] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let selectedClient = activeClientFilter
+        let queryHasColon = query.contains(":")
         return store.connections.filter { conn in
             if scope == .active && !conn.active {
                 return false
@@ -95,24 +96,24 @@ public struct ActivityDashboardView: View {
             if !policyFilter.isEmpty && conn.ruleAction != policyFilter {
                 return false
             }
-            if let selectedClient {
-                let proc = conn.processName ?? "System / Unknown"
-                if proc != selectedClient {
-                    return false
-                }
+            if let selectedClient, conn.clientDisplayName != selectedClient {
+                return false
             }
             if !query.isEmpty {
-                let haystacks: [String] = [
-                    conn.targetHost,
-                    "\(conn.targetHost):\(conn.targetPort)",
-                    conn.processName ?? "",
-                    conn.ruleSummary,
-                    conn.ruleAction,
-                    conn.outboundChain.joined(separator: " "),
-                ]
-                if !haystacks.contains(where: { $0.lowercased().contains(query) }) {
-                    return false
+                if conn.targetHost.localizedCaseInsensitiveContains(query)
+                    || conn.clientDisplayName.localizedCaseInsensitiveContains(query)
+                    || conn.ruleSummary.localizedCaseInsensitiveContains(query)
+                    || conn.ruleAction.localizedCaseInsensitiveContains(query)
+                    || conn.outboundChain.contains(where: { $0.localizedCaseInsensitiveContains(query) })
+                {
+                    return true
                 }
+                if queryHasColon,
+                   "\(conn.targetHost):\(conn.targetPort)".localizedCaseInsensitiveContains(query)
+                {
+                    return true
+                }
+                return false
             }
             return true
         }
@@ -236,6 +237,7 @@ public struct ActivityDashboardView: View {
             RuleEditorSheet(store: store, seed: seed) {
                 localRuleSeed = nil
             }
+            .velumPresentationAppearance()
         }
     }
 
@@ -342,12 +344,24 @@ public struct ActivityDashboardView: View {
                     Divider()
                     DecisionInspectorView(
                         connection: selected,
-                        liveRate: store.flowRates[selected.flowId],
+                        liveRate: store.displayedFlowRates[selected.flowId],
                         primaryInterface: store.overview?.primaryInterface,
                         onCreateHostRule: { conn in
                             triggerRuleCreator(Self.makeFlowRuleSeed(for: conn))
                         },
-                        onCreateProcessRule: nil,
+                        onCreateProcessRule: { conn in
+                            guard let proc = conn.processName, !proc.isEmpty else { return }
+                            let hostKind = HostLiteralClassifier.classify(conn.targetHost)
+                            triggerRuleCreator(
+                                RuleCreationSeed(
+                                    kind: .processName,
+                                    pattern: proc,
+                                    suggestedPolicy: conn.ruleAction,
+                                    contextHost: hostKind == .domain ? conn.targetHost : nil,
+                                    contextProcessName: proc
+                                )
+                            )
+                        },
                         onKill: { flowId in
                             Task { await store.killConnection(flowId: flowId) }
                         },
@@ -370,38 +384,14 @@ public struct ActivityDashboardView: View {
     }
 
     /// Builds a smart `RuleCreationSeed` from a flow (using `IP-CIDR` / `IP-CIDR6` when the target
-    /// is an IP literal and `DOMAIN-SUFFIX` when it is a hostname) while carrying both host and
-    /// process context so switching `Rule Type` inside `RuleEditorSheet` auto-fills seamlessly
-    /// (`V011`).
+    /// is an IP literal and registrable `DOMAIN-SUFFIX` when it is a hostname) while carrying both
+    /// host and process context so switching `Rule Type` inside `RuleEditorSheet` auto-fills
+    /// seamlessly (`V011`).
     public static func makeFlowRuleSeed(for conn: ConnectionSnapshot) -> RuleCreationSeed {
-        let host = conn.targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isIpv6 = host.contains(":")
-        let ipv4Parts = host.split(separator: ".", omittingEmptySubsequences: false)
-        let isIpv4 = ipv4Parts.count == 4 && ipv4Parts.allSatisfy { UInt8($0) != nil }
-
-        let kind: RuleKind
-        let pattern: String
-        let noResolve: Bool
-        if isIpv4 {
-            kind = .ipCidr
-            pattern = "\(host)/32"
-            noResolve = true
-        } else if isIpv6 {
-            kind = .ipCidr6
-            pattern = "\(host)/128"
-            noResolve = true
-        } else {
-            kind = .domainSuffix
-            pattern = host
-            noResolve = false
-        }
-        return RuleCreationSeed(
-            kind: kind,
-            pattern: pattern,
+        HostLiteralClassifier.suggestedDomainRuleSeed(
+            host: conn.targetHost,
             suggestedPolicy: conn.ruleAction,
-            noResolve: noResolve,
-            contextHost: isIpv4 || isIpv6 ? nil : host,
-            contextProcessName: conn.processName
+            processName: conn.processName
         )
     }
 
@@ -546,7 +536,7 @@ public struct ActivityDashboardView: View {
                 .width(min: 68, ideal: 95, max: 140)
 
                 TableColumn("Up") { conn in
-                    let upBps = store.flowRates[conn.flowId]?.txBps ?? 0
+                    let upBps = store.displayedFlowRates[conn.flowId]?.txBps ?? 0
                     Text(upBps > 0 ? VelumFormatters.compactRate(upBps) : "-")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(upBps > 0 ? Color.accentColor : Color.secondary)
@@ -555,7 +545,7 @@ public struct ActivityDashboardView: View {
                 .width(min: 56, ideal: 70, max: 90)
 
                 TableColumn("Down") { conn in
-                    let downBps = store.flowRates[conn.flowId]?.rxBps ?? 0
+                    let downBps = store.displayedFlowRates[conn.flowId]?.rxBps ?? 0
                     Text(downBps > 0 ? VelumFormatters.compactRate(downBps) : "-")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(downBps > 0 ? Color.accentColor : Color.secondary)
@@ -774,86 +764,114 @@ public struct DecisionInspectorView: View {
 
             Divider()
 
-            ScrollView(.vertical) {
-                HStack(alignment: .top, spacing: 14) {
-                    // Column 1: Endpoint & Process attribution
-                    VStack(alignment: .leading, spacing: 6) {
-                        compactKeyValueRow("Target", "\(conn.targetHost):\(conn.targetPort)")
-                        if let dstIp = conn.dstIp, !dstIp.isEmpty {
-                            compactKeyValueRow("Dest IP", dstIp)
+            GeometryReader { geo in
+                let availWidth = max(geo.size.width - 28, 640)
+                let col1Width = min(max(availWidth * 0.26, 220), 310)
+                let col3Width = min(max(availWidth * 0.27, 268), 336)
+
+                ScrollView(.vertical) {
+                    HStack(alignment: .top, spacing: 14) {
+                        // Column 1: Compact endpoint & process attribution
+                        VStack(alignment: .leading, spacing: 6) {
+                            compactKeyValueRow(
+                                "Target",
+                                "\(conn.targetHost):\(conn.targetPort)",
+                                labelWidth: 58
+                            )
+                            if let dstIp = conn.dstIp, !dstIp.isEmpty {
+                                compactKeyValueRow("Dest IP", dstIp, labelWidth: 58)
+                            }
+                            if conn.dstCountry != nil
+                                || conn.dstAsn != nil
+                                || !(conn.dstAsOrg ?? "").isEmpty
+                            {
+                                inlineGeoIpRow(conn, labelWidth: 58)
+                            }
+                            compactKeyValueRow(
+                                "Process",
+                                conn.processPid.map { "\(conn.clientDisplayName) (\($0))" }
+                                    ?? conn.clientDisplayName,
+                                labelWidth: 58
+                            )
+                            compactKeyValueRow(
+                                "Inbound",
+                                "\(conn.inbound.displayLabel) \u{00B7} \(conn.domainSource?.displayLabel ?? "Literal IP")",
+                                labelWidth: 58
+                            )
                         }
-                        if conn.dstCountry != nil
-                            || conn.dstAsn != nil
-                            || !(conn.dstAsOrg ?? "").isEmpty
-                        {
-                            inlineGeoIpRow(conn)
+                        .frame(width: col1Width, alignment: .topLeading)
+
+                        Divider()
+
+                        // Column 2: Flexible routing & outbound chain (absorbs wide-window space)
+                        VStack(alignment: .leading, spacing: 6) {
+                            compactKeyValueRow(
+                                "Policy",
+                                "\(conn.ruleAction) (\(conn.evalMicros) us)",
+                                labelWidth: 58
+                            )
+                            compactKeyValueRow("Rule", conn.ruleSummary, labelWidth: 58)
+                            if let setName = conn.ruleSetName {
+                                let suffix = conn.ruleSetLine.map { ":\($0)" } ?? ""
+                                compactKeyValueRow(
+                                    "Rule Set",
+                                    "\(setName)\(suffix)",
+                                    labelWidth: 58
+                                )
+                            }
+                            compactKeyValueRow(
+                                "Chain",
+                                chainDisplayHops(for: conn).joined(separator: " -> "),
+                                labelWidth: 58
+                            )
                         }
-                        compactKeyValueRow(
-                            "Process",
-                            conn.processPid.map { "\(conn.processName ?? "Unknown") (\($0))" }
-                                ?? (conn.processName ?? "Unknown")
-                        )
-                        compactKeyValueRow(
-                            "Inbound",
-                            "\(conn.inbound.displayLabel) \u{00B7} \(conn.domainSource?.displayLabel ?? "Literal IP")"
-                        )
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                        Divider()
+
+                        // Column 3: Throughput & timing waterfall
+                        VStack(alignment: .leading, spacing: 6) {
+                            compactKeyValueRow(
+                                "Live Rate",
+                                "Up \(VelumFormatters.compactRate(upBps)) / Down \(VelumFormatters.compactRate(downBps))",
+                                labelWidth: 66
+                            )
+                            compactKeyValueRow(
+                                "Traffic",
+                                "Up \(VelumFormatters.bytes(conn.txBytes)) / Down \(VelumFormatters.bytes(conn.rxBytes))",
+                                labelWidth: 66
+                            )
+                            let hs = conn.handshakeMs.map { "\($0) ms" } ?? "--"
+                            let rtt = conn.rttMs.map { "\($0) ms" } ?? "--"
+                            compactKeyValueRow(
+                                "Handshake",
+                                "\(hs) / RTT \(rtt)",
+                                labelWidth: 66
+                            )
+                            if let waterfall = flowTimingWaterfall(for: conn) {
+                                compactWaterfallBar(waterfall)
+                            }
+                        }
+                        .frame(width: col3Width, alignment: .topLeading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-
-                    Divider()
-
-                    // Column 2: Rule evaluation & outbound chain
-                    VStack(alignment: .leading, spacing: 6) {
-                        compactKeyValueRow(
-                            "Policy",
-                            "\(conn.ruleAction) (\(conn.evalMicros) us)"
-                        )
-                        compactKeyValueRow("Rule", conn.ruleSummary)
-                        if let setName = conn.ruleSetName {
-                            let suffix = conn.ruleSetLine.map { ":\($0)" } ?? ""
-                            compactKeyValueRow("Rule Set", "\(setName)\(suffix)")
-                        }
-                        compactKeyValueRow(
-                            "Chain",
-                            chainDisplayHops(for: conn).joined(separator: " -> ")
-                        )
-                    }
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-
-                    Divider()
-
-                    // Column 3: Separate Up/Down live rates, cumulative bytes & timing waterfall
-                    VStack(alignment: .leading, spacing: 6) {
-                        compactKeyValueRow(
-                            "Live Rate",
-                            "Up \(VelumFormatters.compactRate(upBps)) / Down \(VelumFormatters.compactRate(downBps))"
-                        )
-                        compactKeyValueRow(
-                            "Traffic",
-                            "Up \(VelumFormatters.bytes(conn.txBytes)) / Down \(VelumFormatters.bytes(conn.rxBytes))"
-                        )
-                        let hs = conn.handshakeMs.map { "\($0) ms" } ?? "--"
-                        let rtt = conn.rttMs.map { "\($0) ms" } ?? "--"
-                        compactKeyValueRow("Handshake", "\(hs) / RTT \(rtt)")
-                        if let waterfall = flowTimingWaterfall(for: conn) {
-                            compactWaterfallBar(waterfall)
-                        }
-                    }
-                    .frame(width: 256, alignment: .topLeading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
             }
         }
     }
 
-    private func compactKeyValueRow(_ label: String, _ value: String) -> some View {
+    private func compactKeyValueRow(
+        _ label: String,
+        _ value: String,
+        labelWidth: CGFloat = 68
+    ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(width: 68, alignment: .leading)
+                .frame(width: labelWidth, alignment: .leading)
             Text(value)
                 .font(.caption.monospaced())
                 .lineLimit(2)
@@ -864,13 +882,13 @@ public struct DecisionInspectorView: View {
         }
     }
 
-    private func inlineGeoIpRow(_ conn: ConnectionSnapshot) -> some View {
+    private func inlineGeoIpRow(_ conn: ConnectionSnapshot, labelWidth: CGFloat = 68) -> some View {
         HStack(alignment: .center, spacing: 8) {
-            Text("GeoIP / ASN")
+            Text("GeoIP")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(width: 68, alignment: .leading)
+                .frame(width: labelWidth, alignment: .leading)
             HStack(spacing: 5) {
                 if let country = conn.dstCountry, !country.isEmpty {
                     CapabilityChip(country, tint: .blue)
@@ -979,8 +997,8 @@ public struct DecisionInspectorView: View {
                     }
                     detailRow(
                         "Process / PID",
-                        conn.processPid.map { "\(conn.processName ?? "Unknown") (\($0))" }
-                            ?? (conn.processName ?? "Unknown")
+                        conn.processPid.map { "\(conn.clientDisplayName) (\($0))" }
+                            ?? conn.clientDisplayName
                     )
                     detailRow("Inbound", conn.inbound.displayLabel)
                     detailRow("Domain Source", conn.domainSource?.displayLabel ?? "Literal IP")

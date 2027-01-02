@@ -133,21 +133,29 @@ public struct PoliciesDashboardView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                Picker("Sort", selection: $sortOrder) {
-                    ForEach(MemberSortOrder.allCases) { item in
-                        Text(item.rawValue).tag(item)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 120)
-
                 VelumSearchField(
                     prompt: "Filter nodes",
                     text: $searchText,
                     width: 162,
                     isFocused: $isSearchFocused
                 )
+
+                Menu {
+                    ForEach(MemberSortOrder.allCases) { item in
+                        Button {
+                            sortOrder = item
+                        } label: {
+                            if sortOrder == item {
+                                Label("Sort by \(item.rawValue)", systemImage: "checkmark")
+                            } else {
+                                Text("Sort by \(item.rawValue)")
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+                .help("Sort Order (\(sortOrder.rawValue))")
 
                 Menu {
                     Button {
@@ -235,6 +243,7 @@ public struct PoliciesDashboardView: View {
                     set: { shown in if !shown { editingProxy = nil } }
                 )
             )
+            .velumPresentationAppearance()
         }
         .sheet(isPresented: $showAddProxySheet) {
             ProxyEditorSheet(
@@ -242,6 +251,7 @@ public struct PoliciesDashboardView: View {
                 existing: nil,
                 isPresented: $showAddProxySheet
             )
+            .velumPresentationAppearance()
         }
         .sheet(item: $editingGroup) { grp in
             ProxyGroupEditorSheet(
@@ -252,6 +262,7 @@ public struct PoliciesDashboardView: View {
                     set: { shown in if !shown { editingGroup = nil } }
                 )
             )
+            .velumPresentationAppearance()
         }
         .sheet(isPresented: $showAddGroupSheet) {
             ProxyGroupEditorSheet(
@@ -259,6 +270,7 @@ public struct PoliciesDashboardView: View {
                 existing: nil,
                 isPresented: $showAddGroupSheet
             )
+            .velumPresentationAppearance()
         }
         .sheet(isPresented: $showSmartDecisionsSheet) {
             SmartDecisionsSheet(
@@ -267,6 +279,7 @@ public struct PoliciesDashboardView: View {
             ) {
                 showSmartDecisionsSheet = false
             }
+            .velumPresentationAppearance()
         }
         .sheet(item: $diagnosingPolicyTarget) { target in
             PolicyDiagnosticsSheet(
@@ -275,6 +288,7 @@ public struct PoliciesDashboardView: View {
             ) {
                 diagnosingPolicyTarget = nil
             }
+            .velumPresentationAppearance()
         }
     }
 
@@ -499,7 +513,6 @@ public struct PoliciesDashboardView: View {
                 return "Smart"
             }
         }()
-        let counts = healthCounts(for: group.members)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 8) {
@@ -515,37 +528,6 @@ public struct PoliciesDashboardView: View {
                     CapabilityChip("Hidden", tint: .secondary)
                 }
 
-                // Inline green / amber / red health summary pills with non-color-only symbols.
-                HStack(spacing: 4) {
-                    if counts.good > 0 {
-                        healthCountPill(
-                            counts.good,
-                            symbol: "checkmark",
-                            accessibilityStatus: "fast",
-                            fill: VelumLatencyClassifier.goodFill
-                        )
-                    }
-                    if counts.warn > 0 {
-                        healthCountPill(
-                            counts.warn,
-                            symbol: "exclamationmark",
-                            accessibilityStatus: "moderate",
-                            fill: VelumLatencyClassifier.warnFill
-                        )
-                    }
-                    if counts.bad > 0 {
-                        healthCountPill(
-                            counts.bad,
-                            symbol: "xmark",
-                            accessibilityStatus: "slow or failed",
-                            fill: VelumLatencyClassifier.criticalFill
-                        )
-                    }
-                }
-                #if !os(tvOS)
-                .help("\(counts.good) fast, \(counts.warn) moderate, \(counts.bad) slow or failed")
-                #endif
-
                 Spacer()
 
                 if group.kind == .smart {
@@ -559,7 +541,7 @@ public struct PoliciesDashboardView: View {
                 }
 
                 if let groupView = groupViewByName[group.name] {
-                    Button("Edit") {
+                    Button("Edit...") {
                         editingGroup = groupView
                     }
                     .buttonStyle(.bordered)
@@ -592,46 +574,6 @@ public struct PoliciesDashboardView: View {
             }
         }
         .velumPane(padding: 12)
-    }
-
-    private func healthCounts(for members: [GroupMemberStatus]) -> (good: Int, warn: Int, bad: Int) {
-        var good = 0
-        var warn = 0
-        var bad = 0
-        for m in members {
-            switch VelumLatencyClassifier.classify(
-                rttMs: m.tcpRttMs,
-                failed: m.lastProbeFailed,
-                inCooldown: m.inCooldown,
-                domain: proxyDomain
-            ) {
-            case .measured(_, .good): good += 1
-            case .measured(_, .warn): warn += 1
-            case .measured(_, .critical), .failed: bad += 1
-            case .untested, .probing: break
-            }
-        }
-        return (good, warn, bad)
-    }
-
-    private func healthCountPill(
-        _ count: Int,
-        symbol: String,
-        accessibilityStatus: String,
-        fill: VelumLatencyClassifier.SrgbColor
-    ) -> some View {
-        HStack(spacing: 2.5) {
-            Image(systemName: symbol)
-                .font(.system(size: 8.5, weight: .bold))
-            Text("\(count)")
-                .font(.system(size: 10, weight: .semibold).monospacedDigit())
-        }
-        .foregroundStyle(Color.white)
-        .padding(.horizontal, 5.5)
-        .frame(height: 15)
-        .background(fill.swiftUIColor, in: Capsule())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(count) \(accessibilityStatus)")
     }
 
     private func memberTile(group: ProxyGroupCard, member: GroupMemberStatus) -> some View {

@@ -43,6 +43,9 @@ public struct DnsLogsDashboardView: View {
     @State private var flushNotice: String? = nil
     @State private var showDnsProbePopover: Bool = false
     @State private var showFakeIpPopover: Bool = false
+    @State private var selectedDoctorCheckId: String? = nil
+    @State private var isRunningDoctorRemediation: Bool = false
+    @FocusState private var isSubsystemSearchFocused: Bool
 
     public init(store: VelumStore, navigation: VelumNavigationState) {
         self.store = store
@@ -98,6 +101,7 @@ public struct DnsLogsDashboardView: View {
                     prompt: "Subsystem",
                     text: $store.logSubsystemFilter,
                     width: 136,
+                    isFocused: $isSubsystemSearchFocused,
                     onSubmit: { Task { await store.refreshLogs(reset: true) } },
                     onClear: { Task { await store.refreshLogs(reset: true) } }
                 )
@@ -107,6 +111,7 @@ public struct DnsLogsDashboardView: View {
                 }
                 .popover(isPresented: $showDnsProbePopover, arrowEdge: .bottom) {
                     dnsProbePopoverContent
+                        .velumPresentationAppearance()
                 }
 
                 VelumToolbarSecondaryButton(
@@ -120,12 +125,13 @@ public struct DnsLogsDashboardView: View {
                 }
                 .popover(isPresented: $showFakeIpPopover, arrowEdge: .bottom) {
                     fakeIpPopoverContent
+                        .velumPresentationAppearance()
                 }
 
                 pcapToolbarControl
 
                 VelumToolbarPrimaryButton(
-                    title: "Export Bundle",
+                    title: "Export Bundle...",
                     systemImage: "square.and.arrow.up"
                 ) {
                     Task {
@@ -148,11 +154,16 @@ public struct DnsLogsDashboardView: View {
             hydrateDns()
             await store.refreshFakeIp(query: nil, limit: 200)
         }
+        .onChange(of: navigation.searchFocusGeneration) { _, _ in
+            isSubsystemSearchFocused = true
+        }
         .sheet(isPresented: $showExportSheet) {
             diagnosticsBundleSheet
+                .velumPresentationAppearance()
         }
         .sheet(isPresented: $showAddHostSheet) {
             addHostSheet
+                .velumPresentationAppearance()
         }
     }
 
@@ -240,6 +251,18 @@ public struct DnsLogsDashboardView: View {
                         }
                     }
                 }
+
+                let surfacedChecks = checks.filter {
+                    $0.status != .pass || $0.id == selectedDoctorCheckId
+                }
+                if !surfacedChecks.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(surfacedChecks) { check in
+                            doctorDiagnosisRow(check)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
         }
         .velumPane(padding: 12)
@@ -248,35 +271,197 @@ public struct DnsLogsDashboardView: View {
         .velumCanvasBackground()
     }
 
+    private func doctorCheckTitle(_ id: String) -> String {
+        switch id {
+        case "daemon": return "Daemon"
+        case "listeners": return "Listeners"
+        case "profile_reload": return "Profile"
+        case "primary_interface": return "Network"
+        case "lockdown": return "Lockdown"
+        case "dns": return "DNS"
+        case "policy_groups": return "Policy Groups"
+        case "external_resources": return "Resources"
+        default:
+            return id
+                .split(separator: "_")
+                .map { $0.prefix(1).uppercased() + $0.dropFirst() }
+                .joined(separator: " ")
+        }
+    }
+
+    private func doctorCheckColor(_ status: DoctorCheckStatus) -> Color {
+        switch status {
+        case .pass: return .green
+        case .warn: return .orange
+        case .fail: return .red
+        }
+    }
+
+    private func doctorCheckSymbol(_ status: DoctorCheckStatus) -> String {
+        switch status {
+        case .pass: return "checkmark.circle.fill"
+        case .warn: return "exclamationmark.triangle.fill"
+        case .fail: return "xmark.octagon.fill"
+        }
+    }
+
     private func doctorCheckPill(_ check: DoctorCheck) -> some View {
-        let color: Color = {
-            switch check.status {
-            case .pass: return .green
-            case .warn: return .orange
-            case .fail: return .red
+        let color = doctorCheckColor(check.status)
+        let symbol = doctorCheckSymbol(check.status)
+        let isSelected = selectedDoctorCheckId == check.id
+        let title = doctorCheckTitle(check.id)
+
+        return Button {
+            selectedDoctorCheckId = isSelected ? nil : check.id
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(color)
+                Text(title)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
             }
-        }()
-        let symbol: String = {
-            switch check.status {
-            case .pass: return "checkmark.circle.fill"
-            case .warn: return "exclamationmark.triangle.fill"
-            case .fail: return "xmark.octagon.fill"
-            }
-        }()
-        return HStack(spacing: 5) {
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(color.opacity(isSelected ? 0.18 : 0.10), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isSelected ? color.opacity(0.85) : Color.clear,
+                        lineWidth: 1.25
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        #if !os(tvOS)
+        .help("\(title): \(check.summary)")
+        #endif
+    }
+
+    private func doctorDiagnosisRow(_ check: DoctorCheck) -> some View {
+        let color = doctorCheckColor(check.status)
+        let symbol = doctorCheckSymbol(check.status)
+        let title = doctorCheckTitle(check.id)
+
+        return HStack(alignment: .center, spacing: 8) {
             Image(systemName: symbol)
-                .font(.system(size: 10.5))
+                .font(.caption)
                 .foregroundStyle(color)
-            Text(check.id)
-                .font(.system(size: 11, weight: .medium))
+            Text(title)
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            Text(check.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                #if !os(tvOS)
+                .help(check.summary)
+                #endif
+
+            doctorRemediationButtons(for: check)
         }
-        .fixedSize(horizontal: true, vertical: false)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(color.opacity(0.10), in: Capsule())
-        .help(check.summary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            color.opacity(0.07),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(color.opacity(0.22), lineWidth: 0.7)
+        )
+    }
+
+    @ViewBuilder
+    private func doctorRemediationButtons(for check: DoctorCheck) -> some View {
+        switch check.id {
+        case "policy_groups":
+            Button("Open Policies") {
+                navigation.selectedSection = .policies
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .fixedSize(horizontal: true, vertical: false)
+
+            Button(isRunningDoctorRemediation ? "Testing..." : "Benchmark All") {
+                Task {
+                    isRunningDoctorRemediation = true
+                    defer { isRunningDoctorRemediation = false }
+                    for grp in store.policies.groups where !grp.hidden {
+                        _ = await store.testGroupLatency(group: grp.name, udp: false)
+                    }
+                    await store.refreshDoctor()
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(isRunningDoctorRemediation)
+
+        case "listeners", "profile_reload":
+            Button("Reload Profile") {
+                Task {
+                    await store.reloadProfile()
+                    await store.refreshDoctor()
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(store.isBusy)
+
+            Button("Open Profiles") {
+                navigation.selectedSection = .profiles
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .fixedSize(horizontal: true, vertical: false)
+
+        case "external_resources":
+            Button("Update All") {
+                Task {
+                    await store.refreshExternalResources(name: nil, fetchRemote: true)
+                    await store.refreshDoctor()
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(store.isBusy)
+
+        case "dns":
+            Button("DNS Probe") {
+                showDnsProbePopover = true
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .fixedSize(horizontal: true, vertical: false)
+
+            Button("DNS Settings...") {
+                navigation.openSettings(.dnsHosts)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .fixedSize(horizontal: true, vertical: false)
+
+        case "lockdown", "primary_interface":
+            Button("Interface Settings...") {
+                navigation.openSettings(.virtualInterface)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .fixedSize(horizontal: true, vertical: false)
+
+        default:
+            EmptyView()
+        }
     }
 
     @ViewBuilder
@@ -708,6 +893,7 @@ public struct DnsLogsDashboardView: View {
                 .buttonStyle(.bordered)
                 Button("Close") { showExportSheet = false }
                     .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
             }
             Text("Copied to clipboard.")
                 .font(.caption)
@@ -1057,6 +1243,7 @@ public struct DnsLogsDashboardView: View {
                 Spacer()
                 Button("Cancel") { showAddHostSheet = false }
                     .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button(editingOriginalHost == nil ? "Add" : "Save") {
                     let host = newHostPattern.trimmingCharacters(in: .whitespacesAndNewlines)
                     let val = newHostValue.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -1197,6 +1197,8 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
     public var downloadBps: UInt64
     public var sparklineUpBps: [UInt64]
     public var sparklineDownBps: [UInt64]
+    public var sparklineSampleSeq: UInt64
+    public var sparklineLatestUnixSecs: UInt64
     public var activeTcpFlows: Int
     public var activeUdpFlows: Int
     public var trafficTotals: TrafficTotals
@@ -1224,6 +1226,8 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
         downloadBps: UInt64 = 0,
         sparklineUpBps: [UInt64] = [],
         sparklineDownBps: [UInt64] = [],
+        sparklineSampleSeq: UInt64 = 0,
+        sparklineLatestUnixSecs: UInt64 = 0,
         activeTcpFlows: Int = 0,
         activeUdpFlows: Int = 0,
         trafficTotals: TrafficTotals = TrafficTotals(),
@@ -1250,6 +1254,8 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
         self.downloadBps = downloadBps
         self.sparklineUpBps = sparklineUpBps
         self.sparklineDownBps = sparklineDownBps
+        self.sparklineSampleSeq = sparklineSampleSeq
+        self.sparklineLatestUnixSecs = sparklineLatestUnixSecs
         self.activeTcpFlows = activeTcpFlows
         self.activeUdpFlows = activeUdpFlows
         self.trafficTotals = trafficTotals
@@ -1278,6 +1284,8 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
         case downloadBps = "download_bps"
         case sparklineUpBps = "sparkline_up_bps"
         case sparklineDownBps = "sparkline_down_bps"
+        case sparklineSampleSeq = "sparkline_sample_seq"
+        case sparklineLatestUnixSecs = "sparkline_latest_unix_secs"
         case activeTcpFlows = "active_tcp_flows"
         case activeUdpFlows = "active_udp_flows"
         case trafficTotals = "traffic_totals"
@@ -1307,6 +1315,10 @@ public struct OverviewSnapshot: Codable, Sendable, Equatable {
         self.downloadBps = try c.decode(UInt64.self, forKey: .downloadBps)
         self.sparklineUpBps = try c.decode([UInt64].self, forKey: .sparklineUpBps)
         self.sparklineDownBps = try c.decode([UInt64].self, forKey: .sparklineDownBps)
+        self.sparklineSampleSeq =
+            try c.decodeIfPresent(UInt64.self, forKey: .sparklineSampleSeq) ?? 0
+        self.sparklineLatestUnixSecs =
+            try c.decodeIfPresent(UInt64.self, forKey: .sparklineLatestUnixSecs) ?? 0
         self.activeTcpFlows = try c.decode(Int.self, forKey: .activeTcpFlows)
         self.activeUdpFlows = try c.decode(Int.self, forKey: .activeUdpFlows)
         self.trafficTotals = try c.decode(TrafficTotals.self, forKey: .trafficTotals)
@@ -1571,6 +1583,19 @@ public struct ConnectionSnapshot: Codable, Sendable, Equatable, Identifiable {
     public var firstByteMs: UInt64?
 
     public var id: UInt64 { flowId }
+
+    /// Canonical fallback display name when a flow has no attributed process name (`V011`).
+    public static let fallbackClientDisplayName = "System"
+
+    /// Unified display client name falling back to `"System"` whenever `processName` is absent.
+    public var clientDisplayName: String {
+        guard let name = processName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty
+        else {
+            return Self.fallbackClientDisplayName
+        }
+        return name
+    }
 
     public init(
         flowId: UInt64,
