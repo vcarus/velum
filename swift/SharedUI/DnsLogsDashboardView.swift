@@ -574,10 +574,15 @@ public struct DnsLogsDashboardView: View {
         }
     }
 
+    private var fakeIpOnlyEntries: [FakeIpEntry] {
+        store.fakeIpEntries.filter { $0.kind.isEmpty || $0.kind == "Fake-IP" }
+    }
+
     private var fakeIpPopoverContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let poolEntries = fakeIpOnlyEntries
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                VelumSectionEyebrow("Fake-IP Pool (\(store.fakeIpEntries.count))")
+                VelumSectionEyebrow("Fake-IP Pool (\(poolEntries.count))")
                 Spacer()
                 Button("Flush DNS", role: .destructive) {
                     Task {
@@ -619,7 +624,7 @@ public struct DnsLogsDashboardView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if store.fakeIpEntries.isEmpty {
+            if poolEntries.isEmpty {
                 Text("No Fake-IP entries allocated.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -627,11 +632,12 @@ public struct DnsLogsDashboardView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(store.fakeIpEntries.prefix(120)) { entry in
+                        ForEach(poolEntries.prefix(120)) { entry in
                             HStack {
                                 Text(entry.ip)
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                                     .frame(width: 112, alignment: .leading)
                                 Text(entry.domain)
                                     .font(.caption.monospaced())
@@ -1180,9 +1186,10 @@ public struct DnsLogsDashboardView: View {
     }
 
     private var fakeIpInspectorPane: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let poolEntries = fakeIpOnlyEntries
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                VelumSectionEyebrow("Fake-IP Cache Inspector (\(store.fakeIpEntries.count))")
+                VelumSectionEyebrow("Fake-IP Cache Inspector (\(poolEntries.count))")
                 Spacer()
                 if let flushNotice {
                     Text(flushNotice)
@@ -1212,18 +1219,19 @@ public struct DnsLogsDashboardView: View {
                 .controlSize(.small)
             }
 
-            if store.fakeIpEntries.isEmpty {
+            if poolEntries.isEmpty {
                 Text("No Fake-IP mappings matching current filter.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 6)
             } else {
                 VStack(spacing: 3) {
-                    ForEach(store.fakeIpEntries.prefix(120)) { entry in
+                    ForEach(poolEntries.prefix(120)) { entry in
                         HStack {
                             Text(entry.ip)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                                 .frame(width: 140, alignment: .leading)
                             Text(entry.domain)
                                 .font(.caption.monospaced())

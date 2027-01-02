@@ -3448,18 +3448,28 @@ impl DaemonControlHandler {
         };
 
         let resolver = self.state.dns_resolver.load();
-        let mut entries = Vec::new();
-
-        for cached in resolver.snapshot_upstream_cache() {
-            if entries.len() >= cap {
-                break;
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut push_unique = |out: &mut Vec<FakeIpEntry>, item: FakeIpEntry| {
+            let key = format!(
+                "{}|{}|{}|{}|{}",
+                item.kind, item.source, item.record_type, item.domain, item.ip
+            );
+            if seen_ids.insert(key) {
+                out.push(item);
             }
+        };
+
+        let mut cache_rows = Vec::new();
+        for cached in resolver.snapshot_upstream_cache() {
             let ip_joined = cached
                 .ips
                 .iter()
                 .map(std::string::ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
+            if ip_joined.is_empty() {
+                continue;
+            }
             let source = match cached.tier {
                 DnsTier::DirectTier1 => "Encrypted DNS (Direct)",
                 DnsTier::RuleTier2 => "Remote Rule DNS",
@@ -3470,69 +3480,100 @@ impl DaemonControlHandler {
                 _ => "DNS",
             };
             if matches_query(&cached.domain, &ip_joined, source) {
-                entries.push(FakeIpEntry {
-                    ip: ip_joined,
-                    domain: cached.domain,
-                    kind: "Real-IP Cache".to_owned(),
-                    record_type: record_type.to_owned(),
-                    source: source.to_owned(),
-                    ttl_secs: Some(cached.ttl_secs),
-                });
+                push_unique(
+                    &mut cache_rows,
+                    FakeIpEntry {
+                        ip: ip_joined,
+                        domain: cached.domain,
+                        kind: "Real-IP Cache".to_owned(),
+                        record_type: record_type.to_owned(),
+                        source: source.to_owned(),
+                        ttl_secs: Some(cached.ttl_secs),
+                    },
+                );
+                if cache_rows.len() >= cap {
+                    break;
+                }
             }
         }
 
-        if entries.len() < cap {
-            let remaining = cap - entries.len();
-            for (ip, domain) in resolver.pool().search_entries(query, remaining) {
-                let ip_str = ip.to_string();
-                entries.push(FakeIpEntry {
-                    ip: ip_str,
+        let mut fake_rows = Vec::new();
+        for (ip, domain) in resolver.pool().search_entries(query, cap) {
+            push_unique(
+                &mut fake_rows,
+                FakeIpEntry {
+                    ip: ip.to_string(),
                     domain,
                     kind: "Fake-IP".to_owned(),
                     record_type: "A".to_owned(),
                     source: "Fake-IP Pool".to_owned(),
                     ttl_secs: None,
-                });
-                if entries.len() >= cap {
-                    break;
-                }
+                },
+            );
+            if fake_rows.len() >= cap {
+                break;
             }
         }
 
-        if entries.len() < cap {
-            let hosts = self
-                .state
-                .active_profile
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .profile
-                .hosts
-                .clone();
-            for host_entry in hosts {
-                if entries.len() >= cap {
-                    break;
-                }
-                let target_desc = match host_entry.value {
-                    velum_config_surge::HostValue::Ips(ips) => ips
-                        .iter()
-                        .map(std::string::ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    velum_config_surge::HostValue::DnsServer(srv) => format!("server:{srv}"),
-                    velum_config_surge::HostValue::System => "server:system".to_owned(),
-                    velum_config_surge::HostValue::Alias(alias) => alias,
-                };
-                if matches_query(&host_entry.host, &target_desc, "Local [Host]") {
-                    entries.push(FakeIpEntry {
+        let mut host_rows = Vec::new();
+        let hosts = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .hosts
+            .clone();
+        for host_entry in hosts {
+            let target_desc = match host_entry.value {
+                velum_config_surge::HostValue::Ips(ips) => ips
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                velum_config_surge::HostValue::DnsServer(srv) => format!("server:{srv}"),
+                velum_config_surge::HostValue::System => "server:system".to_owned(),
+                velum_config_surge::HostValue::Alias(alias) => alias,
+            };
+            if matches_query(&host_entry.host, &target_desc, "Local [Host]") {
+                push_unique(
+                    &mut host_rows,
+                    FakeIpEntry {
                         ip: target_desc,
                         domain: host_entry.host,
                         kind: "Static [Host]".to_owned(),
                         record_type: "HOST".to_owned(),
                         source: "Local [Host]".to_owned(),
                         ttl_secs: None,
-                    });
+                    },
+                );
+                if host_rows.len() >= cap {
+                    break;
                 }
             }
+        }
+
+        // Partition `cap` fairly across all three DNS record categories so a large upstream cache
+        // never starves active Fake-IP allocations or static `[Host]` mappings.
+        let per_bucket = (cap / 3).max(1);
+        let mut entries = Vec::with_capacity(
+            cache_rows
+                .len()
+                .saturating_add(fake_rows.len())
+                .saturating_add(host_rows.len())
+                .min(cap),
+        );
+        let mut c_it = cache_rows.into_iter();
+        let mut f_it = fake_rows.into_iter();
+        let mut h_it = host_rows.into_iter();
+        entries.extend(c_it.by_ref().take(per_bucket));
+        entries.extend(f_it.by_ref().take(per_bucket));
+        entries.extend(h_it.by_ref().take(per_bucket));
+        for extra in c_it.chain(f_it).chain(h_it) {
+            if entries.len() >= cap {
+                break;
+            }
+            entries.push(extra);
         }
 
         ControlResponse::FakeIpEntries { entries }

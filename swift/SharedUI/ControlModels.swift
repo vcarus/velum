@@ -3200,7 +3200,7 @@ public struct FakeIpEntry: Codable, Sendable, Equatable, Identifiable {
     public var source: String
     public var ttlSecs: UInt64?
 
-    public var id: String { "\(kind)|\(recordType)|\(domain)|\(ip)" }
+    public var id: String { "\(kind)|\(source)|\(recordType)|\(domain)|\(ip)" }
 
     private enum CodingKeys: String, CodingKey {
         case ip

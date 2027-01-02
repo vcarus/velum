@@ -283,7 +283,9 @@ impl VirtualTcpStack {
                                 .map(|(k, _)| *k)
                         });
                     if let Some(v) = victim {
-                        guard.flows.remove(&v);
+                        if let Some(mut removed) = guard.flows.remove(&v) {
+                            removed.collect_wakers(&mut wakers);
+                        }
                     } else {
                         drop(guard);
                         Self::emit_syn_reject_rst(key, hdr.seq, &mut out);
@@ -312,6 +314,9 @@ impl VirtualTcpStack {
                 );
                 guard.flows.insert(key, pcb);
                 drop(guard);
+                for w in wakers {
+                    w.wake();
+                }
                 self.timer_notify.notify_one();
                 self.send_packets(out);
                 return;

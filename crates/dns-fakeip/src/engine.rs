@@ -207,6 +207,7 @@ impl UpstreamDnsCache {
         let mut items: Vec<(u64, CachedUpstreamRecord)> = self
             .entries
             .iter()
+            .filter(|(_, v)| !v.ips.is_empty())
             .map(|(k, v)| {
                 let ttl_secs = v.expires_at.saturating_duration_since(now).as_secs();
                 (
@@ -412,6 +413,38 @@ impl PatternMatcher {
     }
 }
 
+#[derive(Debug, Clone)]
+enum SingleFlightState {
+    Pending,
+    Ready(Result<Vec<IpAddr>, ClonedResolveError>),
+    LeaderCancelled,
+}
+
+#[derive(Debug, Clone)]
+enum ClonedResolveError {
+    Empty,
+    Disabled,
+    Transport(String),
+}
+
+impl ClonedResolveError {
+    fn from_ref(err: &DnsResolveError) -> Self {
+        match err {
+            DnsResolveError::Empty => Self::Empty,
+            DnsResolveError::Disabled => Self::Disabled,
+            DnsResolveError::Transport(msg) => Self::Transport(msg.clone()),
+        }
+    }
+
+    fn into_err(self) -> DnsResolveError {
+        match self {
+            Self::Empty => DnsResolveError::Empty,
+            Self::Disabled => DnsResolveError::Disabled,
+            Self::Transport(msg) => DnsResolveError::Transport(msg),
+        }
+    }
+}
+
 /// Airtight two-tier DNS router implementing [`DnsResolver`] and local port-53 Fake-IP query
 /// handling with zero Tier-1 leakage (V001).
 pub struct DnsEngine {
@@ -427,7 +460,7 @@ pub struct DnsEngine {
     tier1_upstream: Option<Arc<dyn DnsUpstream>>,
     tier2_upstream: Option<Arc<dyn DnsUpstream>>,
     upstream_cache: Mutex<UpstreamDnsCache>,
-    in_flight: Mutex<HashMap<UpstreamCacheKey, watch::Receiver<bool>>>,
+    in_flight: Mutex<HashMap<UpstreamCacheKey, watch::Receiver<SingleFlightState>>>,
 }
 
 impl std::fmt::Debug for DnsEngine {
@@ -1075,18 +1108,32 @@ impl DnsEngine {
         // Drop guard guarantees in-flight waiters are always woken even if the leader task is
         // cancelled or panics before completing the upstream query.
         struct SingleFlightGuard<'a> {
-            in_flight: &'a Mutex<HashMap<UpstreamCacheKey, watch::Receiver<bool>>>,
+            in_flight: &'a Mutex<HashMap<UpstreamCacheKey, watch::Receiver<SingleFlightState>>>,
             key: UpstreamCacheKey,
-            tx: watch::Sender<bool>,
+            tx: Option<watch::Sender<SingleFlightState>>,
         }
 
-        impl Drop for SingleFlightGuard<'_> {
-            fn drop(&mut self) {
+        impl SingleFlightGuard<'_> {
+            fn complete(mut self, outcome: Result<Vec<IpAddr>, ClonedResolveError>) {
                 self.in_flight
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&self.key);
-                let _ = self.tx.send(true);
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(SingleFlightState::Ready(outcome));
+                }
+            }
+        }
+
+        impl Drop for SingleFlightGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(tx) = self.tx.take() {
+                    self.in_flight
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&self.key);
+                    let _ = tx.send(SingleFlightState::LeaderCancelled);
+                }
             }
         }
 
@@ -1129,36 +1176,49 @@ impl DnsEngine {
                         domain: domain.to_owned(),
                         qtype,
                     };
-                    let (tx, rx) = watch::channel(false);
+                    let (tx, rx) = watch::channel(SingleFlightState::Pending);
                     in_flight.insert(key.clone(), rx);
                     Ok(SingleFlightGuard {
                         in_flight: &self.in_flight,
                         key,
-                        tx,
+                        tx: Some(tx),
                     })
                 }
             };
 
             match wait_or_lead {
                 Err(mut rx) => {
-                    let _ = rx.wait_for(|&done| done).await;
+                    let _ = rx
+                        .wait_for(|state| !matches!(state, SingleFlightState::Pending))
+                        .await;
+                    let final_state = rx.borrow().clone();
+                    match final_state {
+                        SingleFlightState::Ready(Ok(ips)) => return Ok(ips),
+                        SingleFlightState::Ready(Err(err)) => return Err(err.into_err()),
+                        SingleFlightState::LeaderCancelled | SingleFlightState::Pending => {}
+                    }
                 }
-                Ok(guard) => {
-                    let (ips, ttl) = Self::query_ips_with_ttl(upstream, domain, qtype).await?;
-                    self.upstream_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(
-                            tier,
-                            domain.to_owned(),
-                            qtype,
-                            ips.clone(),
-                            ttl,
-                            Instant::now(),
-                        );
-                    drop(guard);
-                    return Ok(ips);
-                }
+                Ok(guard) => match Self::query_ips_with_ttl(upstream, domain, qtype).await {
+                    Ok((ips, ttl)) => {
+                        self.upstream_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(
+                                tier,
+                                domain.to_owned(),
+                                qtype,
+                                ips.clone(),
+                                ttl,
+                                Instant::now(),
+                            );
+                        guard.complete(Ok(ips.clone()));
+                        return Ok(ips);
+                    }
+                    Err(err) => {
+                        guard.complete(Err(ClonedResolveError::from_ref(&err)));
+                        return Err(err);
+                    }
+                },
             }
         }
     }

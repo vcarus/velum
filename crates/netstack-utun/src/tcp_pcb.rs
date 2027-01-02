@@ -403,7 +403,7 @@ impl TcpPcb {
         self.send_unacked = VecDeque::new();
     }
 
-    fn collect_wakers(&mut self, wakers: &mut Vec<Waker>) {
+    pub(crate) fn collect_wakers(&mut self, wakers: &mut Vec<Waker>) {
         if let Some(w) = self.read_waker.take() {
             wakers.push(w);
         }
@@ -742,6 +742,10 @@ impl TcpPcb {
                 self.recv_queued_bytes += eff_slice.len();
                 let adv = u32::try_from(eff_slice.len()).unwrap_or(u32::MAX);
                 self.rcv_nxt = self.rcv_nxt.wrapping_add(adv);
+                if self.state == TcpState::FinWait2 {
+                    // Refresh idle deadline while the half-open peer continues uploading data.
+                    self.time_wait_deadline = Some(now + FIN_WAIT2_DURATION);
+                }
                 if let Some(w) = self.read_waker.take() {
                     outcome.wakers.push(w);
                 }
@@ -1000,7 +1004,7 @@ impl TcpPcb {
             return false;
         }
         if self.state == TcpState::FinWait2 {
-            if self.time_wait_deadline.is_some_and(|dl| now >= dl) {
+            if self.time_wait_deadline.is_some_and(|dl| now >= dl) && self.recv_queued_bytes == 0 {
                 self.state = TcpState::Closed;
                 self.clear_all_buffers();
                 self.collect_wakers(wakers);
