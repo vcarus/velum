@@ -351,8 +351,11 @@ cmd_install() {
     echo "[5/5] Bootstrapping LaunchDaemons..."
     /bin/launchctl bootout "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
     /bin/launchctl bootout "system/${HELPER_LABEL}" >/dev/null 2>&1 || true
-    /bin/launchctl bootstrap system "${HELPER_PLIST}"
+    # Clear any persisted `launchctl disable` override from a previous `uninstall` BEFORE calling
+    # `bootstrap`, because macOS 15 `launchd` rejects disabled jobs with `5: Input/output error`.
     /bin/launchctl enable "system/${HELPER_LABEL}" >/dev/null 2>&1 || true
+    /bin/launchctl enable "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
+    /bin/launchctl bootstrap system "${HELPER_PLIST}"
     /bin/launchctl kickstart -k "system/${HELPER_LABEL}" >/dev/null 2>&1 || true
 
     for _ in $(/usr/bin/seq 1 25); do
@@ -363,7 +366,6 @@ cmd_install() {
     done
 
     /bin/launchctl bootstrap system "${DAEMON_PLIST}"
-    /bin/launchctl enable "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
     /bin/launchctl kickstart -k "system/${DAEMON_LABEL}" >/dev/null 2>&1 || true
 
     echo "Velum LaunchDaemons installed and started."
