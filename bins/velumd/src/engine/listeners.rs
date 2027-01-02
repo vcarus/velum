@@ -1,7 +1,8 @@
 //! Inbound TCP/MTProto, local UDP+TCP DNS, and Unix control socket supervision with
 //! zero-drop incremental listener reconciliation across profile hot reloads (V001).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use velum_config_surge::VelumProfile;
+use velum_control::LogLevel;
 use velum_dns_fakeip::{serve_tcp_listener, serve_udp_socket};
 use velum_inbound::{
     DcEndpointMap, InboundRouter, MtProtoConfig, MtProtoInboundSecret, serve_http_listener,
@@ -106,6 +108,7 @@ impl DaemonState {
     ) -> Result<()> {
         let mut sup = self.listeners.lock().await;
         let allow_wifi = profile.general.allow_wifi_access;
+        let mut skipped_listeners = Vec::new();
 
         // 1. HTTP listeners: bind all unique configured `http-listen` addresses, preserving
         // unchanged listeners and binding new sockets BEFORE stopping removed ones.
@@ -119,14 +122,16 @@ impl DaemonState {
             allow_wifi_access: allow_wifi,
         })
         .collect();
-        reconcile_multi_simple_listeners(
-            &mut sup.http,
-            &desired_http,
-            "http-listen",
-            false,
-            Arc::clone(&router),
-        )
-        .await?;
+        skipped_listeners.extend(
+            reconcile_multi_simple_listeners(
+                &mut sup.http,
+                &desired_http,
+                "http-listen",
+                false,
+                Arc::clone(&router),
+            )
+            .await?,
+        );
 
         // 2. SOCKS5 listeners: bind all unique configured `socks5-listen` addresses so secondary
         // ports (for example `127.0.0.1:1080, 127.0.0.1:1089`) match `IN-PORT` rules cleanly.
@@ -140,14 +145,16 @@ impl DaemonState {
             allow_wifi_access: allow_wifi,
         })
         .collect();
-        reconcile_multi_simple_listeners(
-            &mut sup.socks5,
-            &desired_socks5,
-            "socks5-listen",
-            true,
-            Arc::clone(&router),
-        )
-        .await?;
+        skipped_listeners.extend(
+            reconcile_multi_simple_listeners(
+                &mut sup.socks5,
+                &desired_socks5,
+                "socks5-listen",
+                true,
+                Arc::clone(&router),
+            )
+            .await?,
+        );
 
         // 3. Local Telegram MTProto listener (requires both mtproto-listen and mtproto-secret).
         let desired_mtproto = match (
@@ -180,40 +187,62 @@ impl DaemonState {
                         .mtproto
                         .as_ref()
                         .is_some_and(|old| old.key.requested == key.requested);
-                    let listener = if same_addr {
-                        if let Some(old) = sup.mtproto.take() {
-                            old.stop().await;
-                        }
-                        TcpListener::bind(key.requested).await.with_context(|| {
-                            format!("failed to bind mtproto-listen on {}", key.requested)
-                        })?
-                    } else {
-                        let bound = TcpListener::bind(key.requested).await.with_context(|| {
-                            format!("failed to bind mtproto-listen on {}", key.requested)
-                        })?;
-                        if let Some(old) = sup.mtproto.take() {
-                            old.stop().await;
-                        }
-                        bound
-                    };
-                    let bound_addr = listener.local_addr()?;
-                    let (tx, rx) = watch::channel(false);
-                    let task_router = Arc::clone(&router);
-                    let task = tokio::spawn(async move {
-                        if let Err(err) =
-                            serve_mtproto_listener(listener, task_router, Arc::new(mt_cfg), rx)
+                    if same_addr && let Some(old) = sup.mtproto.take() {
+                        old.stop().await;
+                    }
+                    match TcpListener::bind(key.requested).await {
+                        Ok(listener) => {
+                            if !same_addr && let Some(old) = sup.mtproto.take() {
+                                old.stop().await;
+                            }
+                            let bound_addr = listener.local_addr()?;
+                            let (tx, rx) = watch::channel(false);
+                            let task_router = Arc::clone(&router);
+                            let task = tokio::spawn(async move {
+                                if let Err(err) = serve_mtproto_listener(
+                                    listener,
+                                    task_router,
+                                    Arc::new(mt_cfg),
+                                    rx,
+                                )
                                 .await
-                        {
-                            warn!(%bound_addr, error = %err, "MTProto listener exited with error");
+                                {
+                                    warn!(
+                                        %bound_addr,
+                                        error = %err,
+                                        "MTProto listener exited with error"
+                                    );
+                                }
+                            });
+                            info!(%bound_addr, "MTProto proxy listener bound");
+                            sup.mtproto = Some(RunningListener {
+                                key,
+                                bound_addr,
+                                shutdown_tx: tx,
+                                task,
+                            });
                         }
-                    });
-                    info!(%bound_addr, "MTProto proxy listener bound");
-                    sup.mtproto = Some(RunningListener {
-                        key,
-                        bound_addr,
-                        shutdown_tx: tx,
-                        task,
-                    });
+                        Err(err)
+                            if err.kind() == ErrorKind::AddrInUse && key.requested.port() != 0 =>
+                        {
+                            // Keep the control socket and remaining listeners alive when a sibling
+                            // proxy app currently occupies an explicit profile port (V001).
+                            if !same_addr && let Some(old) = sup.mtproto.take() {
+                                old.stop().await;
+                            }
+                            warn!(
+                                listener = "mtproto-listen",
+                                addr = %key.requested,
+                                "MTProto listener port already in use by another process; skipping until port is freed or changed"
+                            );
+                            skipped_listeners.push(format!("mtproto-listen {}", key.requested));
+                        }
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!("failed to bind mtproto-listen on {}", key.requested)
+                            });
+                        }
+                    }
                 }
                 None => {
                     if let Some(old) = sup.mtproto.take() {
@@ -267,6 +296,18 @@ impl DaemonState {
             });
         }
 
+        let prev_skipped = {
+            let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
+            std::mem::replace(&mut tel.skipped_listeners, skipped_listeners.clone())
+        };
+        if !skipped_listeners.is_empty() && skipped_listeners != prev_skipped {
+            let summary = format!(
+                "listener port(s) already in use by another process (skipped until freed or changed): {}",
+                skipped_listeners.join(", ")
+            );
+            let _ = self.log_buffer.push(LogLevel::Warn, "listener", &summary);
+        }
+
         Ok(())
     }
 }
@@ -284,16 +325,20 @@ async fn reconcile_multi_simple_listeners(
     label: &str,
     is_socks5: bool,
     router: Arc<InboundRouter>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let current_keys: Vec<&SimpleListenerKey> = running.iter().map(|r| &r.key).collect();
     let desired_refs: Vec<&SimpleListenerKey> = desired.iter().collect();
     if current_keys == desired_refs {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     // Phase 1: pre-bind every genuinely new socket address BEFORE stopping any existing listener
-    // so a bind failure on a secondary port leaves all currently active listeners intact (V001).
+    // so a bind failure on a secondary port leaves all currently active listeners intact. Explicit
+    // non-zero ports held by a sibling local proxy (`AddrInUse`) are skipped with a warning so
+    // `velumd.sock` remains online side by side with Surge or other local clients (V001).
     let mut prebound: HashMap<usize, (TcpListener, SocketAddr)> = HashMap::new();
+    let mut skipped_indices: HashSet<usize> = HashSet::new();
+    let mut skipped: Vec<String> = Vec::new();
     for (idx, key) in desired.iter().enumerate() {
         let already_held = running
             .iter()
@@ -301,11 +346,25 @@ async fn reconcile_multi_simple_listeners(
         if already_held {
             continue;
         }
-        let listener = TcpListener::bind(key.requested)
-            .await
-            .with_context(|| format!("failed to bind {label} on {}", key.requested))?;
-        let bound_addr = listener.local_addr()?;
-        prebound.insert(idx, (listener, bound_addr));
+        match TcpListener::bind(key.requested).await {
+            Ok(listener) => {
+                let bound_addr = listener.local_addr()?;
+                prebound.insert(idx, (listener, bound_addr));
+            }
+            Err(err) if err.kind() == ErrorKind::AddrInUse && key.requested.port() != 0 => {
+                warn!(
+                    listener = label,
+                    addr = %key.requested,
+                    "proxy listener port already in use by another process; skipping until port is freed or changed"
+                );
+                skipped_indices.insert(idx);
+                skipped.push(format!("{label} {}", key.requested));
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to bind {label} on {}", key.requested));
+            }
+        }
     }
 
     let mut old_list = std::mem::take(running);
@@ -314,6 +373,9 @@ async fn reconcile_multi_simple_listeners(
     for (idx, key) in desired.iter().enumerate() {
         if let Some(pos) = old_list.iter().position(|r| &r.key == key) {
             next_list.push(old_list.remove(pos));
+            continue;
+        }
+        if skipped_indices.contains(&idx) {
             continue;
         }
         let (listener, bound_addr) = if let Some(pair) = prebound.remove(&idx) {
@@ -336,6 +398,15 @@ async fn reconcile_multi_simple_listeners(
                         return Err(err.into());
                     }
                 },
+                Err(err) if err.kind() == ErrorKind::AddrInUse && key.requested.port() != 0 => {
+                    warn!(
+                        listener = label,
+                        addr = %key.requested,
+                        "proxy listener port claimed by another process during option rebind; skipping"
+                    );
+                    skipped.push(format!("{label} {}", key.requested));
+                    continue;
+                }
                 Err(err) => {
                     next_list.extend(old_list);
                     *running = next_list;
@@ -370,7 +441,7 @@ async fn reconcile_multi_simple_listeners(
         stale.stop().await;
     }
     *running = next_list;
-    Ok(())
+    Ok(skipped)
 }
 
 async fn bind_dns_udp_and_tcp(

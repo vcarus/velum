@@ -569,7 +569,15 @@ impl DaemonControlHandler {
             .map(|e| format!("[{}] {}: {}", e.level.as_str(), e.subsystem, e.message))
             .collect();
 
-        let mut checks = Vec::with_capacity(7);
+        let skipped_listeners = self
+            .state
+            .telemetry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .skipped_listeners
+            .clone();
+
+        let mut checks = Vec::with_capacity(8);
         checks.push(DoctorCheck {
             id: "daemon".to_owned(),
             status: DoctorCheckStatus::Pass,
@@ -577,6 +585,22 @@ impl DaemonControlHandler {
                 "velumd {} online (uptime {}s, profile '{}')",
                 overview.daemon_version, overview.uptime_secs, overview.active_profile
             ),
+        });
+        checks.push(if skipped_listeners.is_empty() {
+            DoctorCheck {
+                id: "listeners".to_owned(),
+                status: DoctorCheckStatus::Pass,
+                summary: "all configured inbound proxy listeners bound cleanly".to_owned(),
+            }
+        } else {
+            DoctorCheck {
+                id: "listeners".to_owned(),
+                status: DoctorCheckStatus::Warn,
+                summary: format!(
+                    "listener port(s) already in use by another process (skipped until freed or changed): {}",
+                    skipped_listeners.join(", ")
+                ),
+            }
         });
         checks.push(match &overview.last_reload_error {
             Some(err) => DoctorCheck {

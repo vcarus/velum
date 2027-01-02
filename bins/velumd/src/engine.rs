@@ -325,6 +325,7 @@ pub(crate) struct RuntimeTelemetry {
     pub proxy_tcp_rtt: HashMap<String, u64>,
     pub proxy_udp_rtt: HashMap<String, u64>,
     pub proxy_probe_failed: HashSet<String>,
+    pub skipped_listeners: Vec<String>,
     pub last_reload_error: Option<String>,
 }
 
@@ -342,6 +343,7 @@ impl Default for RuntimeTelemetry {
             proxy_tcp_rtt: HashMap::new(),
             proxy_udp_rtt: HashMap::new(),
             proxy_probe_failed: HashSet::new(),
+            skipped_listeners: Vec::new(),
             last_reload_error: None,
         }
     }

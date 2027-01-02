@@ -1182,3 +1182,95 @@ async fn v009_engine_performance_reports_memory_and_table_counts() {
     state.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn listener_addr_in_use_coexists_with_sibling_proxy_and_recovers_on_reload() {
+    let held_http = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sibling http");
+    let held_http_addr = held_http.local_addr().expect("sibling http addr");
+    let held_mtp = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sibling mtproto");
+    let held_mtp_addr = held_mtp.local_addr().expect("sibling mtproto addr");
+
+    let free_socks = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("probe free socks5");
+    let free_socks_addr = free_socks.local_addr().expect("free socks5 addr");
+    drop(free_socks);
+
+    let (state, root) = make_test_daemon_state("listener-coexistence").await;
+    let conf = format!(
+        "[General]\n\
+         http-listen = {held_http_addr}\n\
+         socks5-listen = {free_socks_addr}\n\
+         mtproto-listen = {held_mtp_addr}\n\
+         mtproto-secret = dd0102030405060708090a0b0c0d0e0f10\n\
+         [Rule]\n\
+         FINAL,DIRECT\n"
+    );
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+
+    // Occupied explicit ports must be skipped with a Doctor warning rather than aborting velumd.
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path, conf)
+        .await
+        .expect("apply profile with occupied sibling ports");
+
+    let bound_initial = state.bound_addrs().await;
+    assert_eq!(bound_initial.http, None);
+    assert_eq!(bound_initial.mtproto, None);
+    assert_eq!(bound_initial.socks5, Some(free_socks_addr));
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let ControlResponse::Doctor(degraded) = handler.handle(ControlRequest::Doctor).await else {
+        panic!("expected Doctor response");
+    };
+    assert_eq!(degraded.overall_status, DoctorOverallStatus::Degraded);
+    assert!(degraded.last_reload_error.is_none());
+    let listener_check = degraded
+        .checks
+        .iter()
+        .find(|c| c.id == "listeners")
+        .expect("listeners check");
+    assert_eq!(listener_check.status, DoctorCheckStatus::Warn);
+    assert!(
+        listener_check
+            .summary
+            .contains(&format!("http-listen {held_http_addr}"))
+    );
+    assert!(
+        listener_check
+            .summary
+            .contains(&format!("mtproto-listen {held_mtp_addr}"))
+    );
+
+    // Releasing the sibling ports and reloading must bind both listeners and restore Healthy status.
+    drop(held_http);
+    drop(held_mtp);
+    let _ = state
+        .reload_from_disk()
+        .await
+        .expect("reload after sibling ports freed");
+
+    let bound_recovered = state.bound_addrs().await;
+    assert_eq!(bound_recovered.http, Some(held_http_addr));
+    assert_eq!(bound_recovered.mtproto, Some(held_mtp_addr));
+    assert_eq!(bound_recovered.socks5, Some(free_socks_addr));
+
+    let ControlResponse::Doctor(healthy) = handler.handle(ControlRequest::Doctor).await else {
+        panic!("expected Doctor response");
+    };
+    assert_eq!(healthy.overall_status, DoctorOverallStatus::Healthy);
+    let recovered_check = healthy
+        .checks
+        .iter()
+        .find(|c| c.id == "listeners")
+        .expect("listeners check");
+    assert_eq!(recovered_check.status, DoctorCheckStatus::Pass);
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
