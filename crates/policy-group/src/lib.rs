@@ -19,7 +19,10 @@ pub use registry::{
     PolicyNode, PolicyRegistry, PriorityMultiplierFn, ProbeTarget,
 };
 pub use select::{SelectGroup, SelectionPersistence};
-pub use smart::{MemberStats, SmartConfig, SmartGroup, SmartGroupState, SmartMemberState};
+pub use smart::{
+    MAX_SMART_DECISION_LOG, MemberStats, SmartConfig, SmartDecisionRecord, SmartGroup,
+    SmartGroupState, SmartMemberState,
+};
 
 /// Policy group selection mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

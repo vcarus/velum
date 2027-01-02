@@ -1,8 +1,8 @@
 //! DAG policy registry, cycle detection, concurrent group probing, and control-plane snapshots
 //! (V001).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
@@ -10,8 +10,8 @@ use tracing::debug;
 use velum_core_types::{OutboundDialer, TargetAddr};
 
 use crate::{
-    GroupError, GroupKind, SelectGroup, SmartConfig, SmartGroup, SmartGroupState, probe_tcp_http,
-    probe_udp_dns_domain,
+    GroupError, GroupKind, MAX_SMART_DECISION_LOG, SelectGroup, SmartConfig, SmartDecisionRecord,
+    SmartGroup, SmartGroupState, probe_tcp_http, probe_udp_dns_domain,
 };
 
 /// Callback computing a `smart` priority multiplier for a flattened member name (including members
@@ -153,6 +153,8 @@ pub struct MemberScoreSnapshot {
     pub consecutive_failures: u32,
     /// `true` when the member is currently inside a failure cooldown window.
     pub in_cooldown: bool,
+    /// `true` when the member is currently deprioritized via runtime policy avoidance (V009).
+    pub avoided: bool,
     /// Total successful dials and probes recorded.
     pub total_successes: u64,
     /// Total failed dials and probes recorded.
@@ -190,6 +192,10 @@ pub struct PolicyRegistry {
     /// Latest manual probe latencies `(group, member) -> rtt_ms` so `SelectGroup` snapshots expose
     /// measured RTT badges alongside `SmartGroup` EWMA telemetry.
     probe_latencies: RwLock<HashMap<(String, String), Option<u64>>>,
+    /// Shared runtime set of avoided policy names deprioritized to Tier 2 in `SmartGroup`s (V009).
+    avoided: Arc<RwLock<HashSet<String>>>,
+    /// Shared bounded ring of recent `SmartGroup` selection decisions across all groups (V009).
+    decisions: Arc<Mutex<VecDeque<SmartDecisionRecord>>>,
 }
 
 impl PolicyRegistry {
@@ -243,6 +249,8 @@ impl PolicyRegistry {
         let mut expanded_members: HashMap<String, Vec<String>> =
             HashMap::with_capacity(specs.len());
         let mut group_meta: HashMap<String, GroupMeta> = HashMap::with_capacity(specs.len());
+        let avoided = Arc::new(RwLock::new(HashSet::new()));
+        let decisions = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_SMART_DECISION_LOG)));
 
         for group_name in topo_order {
             let spec = spec_map[group_name.as_str()];
@@ -280,7 +288,11 @@ impl PolicyRegistry {
                 }
                 GroupKind::Smart => {
                     let cfg = spec.smart_config.unwrap_or_default();
-                    let mut group = SmartGroup::new(spec.name.as_str(), dialers, cfg)?;
+                    let mut group = SmartGroup::new(spec.name.as_str(), dialers, cfg)?
+                        .with_shared_avoid_and_decisions(
+                            Arc::clone(&avoided),
+                            Arc::clone(&decisions),
+                        );
                     let mut merged_priorities = spec.member_priorities.clone();
                     if let Some(resolver) = &spec.priority_resolver {
                         for m in &member_names {
@@ -319,6 +331,8 @@ impl PolicyRegistry {
             group_order,
             group_meta,
             probe_latencies: RwLock::new(HashMap::new()),
+            avoided,
+            decisions,
         })
     }
 
@@ -392,6 +406,119 @@ impl PolicyRegistry {
                 group.import_state(saved);
             }
         }
+    }
+
+    /// Marks or unmarks `policy` as avoided in `SmartGroup` 3-tier ranking and returns the sorted
+    /// list of currently avoided policy names (V009).
+    pub fn set_policy_avoided(&self, policy: &str, avoided: bool) -> Vec<String> {
+        let mut set = self
+            .avoided
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if avoided {
+            set.insert(policy.to_owned());
+        } else {
+            set.remove(policy);
+        }
+        let mut out: Vec<String> = set.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    /// Clears all avoided policies and returns the resulting empty sorted list (V009).
+    pub fn clear_avoided_policies(&self) -> Vec<String> {
+        self.avoided
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        Vec::new()
+    }
+
+    /// Returns the sorted list of currently avoided policy names (V009).
+    #[must_use]
+    pub fn avoided_policies(&self) -> Vec<String> {
+        let set = self
+            .avoided
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out: Vec<String> = set.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    /// Returns `true` when `policy` is currently marked as avoided (V009).
+    #[must_use]
+    pub fn is_policy_avoided(&self, policy: &str) -> bool {
+        self.avoided
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(policy)
+    }
+
+    /// Imports avoided policy names (typically preserved across profile hot reloads, V009).
+    pub fn import_avoided_policies(&self, policies: &[String]) {
+        let mut set = self
+            .avoided
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set.clear();
+        for name in policies {
+            set.insert(name.clone());
+        }
+    }
+
+    /// Returns up to `limit` most recent `SmartGroup` decisions ordered newest-first, optionally
+    /// filtered to a single `group` name (V009).
+    #[must_use]
+    pub fn recent_smart_decisions(
+        &self,
+        group: Option<&str>,
+        limit: usize,
+    ) -> Vec<SmartDecisionRecord> {
+        let log = self
+            .decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        log.iter()
+            .rev()
+            .filter(|rec| group.is_none_or(|g| rec.group.as_ref() == g))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the current number of entries stored in the shared `SmartGroup` decision ring
+    /// (V009).
+    #[must_use]
+    pub fn smart_decision_count(&self) -> usize {
+        self.decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Exports all stored `SmartGroup` decision records in oldest-to-newest order for reload
+    /// preservation (V009).
+    #[must_use]
+    pub fn export_smart_decisions(&self) -> Vec<SmartDecisionRecord> {
+        self.decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Imports previously exported oldest-to-newest `SmartGroup` decision records, truncating from
+    /// the oldest end if `records.len() > MAX_SMART_DECISION_LOG` (V009).
+    pub fn import_smart_decisions(&self, records: Vec<SmartDecisionRecord>) {
+        let mut log = self
+            .decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        log.clear();
+        let skip = records.len().saturating_sub(MAX_SMART_DECISION_LOG);
+        log.extend(records.into_iter().skip(skip));
     }
 
     /// Fans out concurrent health probes across every member of `group_name`, feeding measured RTTs
@@ -511,6 +638,10 @@ impl PolicyRegistry {
 
         match node {
             PolicyNode::Select(group) => {
+                let avoided_set = self
+                    .avoided
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let members = group
                     .members()
                     .into_iter()
@@ -519,6 +650,7 @@ impl PolicyRegistry {
                             .get(&(group_name.to_owned(), member.to_string()))
                             .copied()
                             .flatten();
+                        let avoided = avoided_set.contains(member.as_ref());
                         MemberScoreSnapshot {
                             name: member,
                             ewma_rtt_ms: None,
@@ -526,6 +658,7 @@ impl PolicyRegistry {
                             effective_score_ms: None,
                             consecutive_failures: 0,
                             in_cooldown: false,
+                            avoided,
                             total_successes: 0,
                             total_failures: 0,
                         }
@@ -550,6 +683,7 @@ impl PolicyRegistry {
                         effective_score_ms: Some(stat.effective_score_ms),
                         consecutive_failures: stat.consecutive_failures,
                         in_cooldown: stat.in_cooldown,
+                        avoided: stat.avoided,
                         total_successes: stat.total_successes,
                         total_failures: stat.total_failures,
                     })

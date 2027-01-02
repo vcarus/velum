@@ -478,6 +478,9 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                             warnMs: preferences.proxyWarnRttMs
                         )
                     )
+                    rowView.updateTitle(
+                        member.avoided ? "\(member.name) (Avoided)" : member.name
+                    )
                     rowView.updateLeading(.checkmark(group.selected == member.name))
                     rowView.updateAccessory(.latencyBadge(badgeState))
                 }
@@ -606,8 +609,9 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                 )
             )
             let isSelectGroup = group.kind == .select
+            let rowTitle = member.avoided ? "\(memberName) (Avoided)" : memberName
             let row = makeInteractiveRowView(
-                title: memberName,
+                title: rowTitle,
                 leading: .checkmark(group.selected == memberName),
                 accessory: .latencyBadge(badgeState)
             ) { [weak self] in

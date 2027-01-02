@@ -2313,3 +2313,256 @@ async fn network_change_rebinds_chained_bauta_and_masque_and_skips_unchained() {
     server.stop().await;
     tcp_echo_task.abort();
 }
+
+/// Encodes a valid RFC 5389 / RFC 5780 STUN Binding Success Response for test servers and proptests.
+fn encode_test_stun_response(
+    tx_id: &[u8; 12],
+    mapped: SocketAddr,
+    other: Option<SocketAddr>,
+    origin: Option<SocketAddr>,
+) -> Vec<u8> {
+    let cookie = crate::STUN_MAGIC_COOKIE.to_be_bytes();
+    let mut attrs = Vec::new();
+
+    // XOR-MAPPED-ADDRESS (0x0020)
+    let port_be = mapped.port().to_be_bytes();
+    attrs.extend_from_slice(&0x0020u16.to_be_bytes());
+    match mapped.ip() {
+        IpAddr::V4(v4) => {
+            attrs.extend_from_slice(&8u16.to_be_bytes());
+            attrs.push(0);
+            attrs.push(0x01);
+            attrs.push(port_be[0] ^ cookie[0]);
+            attrs.push(port_be[1] ^ cookie[1]);
+            let o = v4.octets();
+            for i in 0..4 {
+                attrs.push(o[i] ^ cookie[i]);
+            }
+        }
+        IpAddr::V6(v6) => {
+            attrs.extend_from_slice(&20u16.to_be_bytes());
+            attrs.push(0);
+            attrs.push(0x02);
+            attrs.push(port_be[0] ^ cookie[0]);
+            attrs.push(port_be[1] ^ cookie[1]);
+            let o = v6.octets();
+            for i in 0..4 {
+                attrs.push(o[i] ^ cookie[i]);
+            }
+            for i in 0..12 {
+                attrs.push(o[4 + i] ^ tx_id[i]);
+            }
+        }
+    }
+
+    let push_plain_addr = |buf: &mut Vec<u8>, attr_type: u16, sa: SocketAddr| {
+        buf.extend_from_slice(&attr_type.to_be_bytes());
+        match sa.ip() {
+            IpAddr::V4(v4) => {
+                buf.extend_from_slice(&8u16.to_be_bytes());
+                buf.push(0);
+                buf.push(0x01);
+                buf.extend_from_slice(&sa.port().to_be_bytes());
+                buf.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                buf.extend_from_slice(&20u16.to_be_bytes());
+                buf.push(0);
+                buf.push(0x02);
+                buf.extend_from_slice(&sa.port().to_be_bytes());
+                buf.extend_from_slice(&v6.octets());
+            }
+        }
+    };
+
+    if let Some(other_sa) = other {
+        push_plain_addr(&mut attrs, 0x802C, other_sa);
+    }
+    if let Some(origin_sa) = origin {
+        push_plain_addr(&mut attrs, 0x802B, origin_sa);
+    }
+
+    let mut pkt = Vec::with_capacity(20 + attrs.len());
+    pkt.extend_from_slice(&0x0101u16.to_be_bytes());
+    pkt.extend_from_slice(&u16::try_from(attrs.len()).expect("u16").to_be_bytes());
+    pkt.extend_from_slice(&cookie);
+    pkt.extend_from_slice(tx_id);
+    pkt.extend_from_slice(&attrs);
+    pkt
+}
+
+proptest! {
+    #[test]
+    fn proptest_stun_parser_totality_and_xor_ipv4_ipv6_roundtrip(
+        raw in proptest::collection::vec(any::<u8>(), 0..256),
+        tx_id in any::<[u8; 12]>(),
+        v4_octets in any::<[u8; 4]>(),
+        v6_octets in any::<[u8; 16]>(),
+        port in any::<u16>(),
+    ) {
+        // Never panics on arbitrary bytes.
+        let _ = crate::parse_stun_binding_response(&raw, &tx_id);
+
+        // IPv4 XOR-MAPPED-ADDRESS round-trip.
+        let sa4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(v4_octets)), port);
+        let pkt4 = encode_test_stun_response(&tx_id, sa4, Some(sa4), None);
+        let parsed4 = crate::parse_stun_binding_response(&pkt4, &tx_id).expect("v4 parse ok");
+        prop_assert_eq!(parsed4.mapped_addr, sa4);
+        prop_assert_eq!(parsed4.other_addr, Some(sa4));
+
+        // IPv6 XOR-MAPPED-ADDRESS round-trip.
+        let sa6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::from(v6_octets)), port);
+        let pkt6 = encode_test_stun_response(&tx_id, sa6, None, Some(sa6));
+        let parsed6 = crate::parse_stun_binding_response(&pkt6, &tx_id).expect("v6 parse ok");
+        prop_assert_eq!(parsed6.mapped_addr, sa6);
+        prop_assert_eq!(parsed6.response_origin, Some(sa6));
+    }
+}
+
+#[tokio::test]
+async fn stun_probe_classifies_all_nat_modes_over_loopback_udp() {
+    #[derive(Clone, Copy)]
+    enum MockNatMode {
+        FullCone,
+        RestrictedCone,
+        PortRestrictedCone,
+        Symmetric,
+        UdpBlocked,
+    }
+
+    async fn run_case(mode: MockNatMode) -> crate::StunProbeOutcome {
+        let primary_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind primary");
+        let alt_port_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind alt_port");
+        let secondary_sock = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind secondary");
+        let primary_addr = primary_sock.local_addr().expect("primary addr");
+        let alt_port_addr = alt_port_sock.local_addr().expect("alt_port addr");
+        let secondary_addr = secondary_sock.local_addr().expect("secondary addr");
+
+        let primary_sock = Arc::new(primary_sock);
+        let alt_port_sock = Arc::new(alt_port_sock);
+        let secondary_sock = Arc::new(secondary_sock);
+
+        let p_task = {
+            let primary_sock = Arc::clone(&primary_sock);
+            let alt_port_sock = Arc::clone(&alt_port_sock);
+            let secondary_sock = Arc::clone(&secondary_sock);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((n, peer)) = primary_sock.recv_from(&mut buf).await {
+                    if matches!(mode, MockNatMode::UdpBlocked) {
+                        continue;
+                    }
+                    if n < 20 {
+                        continue;
+                    }
+                    let mut tx_id = [0u8; 12];
+                    tx_id.copy_from_slice(&buf[8..20]);
+                    // Detect optional CHANGE-REQUEST (0x0003) at offset 20.
+                    let (change_ip, change_port) = if n >= 28
+                        && u16::from_be_bytes([buf[20], buf[21]]) == 0x0003
+                        && u16::from_be_bytes([buf[22], buf[23]]) == 4
+                    {
+                        let flags = buf[27];
+                        ((flags & 0x04) != 0, (flags & 0x02) != 0)
+                    } else {
+                        (false, false)
+                    };
+
+                    if change_ip && change_port {
+                        if matches!(mode, MockNatMode::FullCone) {
+                            let resp = encode_test_stun_response(
+                                &tx_id,
+                                peer,
+                                Some(secondary_addr),
+                                Some(secondary_addr),
+                            );
+                            let _ = secondary_sock.send_to(&resp, peer).await;
+                        }
+                    } else if change_port {
+                        if matches!(mode, MockNatMode::FullCone | MockNatMode::RestrictedCone) {
+                            let resp = encode_test_stun_response(
+                                &tx_id,
+                                peer,
+                                Some(secondary_addr),
+                                Some(alt_port_addr),
+                            );
+                            let _ = alt_port_sock.send_to(&resp, peer).await;
+                        }
+                    } else {
+                        let resp = encode_test_stun_response(
+                            &tx_id,
+                            peer,
+                            Some(secondary_addr),
+                            Some(primary_addr),
+                        );
+                        let _ = primary_sock.send_to(&resp, peer).await;
+                    }
+                }
+            })
+        };
+
+        let s_task = {
+            let secondary_sock = Arc::clone(&secondary_sock);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((n, peer)) = secondary_sock.recv_from(&mut buf).await {
+                    if matches!(mode, MockNatMode::UdpBlocked) || n < 20 {
+                        continue;
+                    }
+                    let mut tx_id = [0u8; 12];
+                    tx_id.copy_from_slice(&buf[8..20]);
+                    let mapped = if matches!(mode, MockNatMode::Symmetric) {
+                        SocketAddr::new(peer.ip(), peer.port().wrapping_add(1))
+                    } else {
+                        peer
+                    };
+                    let resp = encode_test_stun_response(
+                        &tx_id,
+                        mapped,
+                        Some(primary_addr),
+                        Some(secondary_addr),
+                    );
+                    let _ = secondary_sock.send_to(&resp, peer).await;
+                }
+            })
+        };
+
+        let direct = DirectOutbound::new("DIRECT", None, IpVersionPref::V4Only, None);
+        let outcome = crate::probe_stun_nat(
+            &direct,
+            &TargetAddr::from_socket_addr(primary_addr),
+            Some(&TargetAddr::from_socket_addr(secondary_addr)),
+            Duration::from_millis(120),
+        )
+        .await;
+
+        p_task.abort();
+        s_task.abort();
+        outcome
+    }
+
+    let full = run_case(MockNatMode::FullCone).await;
+    assert_eq!(full.nat_class, crate::StunNatClass::FullCone);
+    assert!(full.mapped_addr.is_some());
+    assert!(full.rtt_ms.is_some());
+    assert!(full.error.is_none());
+
+    let restricted = run_case(MockNatMode::RestrictedCone).await;
+    assert_eq!(restricted.nat_class, crate::StunNatClass::RestrictedCone);
+
+    let port_restricted = run_case(MockNatMode::PortRestrictedCone).await;
+    assert_eq!(
+        port_restricted.nat_class,
+        crate::StunNatClass::PortRestrictedCone
+    );
+
+    let symmetric = run_case(MockNatMode::Symmetric).await;
+    assert_eq!(symmetric.nat_class, crate::StunNatClass::Symmetric);
+
+    let blocked = run_case(MockNatMode::UdpBlocked).await;
+    assert_eq!(blocked.nat_class, crate::StunNatClass::UdpBlocked);
+    assert_eq!(blocked.mapped_addr, None);
+    assert!(blocked.error.is_some());
+}

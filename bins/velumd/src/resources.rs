@@ -16,10 +16,14 @@ use velum_config_surge::{
     VelumProfile, compile_proxy_line, parse_ss_cipher,
 };
 use velum_control::{
-    DEFAULT_GEOIP_MMDB_URL, ExternalResourceKind, ExternalResourceStatus, redact_url_token,
+    DEFAULT_GEOIP_MMDB_URL, ExternalResourceKind, ExternalResourceStatus, SubscriptionUsage,
+    redact_url_token,
 };
 use velum_core_types::{OutboundDialer, TargetHost};
-use velum_fetch::{FetchOutcome, RefreshOutcome, ResourceCache, ResourceFetcher};
+use velum_fetch::{
+    CachedResourceMeta, FetchOutcome, RefreshOutcome, ResourceCache, ResourceFetcher,
+    SubscriptionUserInfo,
+};
 use velum_rule_engine::{EmptyGeoAsn, GeoAsnLookup, MaxMindGeoAsn, RuleResources};
 use zeroize::Zeroizing;
 
@@ -181,18 +185,23 @@ pub async fn load_external_resources_cache_first(
         } else {
             load_single_cached_or_local(&desc, cache, profile_dir).await
         };
-        let (entry_count, fetched_unix_secs, etag) = match loaded {
-            Some((bytes, fetched, etag)) => {
+        let (entry_count, fetched_unix_secs, etag, subscription_usage) = match loaded {
+            Some(payload) => {
                 let count = ingest_resource_payload(
                     &desc,
-                    bytes,
+                    payload.bytes,
                     &mut rule_resources,
                     &mut group_subscription_proxies,
                     &mut mmdb_bytes,
                 );
-                (count, fetched, etag)
+                (
+                    count,
+                    payload.fetched_unix_secs,
+                    payload.etag,
+                    payload.subscription_userinfo.map(map_subscription_usage),
+                )
             }
-            None => (0, None, None),
+            None => (0, None, None, None),
         };
 
         statuses.push(ExternalResourceStatus {
@@ -202,6 +211,7 @@ pub async fn load_external_resources_cache_first(
             entry_count,
             fetched_unix_secs,
             etag,
+            subscription_usage,
         });
     }
 
@@ -270,12 +280,31 @@ fn validate_mmdb_bytes(bytes: &Arc<Vec<u8>>) -> Result<()> {
     bail!("downloaded GeoIP file is not a valid MaxMind MMDB database")
 }
 
+struct CachedPayload {
+    bytes: Vec<u8>,
+    fetched_unix_secs: Option<u64>,
+    etag: Option<String>,
+    subscription_userinfo: Option<SubscriptionUserInfo>,
+}
+
+/// Converts a fetched `Subscription-Userinfo` record into `velum-control`'s [`SubscriptionUsage`]
+/// view (V009).
+#[must_use]
+pub(crate) fn map_subscription_usage(info: SubscriptionUserInfo) -> SubscriptionUsage {
+    SubscriptionUsage {
+        upload_bytes: info.upload_bytes,
+        download_bytes: info.download_bytes,
+        total_bytes: info.total_bytes,
+        expire_unix_secs: info.expire_unix_secs,
+    }
+}
+
 async fn load_geoip_cached_or_local(
     desc: &ResourceDescriptor,
     cache: &ResourceCache,
     profile_dir: &Path,
     state_dir: &Path,
-) -> Option<(Vec<u8>, Option<u64>, Option<String>)> {
+) -> Option<CachedPayload> {
     if !is_http_url(&desc.url) {
         return load_single_cached_or_local(desc, cache, profile_dir).await;
     }
@@ -287,7 +316,12 @@ async fn load_geoip_cached_or_local(
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
-        return Some((bytes, mtime, None));
+        return Some(CachedPayload {
+            bytes,
+            fetched_unix_secs: mtime,
+            etag: None,
+            subscription_userinfo: None,
+        });
     }
     load_single_cached_or_local(desc, cache, profile_dir).await
 }
@@ -314,11 +348,38 @@ pub async fn refresh_remote_resources(
 pub async fn refresh_remote_resources_matching<F>(
     profile: &VelumProfile,
     filter_name: Option<&str>,
-    mut predicate: F,
+    predicate: F,
     cache: &ResourceCache,
     fetcher: &ResourceFetcher,
     dialer: &dyn OutboundDialer,
 ) -> (usize, Vec<String>)
+where
+    F: FnMut(&ResourceDescriptor) -> bool,
+{
+    let (updated, _not_modified, errors) = refresh_remote_resources_matching_detailed(
+        profile,
+        filter_name,
+        predicate,
+        cache,
+        fetcher,
+        dialer,
+    )
+    .await;
+    (updated, errors)
+}
+
+/// Refreshes deduplicated remote HTTP(S) external resources matching `filter_name` and `predicate`,
+/// returning `(updated_count, not_modified_metas_by_url, errors)` so callers can synchronize
+/// `ETag`, `fetched_unix_secs`, and `Subscription-Userinfo` after `304 Not Modified` without a
+/// full profile rebuild (V009).
+pub(crate) async fn refresh_remote_resources_matching_detailed<F>(
+    profile: &VelumProfile,
+    filter_name: Option<&str>,
+    mut predicate: F,
+    cache: &ResourceCache,
+    fetcher: &ResourceFetcher,
+    dialer: &dyn OutboundDialer,
+) -> (usize, HashMap<String, CachedResourceMeta>, Vec<String>)
 where
     F: FnMut(&ResourceDescriptor) -> bool,
 {
@@ -344,7 +405,7 @@ where
     }
 
     if due_descriptors.is_empty() {
-        return (0, Vec::new());
+        return (0, HashMap::new(), Vec::new());
     }
 
     type FetchSlot<'a> = std::pin::Pin<
@@ -407,13 +468,16 @@ where
     }
 
     let mut updated_count = 0usize;
+    let mut not_modified = HashMap::new();
     let mut errors = Vec::new();
     for (desc, res) in outcomes.into_iter().flatten() {
         match res {
             Ok(RefreshOutcome::Updated(_)) => {
                 updated_count += 1;
             }
-            Ok(RefreshOutcome::NotModified(_)) => {}
+            Ok(RefreshOutcome::NotModified(meta)) => {
+                not_modified.insert(desc.url, meta);
+            }
             Err(err) => {
                 let redacted = redact_resource_locator(&desc.url);
                 warn!(
@@ -427,22 +491,23 @@ where
         }
     }
 
-    (updated_count, errors)
+    (updated_count, not_modified, errors)
 }
 
 async fn load_single_cached_or_local(
     desc: &ResourceDescriptor,
     cache: &ResourceCache,
     profile_dir: &Path,
-) -> Option<(Vec<u8>, Option<u64>, Option<String>)> {
+) -> Option<CachedPayload> {
     if is_http_url(&desc.url) {
         match cache.read_cached(&desc.cache_key).await {
             Ok(Some(cached)) if cached.meta.url == desc.url => {
-                return Some((
-                    cached.body.to_vec(),
-                    Some(cached.meta.fetched_unix_secs),
-                    cached.meta.etag,
-                ));
+                return Some(CachedPayload {
+                    bytes: cached.body.to_vec(),
+                    fetched_unix_secs: Some(cached.meta.fetched_unix_secs),
+                    etag: cached.meta.etag,
+                    subscription_userinfo: cached.meta.subscription_userinfo,
+                });
             }
             Ok(_) => return None,
             Err(err) => {
@@ -466,7 +531,12 @@ async fn load_single_cached_or_local(
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs());
-            Some((bytes, mtime, None))
+            Some(CachedPayload {
+                bytes,
+                fetched_unix_secs: mtime,
+                etag: None,
+                subscription_userinfo: None,
+            })
         }
         Err(err) => {
             warn!(

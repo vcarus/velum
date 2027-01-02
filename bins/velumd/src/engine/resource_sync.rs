@@ -21,8 +21,8 @@ use velum_rule_engine::{Phase1Result, RouterEngine, RuleAction};
 use crate::modules::{load_module_registry, now_unix_secs, refresh_remote_modules};
 use crate::resources::{
     DEFAULT_RESOURCE_UPDATE_INTERVAL_SECS, collect_resource_descriptors,
-    download_and_install_geoip_mmdb, is_geoip_resource_name, is_http_url,
-    refresh_remote_resources_matching,
+    download_and_install_geoip_mmdb, is_geoip_resource_name, is_http_url, map_subscription_usage,
+    refresh_remote_resources_matching_detailed,
 };
 use crate::settings::{
     GEOIP_WEEKLY_REFRESH_MS, effective_geoip_url, geoip_mmdb_path, now_unix_ms,
@@ -422,7 +422,7 @@ impl DaemonState {
         // immediately when updated so carrier/exit subscription groups become usable before
         // fetching RuleSets, DomainSets, MMDB, or remote modules.
         let stage1_dialer = self.make_failover_fetch_dialer(profile.clone());
-        let (pp_updated, pp_errors) = refresh_remote_resources_matching(
+        let (pp_updated, pp_not_modified, pp_errors) = refresh_remote_resources_matching_detailed(
             &profile,
             name,
             |desc| {
@@ -450,6 +450,8 @@ impl DaemonState {
                 )
             };
             let _ = self.apply_profile(cur_name, cur_path, cur_raw).await?;
+        } else if !pp_not_modified.is_empty() {
+            self.apply_not_modified_resource_meta(&pp_not_modified);
         }
 
         // Calibrate `Smart` groups in bottom-up topological order (`RelayHK` carrier before parent
@@ -471,18 +473,19 @@ impl DaemonState {
         // any remote `.sgmodule` files using the freshly reloaded routing/policy state.
         let updated_profile = post_stage1_profile;
         let stage2_dialer = self.make_failover_fetch_dialer(updated_profile.clone());
-        let (rest_updated, rest_errors) = refresh_remote_resources_matching(
-            &updated_profile,
-            name,
-            |desc| {
-                desc.kind != ExternalResourceKind::PolicyPath
-                    && is_due(desc.kind, &desc.name, desc.update_interval_secs)
-            },
-            &self.cache,
-            &self.fetcher,
-            &stage2_dialer,
-        )
-        .await;
+        let (rest_updated, rest_not_modified, rest_errors) =
+            refresh_remote_resources_matching_detailed(
+                &updated_profile,
+                name,
+                |desc| {
+                    desc.kind != ExternalResourceKind::PolicyPath
+                        && is_due(desc.kind, &desc.name, desc.update_interval_secs)
+                },
+                &self.cache,
+                &self.fetcher,
+                &stage2_dialer,
+            )
+            .await;
         total_updated += rest_updated;
         all_errors.extend(rest_errors);
 
@@ -520,12 +523,41 @@ impl DaemonState {
                 )
             };
             let _ = self.apply_profile(cur_name, cur_path, cur_raw).await?;
+        } else if !rest_not_modified.is_empty() {
+            self.apply_not_modified_resource_meta(&rest_not_modified);
         }
 
         if !all_errors.is_empty() {
             warn!(errors = ?all_errors, "some external resources failed to refresh");
         }
         Ok(total_updated)
+    }
+
+    /// Synchronizes refreshed `ETag`, `fetched_unix_secs`, and `Subscription-Userinfo` metadata
+    /// onto `active_profile.external_resources` after a `304 Not Modified` revalidation without
+    /// rebuilding the full routing/outbound graph (V009).
+    fn apply_not_modified_resource_meta(
+        &self,
+        not_modified: &HashMap<String, velum_fetch::CachedResourceMeta>,
+    ) {
+        let mut active = self
+            .active_profile
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let descriptors = collect_resource_descriptors(&active.profile);
+        let url_by_key: HashMap<(ExternalResourceKind, String), String> = descriptors
+            .into_iter()
+            .map(|d| ((d.kind, d.name), d.url))
+            .collect();
+        for status in &mut active.external_resources {
+            if let Some(url) = url_by_key.get(&(status.kind, status.name.clone()))
+                && let Some(meta) = not_modified.get(url)
+            {
+                status.fetched_unix_secs = Some(meta.fetched_unix_secs);
+                status.etag.clone_from(&meta.etag);
+                status.subscription_usage = meta.subscription_userinfo.map(map_subscription_usage);
+            }
+        }
     }
 
     /// Probes all `Smart` policy groups concurrently in bottom-up topological order (leaf/carrier

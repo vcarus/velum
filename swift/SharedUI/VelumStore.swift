@@ -44,6 +44,13 @@ public final class VelumStore {
     public var dryRunResult: DryRunRuleResult?
     public var ruleExplainResult: RuleExplainReport?
     public var dnsProbeResult: DnsProbeResult?
+    public var avoidedPolicies: [String] = []
+    public var smartDecisions: [SmartDecisionEntry] = []
+    public var policyDiagnostics: PolicyDiagnosticsReport?
+    public var isDiagnosingPolicy: Bool = false
+    public var geoIpLookupResult: GeoIpLookupView?
+    public var pcapStatus: PcapCaptureStatus?
+    public var enginePerformance: EnginePerformanceReport?
     public var logs: [LogEntry] = []
     public var daemonReachable: Bool = false
     public var helperFallbackMode: LockdownModeState?
@@ -244,8 +251,13 @@ public final class VelumStore {
                         }
                     case .dnsAndLogs:
                         await self.refreshLogs(reset: false)
+                        if self.pcapStatus?.active == true && tick % 2 == 0 {
+                            await self.refreshPcapStatus()
+                        }
                     case .settings:
-                        break
+                        if tick % 5 == 0 {
+                            await self.refreshEnginePerformance()
+                        }
                     }
                 }
                 tick &+= 1
@@ -485,6 +497,12 @@ public final class VelumStore {
             switch response {
             case let .policies(snapshot):
                 policies = snapshot
+                avoidedPolicies = Array(
+                    Set(
+                        snapshot.proxies.filter(\.avoided).map(\.name)
+                            + snapshot.groups.flatMap { $0.members.filter(\.avoided).map(\.name) }
+                    )
+                ).sorted()
                 daemonReachable = true
             case let .error(code, message):
                 lastError = "Failed to load policies (\(code.rawValue)): \(message)"
@@ -1614,6 +1632,214 @@ public final class VelumStore {
                 daemonReachable = false
             }
             lastError = error.localizedDescription
+        }
+    }
+
+    // MARK: - V009 Policy-Avoid, Smart Decisions, Active Diagnostics, GeoIP, PCAP & Performance
+
+    public func refreshAvoidedPolicies() async {
+        do {
+            let response = try await controlTransport.send(.listAvoidedPolicies)
+            switch response {
+            case let .avoidedPolicies(list):
+                avoidedPolicies = list
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Failed to load avoided policies (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func setPolicyAvoided(policy: String, avoided: Bool) async {
+        do {
+            let response = try await controlTransport.send(
+                .setPolicyAvoided(policy: policy, avoided: avoided)
+            )
+            switch response {
+            case let .avoidedPolicies(list):
+                avoidedPolicies = list
+                lastError = nil
+                await refreshPolicies()
+            case let .error(code, message):
+                lastError = "Failed to update policy-avoid (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func clearAvoidedPolicies() async {
+        do {
+            let response = try await controlTransport.send(.clearAvoidedPolicies)
+            switch response {
+            case let .avoidedPolicies(list):
+                avoidedPolicies = list
+                lastError = nil
+                await refreshPolicies()
+            case let .error(code, message):
+                lastError = "Failed to clear avoided policies (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func refreshSmartDecisions(group: String? = nil, limit: Int = 100) async {
+        do {
+            let response = try await controlTransport.send(
+                .listSmartDecisions(group: group, limit: limit)
+            )
+            switch response {
+            case let .smartDecisions(entries):
+                smartDecisions = entries
+                lastError = nil
+            case let .error(code, message):
+                lastError = "Failed to load Smart decisions (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func diagnosePolicy(
+        _ policy: String,
+        traceUrl: String? = nil,
+        stunServer: String? = nil
+    ) async -> PolicyDiagnosticsReport? {
+        isDiagnosingPolicy = true
+        defer { isDiagnosingPolicy = false }
+        do {
+            let response = try await controlTransport.send(
+                .diagnosePolicy(policy: policy, traceUrl: traceUrl, stunServer: stunServer)
+            )
+            switch response {
+            case let .policyDiagnostics(report):
+                policyDiagnostics = report
+                lastError = nil
+                return report
+            case let .error(code, message):
+                lastError = "Policy diagnostics failed (\(code.rawValue)): \(message)"
+                return nil
+            default:
+                return nil
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func lookupGeoIp(_ ip: String) async -> GeoIpLookupView? {
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        do {
+            let response = try await controlTransport.send(.lookupGeoIp(ip: trimmed))
+            switch response {
+            case let .geoIpLookup(view):
+                geoIpLookupResult = view
+                lastError = nil
+                return view
+            case let .error(code, message):
+                lastError = "GeoIP lookup failed (\(code.rawValue)): \(message)"
+                return nil
+            default:
+                return nil
+            }
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func refreshPcapStatus() async {
+        do {
+            let response = try await controlTransport.send(.getPcapStatus)
+            switch response {
+            case let .pcapStatus(status):
+                pcapStatus = status
+            case let .error(code, message):
+                lastError = "PCAP status failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
+        }
+    }
+
+    public func startPcapCapture(
+        maxBytes: UInt64? = 8 * 1024 * 1024,
+        maxPackets: UInt64? = 10_000,
+        durationSecs: UInt32? = 60
+    ) async {
+        do {
+            let response = try await controlTransport.send(
+                .startPcapCapture(
+                    maxBytes: maxBytes,
+                    maxPackets: maxPackets,
+                    durationSecs: durationSecs
+                )
+            )
+            switch response {
+            case let .pcapStatus(status):
+                pcapStatus = status
+                lastError = nil
+            case let .error(code, message):
+                lastError = "PCAP start failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func stopPcapCapture() async {
+        do {
+            let response = try await controlTransport.send(.stopPcapCapture)
+            switch response {
+            case let .pcapStatus(status):
+                pcapStatus = status
+                lastError = nil
+            case let .error(code, message):
+                lastError = "PCAP stop failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    public func refreshEnginePerformance() async {
+        do {
+            let response = try await controlTransport.send(.getEnginePerformance)
+            switch response {
+            case let .enginePerformance(report):
+                enginePerformance = report
+            case let .error(code, message):
+                lastError = "Engine performance query failed (\(code.rawValue)): \(message)"
+            default:
+                break
+            }
+        } catch {
+            if isDisconnectError(error) {
+                daemonReachable = false
+            }
         }
     }
 }

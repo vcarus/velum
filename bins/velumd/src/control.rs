@@ -4,10 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use velum_config_surge::{
     BuiltInPolicy, MtProtoSecret, ProfileDocument, ProxyConfig, ProxyGroupKind, RuleExpr, RuleKind,
@@ -17,20 +17,22 @@ use velum_control::{
     ConfigDiffOverlayItem, ConfigDiffReport, ConfigMutation, ConnectionFilter, ConnectionSnapshot,
     ControlErrorCode, ControlHandler, ControlRequest, ControlResponse, DaemonSettingsPatch,
     DiagnosticsBundle, DoctorCheck, DoctorCheckStatus, DoctorGroupSummary, DoctorOverallStatus,
-    DoctorReport, DryRunRuleResult, ExternalResourceKind, FakeIpEntry, GroupMemberStatus,
-    HttpProbeReport, LatencyProbeResult, LockdownState, LogLevel, OutboundMode, OverviewSnapshot,
-    PoliciesSnapshot, PolicyCard, ProfileInfo, ProfileView, ProxyGroupCard, RuleExplainReport,
-    RuleExplainStepView, RuleHitStatView, SurgeImportPreview, TelegramLinksResponse, TrafficTotals,
-    apply_config_mutations, redact_secrets, redact_url_token,
+    DoctorReport, DryRunRuleResult, EnginePerformanceReport, ExternalResourceKind, FakeIpEntry,
+    GeoIpLookupView, GroupMemberStatus, HttpProbeReport, LatencyProbeResult, LockdownState,
+    LogLevel, OutboundMode, OverviewSnapshot, PoliciesSnapshot, PolicyCard,
+    PolicyDiagnosticsReport, ProfileInfo, ProfileView, ProxyGroupCard, RuleExplainReport,
+    RuleExplainStepView, RuleHitStatView, SmartDecisionEntry, StunNatType, SurgeImportPreview,
+    TelegramLinksResponse, TrafficTotals, apply_config_mutations, redact_secrets, redact_url_token,
 };
 use velum_core_types::{
     BoxFuture, DnsResolver, DnsTier, DomainSource, InboundSource, SessionMeta, TargetAddr,
     TargetHost, TransportProtocol,
 };
-use velum_fetch::{FetchOutcome, ParsedUrl, RefreshOutcome};
+use velum_fetch::{FetchOutcome, ParsedUrl, RefreshOutcome, ResourceFetcher};
 use velum_inbound::FlowSnapshot;
+use velum_outbound::{StunNatClass, probe_stun_nat};
 use velum_policy_group::{GroupKind, ProbeTarget, probe_tcp_http, probe_udp_dns_domain};
-use velum_rule_engine::{Phase1Result, RuleAction};
+use velum_rule_engine::{GeoAsnLookup, Phase1Result, RuleAction};
 
 use crate::dns_builder::run_dns_probe;
 use crate::engine::{
@@ -280,6 +282,55 @@ impl DaemonControlHandler {
                 self.handle_install_profile_from_url(&url, name.as_deref(), activate)
                     .await
             }
+            ControlRequest::LookupGeoIp { ip } => self.handle_lookup_geoip(&ip),
+            ControlRequest::SetPolicyAvoided { policy, avoided } => {
+                self.handle_set_policy_avoided(&policy, avoided)
+            }
+            ControlRequest::ClearAvoidedPolicies => {
+                self.state
+                    .policy_lookup
+                    .load()
+                    .registry
+                    .clear_avoided_policies();
+                ControlResponse::AvoidedPolicies {
+                    policies: Vec::new(),
+                }
+            }
+            ControlRequest::ListAvoidedPolicies => {
+                let policies = self.state.policy_lookup.load().registry.avoided_policies();
+                ControlResponse::AvoidedPolicies { policies }
+            }
+            ControlRequest::ListSmartDecisions { group, limit } => {
+                self.handle_list_smart_decisions(group.as_deref(), limit)
+            }
+            ControlRequest::DiagnosePolicy {
+                policy,
+                trace_url,
+                stun_server,
+            } => {
+                self.handle_diagnose_policy(&policy, trace_url.as_deref(), stun_server.as_deref())
+                    .await
+            }
+            ControlRequest::StartPcapCapture {
+                max_bytes,
+                max_packets,
+                duration_secs,
+            } => match self.state.pcap_capturer.start(
+                &self.state.state_dir,
+                max_bytes,
+                max_packets,
+                duration_secs,
+            ) {
+                Ok(status) => ControlResponse::PcapStatus(status),
+                Err(msg) => error_resp(ControlErrorCode::Internal, msg),
+            },
+            ControlRequest::StopPcapCapture => {
+                ControlResponse::PcapStatus(self.state.pcap_capturer.stop("manual"))
+            }
+            ControlRequest::GetPcapStatus => {
+                ControlResponse::PcapStatus(self.state.pcap_capturer.status())
+            }
+            ControlRequest::GetEnginePerformance => self.handle_get_engine_performance(),
         }
     }
 
@@ -869,6 +920,7 @@ impl DaemonControlHandler {
                             ewma_score_ms: ewma,
                             in_cooldown: m.in_cooldown,
                             last_probe_failed: failed,
+                            avoided: m.avoided,
                         }
                     })
                     .collect();
@@ -918,6 +970,7 @@ impl DaemonControlHandler {
                         tel.proxy_udp_rtt.get(&p.name).copied()
                     },
                     last_probe_failed: failed,
+                    avoided: policy_snap.registry.is_policy_avoided(&p.name),
                 }
             })
             .collect();
@@ -1141,6 +1194,14 @@ impl DaemonControlHandler {
 
     fn list_connections(&self, filter: &ConnectionFilter) -> Vec<ConnectionSnapshot> {
         let raw = self.state.flow_tracker.snapshot_flows(!filter.active_only);
+        let geo_asn = Arc::clone(
+            &self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .geo_asn,
+        );
         let q = filter
             .query
             .as_deref()
@@ -1178,8 +1239,300 @@ impl DaemonControlHandler {
                 }
                 true
             })
-            .map(flow_to_connection_snapshot)
+            .map(|flow| flow_to_connection_snapshot(flow, geo_asn.as_ref()))
             .collect()
+    }
+
+    fn handle_lookup_geoip(&self, raw_ip: &str) -> ControlResponse {
+        let trimmed = raw_ip.trim();
+        let Ok(parsed) = trimmed.parse::<IpAddr>() else {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("invalid IP address '{trimmed}'"),
+            );
+        };
+        let canon = canonicalize_ip(parsed);
+        let geo_asn = Arc::clone(
+            &self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .geo_asn,
+        );
+        ControlResponse::GeoIpLookup(GeoIpLookupView {
+            ip: canon.to_string(),
+            country: geo_asn.lookup_country(canon),
+            asn: geo_asn.lookup_asn(canon),
+            as_org: geo_asn.lookup_asn_org(canon),
+            database_loaded: geo_asn.is_loaded(),
+        })
+    }
+
+    fn handle_set_policy_avoided(&self, policy: &str, avoided: bool) -> ControlResponse {
+        let trimmed = policy.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("REJECT") {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("policy '{trimmed}' cannot be added to policy-avoid"),
+            );
+        }
+        let policy_snap = self.state.policy_lookup.load();
+        if policy_snap.registry.get(trimmed).is_none() {
+            return error_resp(
+                ControlErrorCode::NotFound,
+                format!("policy '{trimmed}' not found in active profile"),
+            );
+        }
+        let policies = policy_snap.registry.set_policy_avoided(trimmed, avoided);
+        ControlResponse::AvoidedPolicies { policies }
+    }
+
+    fn handle_list_smart_decisions(&self, group: Option<&str>, limit: usize) -> ControlResponse {
+        let policy_snap = self.state.policy_lookup.load();
+        if let Some(g) = group
+            && policy_snap.registry.get_smart(g).is_none()
+        {
+            return error_resp(
+                ControlErrorCode::NotFound,
+                format!("smart group '{g}' not found in active profile"),
+            );
+        }
+        let eff_limit = if limit == 0 { 100 } else { limit.min(200) };
+        let entries = policy_snap
+            .registry
+            .recent_smart_decisions(group, eff_limit)
+            .into_iter()
+            .map(|rec| SmartDecisionEntry {
+                timestamp_unix_ms: rec.timestamp_unix_ms,
+                group: rec.group.to_string(),
+                target_host: rec.target_host,
+                previous_policy: rec.previous_policy.map(|s| s.to_string()),
+                chosen_policy: rec.chosen_policy.to_string(),
+                reason: rec.reason.to_owned(),
+                chosen_ewma_ms: rec.chosen_ewma_ms,
+            })
+            .collect();
+        ControlResponse::SmartDecisions { entries }
+    }
+
+    async fn handle_diagnose_policy(
+        &self,
+        policy: &str,
+        trace_url: Option<&str>,
+        stun_server: Option<&str>,
+    ) -> ControlResponse {
+        let trimmed = policy.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("REJECT") {
+            return error_resp(
+                ControlErrorCode::InvalidRequest,
+                format!("policy '{trimmed}' cannot be diagnosed"),
+            );
+        }
+        let action = if trimmed.eq_ignore_ascii_case("DIRECT") {
+            RuleAction::Direct
+        } else {
+            RuleAction::Policy(trimmed.to_owned())
+        };
+        let policy_snap = self.state.policy_lookup.load();
+        let Some((dialer, outbound_chain, supports_udp)) = policy_snap.resolve_with_chain(&action)
+        else {
+            return error_resp(
+                ControlErrorCode::NotFound,
+                format!("policy '{trimmed}' not found in active profile"),
+            );
+        };
+
+        let (test_timeout_secs, geo_asn) = {
+            let guard = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            (
+                guard.profile.general.test_timeout_secs,
+                Arc::clone(&guard.geo_asn),
+            )
+        };
+
+        let stun_targets = if supports_udp {
+            let primary_raw = stun_server.unwrap_or("stun.cloudflare.com:3478");
+            match parse_stun_server_target(primary_raw) {
+                Ok(primary) => {
+                    let secondary = stun_server
+                        .is_none()
+                        .then(|| TargetAddr::from_domain("stun.l.google.com", 19302));
+                    Some((primary, secondary))
+                }
+                Err(msg) => return error_resp(ControlErrorCode::InvalidRequest, msg),
+            }
+        } else {
+            None
+        };
+
+        let trace_endpoint = trace_url.unwrap_or("https://1.1.1.1/cdn-cgi/trace");
+        let trace_timeout = Duration::from_secs(test_timeout_secs.clamp(2, 10));
+        let trace_fetcher = match ResourceFetcher::new() {
+            Ok(f) => f
+                .with_max_body_bytes(8192)
+                .with_timeout(trace_timeout)
+                .with_allow_loopback_http(self.state.options.allow_loopback_http_fetch),
+            Err(err) => {
+                return error_resp(
+                    ControlErrorCode::Internal,
+                    format!("failed to build diagnostic HTTP fetcher: {err}"),
+                );
+            }
+        };
+
+        let http_dialer = Arc::clone(&dialer);
+        let http_fut = async move {
+            let started = Instant::now();
+            match trace_fetcher
+                .fetch(trace_endpoint, None, http_dialer.as_ref())
+                .await
+            {
+                Ok(FetchOutcome::Ok(fetched)) => {
+                    let rtt_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let body = String::from_utf8_lossy(&fetched.body);
+                    let (ext_ip, colo, loc) = parse_egress_trace(&body);
+                    if ext_ip.is_none() {
+                        (
+                            None,
+                            colo,
+                            loc,
+                            Some(rtt_ms),
+                            Some("egress trace response did not contain a valid IP".to_owned()),
+                        )
+                    } else {
+                        (ext_ip, colo, loc, Some(rtt_ms), None)
+                    }
+                }
+                Ok(FetchOutcome::NotModified { .. }) => (
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("unexpected 304 Not Modified from egress trace endpoint".to_owned()),
+                ),
+                Err(err) => (None, None, None, None, Some(err.to_string())),
+            }
+        };
+
+        let stun_dialer = Arc::clone(&dialer);
+        let stun_fut = async move {
+            match stun_targets {
+                None => (
+                    StunNatType::UdpUnsupported,
+                    None,
+                    None,
+                    None,
+                    Some("policy does not support UDP relay".to_owned()),
+                ),
+                Some((primary, secondary)) => {
+                    let outcome = probe_stun_nat(
+                        stun_dialer.as_ref(),
+                        &primary,
+                        secondary.as_ref(),
+                        Duration::from_millis(1500),
+                    )
+                    .await;
+                    (
+                        map_stun_nat_class(outcome.nat_class),
+                        outcome.mapped_addr.map(|a| a.to_string()),
+                        outcome.rtt_ms,
+                        Some(outcome.server_used),
+                        outcome.error,
+                    )
+                }
+            }
+        };
+
+        let (
+            (ext_ip, trace_colo, trace_loc, http_rtt_ms, http_error),
+            (stun_nat_type, stun_mapped_addr, stun_rtt_ms, stun_server_used, stun_error),
+        ) = tokio::join!(http_fut, stun_fut);
+
+        let (external_ip, external_country, external_asn, external_as_org) = match ext_ip {
+            Some(ip) => {
+                let canon = canonicalize_ip(ip);
+                let fallback_cc = trace_loc
+                    .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+                    .map(|s| s.to_ascii_uppercase());
+                (
+                    Some(canon.to_string()),
+                    geo_asn.lookup_country(canon).or(fallback_cc),
+                    geo_asn.lookup_asn(canon),
+                    geo_asn.lookup_asn_org(canon),
+                )
+            }
+            None => (None, None, None, None),
+        };
+
+        ControlResponse::PolicyDiagnostics(PolicyDiagnosticsReport {
+            policy: trimmed.to_owned(),
+            outbound_chain,
+            external_ip,
+            trace_colo,
+            external_country,
+            external_asn,
+            external_as_org,
+            http_rtt_ms,
+            http_error,
+            stun_nat_type,
+            stun_mapped_addr,
+            stun_rtt_ms,
+            stun_server: stun_server_used,
+            stun_error,
+        })
+    }
+
+    fn handle_get_engine_performance(&self) -> ControlResponse {
+        let mem = velum_platform_apple::current_process_memory_stats();
+        let (active_tcp_flows, active_udp_flows, retained_closed_flows) =
+            self.state.flow_tracker.flow_table_counts();
+        let dns_engine = self.state.dns_resolver.load();
+        let fake_ip_allocated = dns_engine.pool().len();
+        let fake_ip_capacity = dns_engine.pool().capacity();
+        let dns_cache_entries = dns_engine.upstream_cache_len();
+        let compiled_rules = self.state.router_engine.load().rules().len();
+        let temp_rules = self
+            .state
+            .temp_rules
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        let policy_snap = self.state.policy_lookup.load();
+        let avoided_policies = policy_snap.registry.avoided_policies().len();
+        let smart_decision_entries = policy_snap.registry.smart_decision_count();
+        let retained_logs = self.state.log_buffer.len();
+        let geoip_loaded = self
+            .state
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .geo_asn
+            .is_loaded();
+        let pcap_active = self.state.pcap_capturer.is_active();
+
+        ControlResponse::EnginePerformance(EnginePerformanceReport {
+            uptime_secs: self.state.started_at.elapsed().as_secs(),
+            phys_footprint_bytes: mem.phys_footprint_bytes,
+            resident_size_bytes: mem.resident_size_bytes,
+            active_tcp_flows,
+            active_udp_flows,
+            retained_closed_flows,
+            fake_ip_allocated,
+            fake_ip_capacity,
+            dns_cache_entries,
+            compiled_rules,
+            temp_rules,
+            avoided_policies,
+            smart_decision_entries,
+            retained_logs,
+            geoip_loaded,
+            pcap_active,
+        })
     }
 
     fn handle_list_profiles(&self) -> ControlResponse {
@@ -2785,7 +3138,29 @@ fn backup_profile_prev(profile_path: &Path) -> Result<(), String> {
     }
 }
 
-fn flow_to_connection_snapshot(flow: FlowSnapshot) -> ConnectionSnapshot {
+fn flow_to_connection_snapshot(
+    flow: FlowSnapshot,
+    geo_asn: &dyn GeoAsnLookup,
+) -> ConnectionSnapshot {
+    let target_ip = match flow.target.host {
+        TargetHost::Ip(ip) => Some(ip),
+        TargetHost::Domain(_) => None,
+    };
+    let resolved_ip = flow
+        .dst_ip
+        .or(target_ip)
+        .filter(|ip| !velum_dns_fakeip::is_fake_ip(*ip))
+        .map(canonicalize_ip);
+    let (dst_ip, dst_country, dst_asn, dst_as_org) = match resolved_ip {
+        Some(ip) => (
+            Some(ip.to_string()),
+            geo_asn.lookup_country(ip),
+            geo_asn.lookup_asn(ip),
+            geo_asn.lookup_asn_org(ip),
+        ),
+        None => (None, None, None, None),
+    };
+
     ConnectionSnapshot {
         flow_id: flow.flow_id,
         active: flow.active,
@@ -2812,7 +3187,104 @@ fn flow_to_connection_snapshot(flow: FlowSnapshot) -> ConnectionSnapshot {
         rx_bytes: flow.rx_bytes,
         started_unix_ms: flow.started_unix_ms,
         closed_unix_ms: flow.closed_unix_ms,
+        dst_ip,
+        dst_country,
+        dst_asn,
+        dst_as_org,
+        dns_resolve_ms: flow.dns_resolve_ms,
+        first_byte_ms: flow.first_byte_ms,
     }
+}
+
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match TargetHost::from_ip(ip) {
+        TargetHost::Ip(canon) => canon,
+        TargetHost::Domain(_) => ip,
+    }
+}
+
+fn map_stun_nat_class(class: StunNatClass) -> StunNatType {
+    match class {
+        StunNatClass::OpenInternet => StunNatType::OpenInternet,
+        StunNatClass::FullCone => StunNatType::FullCone,
+        StunNatClass::RestrictedCone => StunNatType::RestrictedCone,
+        StunNatClass::PortRestrictedCone => StunNatType::PortRestrictedCone,
+        StunNatClass::Symmetric => StunNatType::Symmetric,
+        StunNatClass::UdpReachableConeOrUnknown => StunNatType::UdpReachableConeOrUnknown,
+        StunNatClass::UdpBlocked => StunNatType::UdpBlocked,
+    }
+}
+
+fn parse_egress_trace(body: &str) -> (Option<IpAddr>, Option<String>, Option<String>) {
+    let mut ip: Option<IpAddr> = None;
+    let mut colo: Option<String> = None;
+    let mut loc: Option<String> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("ip") {
+            if let Ok(parsed) = val.parse::<IpAddr>() {
+                ip = Some(parsed);
+            }
+        } else if key.eq_ignore_ascii_case("colo") {
+            colo = Some(val.to_owned());
+        } else if key.eq_ignore_ascii_case("loc") {
+            loc = Some(val.to_owned());
+        }
+    }
+    if ip.is_none()
+        && let Ok(bare) = body.trim().parse::<IpAddr>()
+    {
+        ip = Some(bare);
+    }
+    (ip, colo, loc)
+}
+
+fn parse_stun_server_target(raw: &str) -> Result<TargetAddr, String> {
+    const DEFAULT_STUN_PORT: u16 = 3478;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("STUN server must not be empty".to_owned());
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        if sa.port() == 0 {
+            return Err("STUN server port must be 1..=65535".to_owned());
+        }
+        return Ok(TargetAddr::from_socket_addr(sa));
+    }
+    if let Ok(ip) = trimmed.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Ok(TargetAddr::from_socket_addr(SocketAddr::new(
+            ip,
+            DEFAULT_STUN_PORT,
+        )));
+    }
+    if let Some((host_raw, port_raw)) = trimmed.rsplit_once(':')
+        && !host_raw.contains(':')
+    {
+        let host = host_raw.trim();
+        let port = port_raw
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("invalid STUN server port in '{trimmed}'"))?;
+        if host.is_empty() || port == 0 {
+            return Err(format!("invalid STUN server '{trimmed}'"));
+        }
+        return Ok(TargetAddr::from_domain(host.to_ascii_lowercase(), port));
+    }
+    if trimmed.contains([':', '[', ']', ' ']) {
+        return Err(format!("invalid STUN server '{trimmed}'"));
+    }
+    Ok(TargetAddr::from_domain(
+        trimmed.to_ascii_lowercase(),
+        DEFAULT_STUN_PORT,
+    ))
 }
 
 fn format_target_host(host: &TargetHost) -> String {

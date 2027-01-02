@@ -1706,3 +1706,39 @@ fn ruleset_accelerator_65k_rules_across_27_rulesets_scaling_latency() {
     assert!(tail_us < ceiling_us, "tail_us={tail_us:.2} >= {ceiling_us}");
     assert!(miss_us < ceiling_us, "miss_us={miss_us:.2} >= {ceiling_us}");
 }
+
+#[test]
+fn geo_asn_lookup_org_and_is_loaded_defaults_and_static_map() {
+    let ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+    let other_ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+
+    let empty = EmptyGeoAsn;
+    assert!(!empty.is_loaded());
+    assert_eq!(empty.lookup_asn_org(ip), None);
+
+    let mmdb_empty = MaxMindGeoAsn::empty();
+    assert!(!mmdb_empty.is_loaded());
+    assert_eq!(mmdb_empty.lookup_asn_org(ip), None);
+
+    let mut static_map = StaticGeoAsnMap::new();
+    assert!(!static_map.is_loaded());
+    assert_eq!(static_map.lookup_asn_org(ip), None);
+
+    static_map.insert_asn_with_org(
+        IpCidrNet::v4(Ipv4Addr::new(1, 1, 1, 0), 24).expect("cidr"),
+        13335,
+        "Cloudflare, Inc.",
+    );
+    static_map.insert_asn(
+        IpCidrNet::v4(Ipv4Addr::new(8, 8, 8, 0), 24).expect("cidr"),
+        15169,
+    );
+    assert!(static_map.is_loaded());
+    assert_eq!(static_map.lookup_asn(ip), Some(13335));
+    assert_eq!(
+        static_map.lookup_asn_org(ip).as_deref(),
+        Some("Cloudflare, Inc.")
+    );
+    assert_eq!(static_map.lookup_asn(other_ip), Some(15169));
+    assert_eq!(static_map.lookup_asn_org(other_ip), None);
+}

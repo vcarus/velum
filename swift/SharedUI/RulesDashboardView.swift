@@ -474,6 +474,11 @@ public struct RulesDashboardView: View {
                 }
                 .width(min: 60, ideal: 76, max: 96)
 
+                TableColumn("Quota & Expiry") { res in
+                    subscriptionUsageCell(res.subscriptionUsage)
+                }
+                .width(min: 145, ideal: 185, max: 230)
+
                 TableColumn("Updated") { res in
                     Text(VelumFormatters.unixSeconds(res.fetchedUnixSecs))
                         .font(.caption.monospacedDigit())
@@ -503,13 +508,16 @@ public struct RulesDashboardView: View {
             #else
             List(rows) { res in
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(res.name).font(.subheadline.weight(.medium))
                         Text(
                             "\(res.kind.displayLabel) · \(res.entryCount) entries · \(VelumFormatters.unixSeconds(res.fetchedUnixSecs))"
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        if res.subscriptionUsage != nil {
+                            subscriptionUsageCell(res.subscriptionUsage)
+                        }
                     }
                     Spacer()
                     Button("Update") {
@@ -601,6 +609,47 @@ public struct RulesDashboardView: View {
             return ("OR", expr.surgeText.replacingOccurrences(of: "OR,", with: ""))
         case .not:
             return ("NOT", expr.surgeText.replacingOccurrences(of: "NOT,", with: ""))
+        }
+    }
+
+    @ViewBuilder
+    private func subscriptionUsageCell(_ usage: SubscriptionUsage?) -> some View {
+        if let usage {
+            let quotaText = VelumSubscriptionFormatter.quotaSummary(for: usage)
+            let expiry = VelumSubscriptionFormatter.expirySummary(
+                expireUnixSecs: usage.expireUnixSecs
+            )
+            VStack(alignment: .leading, spacing: 3) {
+                if let frac = usage.usedFraction {
+                    ProgressView(value: frac)
+                        .progressViewStyle(.linear)
+                        .controlSize(.mini)
+                }
+                HStack(spacing: 6) {
+                    Text(quotaText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if let expiry {
+                        Text(expiry.text)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(expiryTint(expiry.urgency))
+                            .lineLimit(1)
+                    }
+                }
+            }
+        } else {
+            Text("--")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func expiryTint(_ urgency: VelumSubscriptionFormatter.ExpiryUrgency) -> Color {
+        switch urgency {
+        case .normal: return .secondary
+        case .expiringSoon: return .orange
+        case .expired: return .red
         }
     }
 

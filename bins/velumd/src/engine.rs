@@ -49,6 +49,7 @@ use crate::cli::{Cli, ResolvedPaths};
 use crate::control::DaemonControlHandler;
 use crate::dns_builder::{SwappableDnsResolver, build_dns_stack};
 use crate::modules::load_enabled_modules;
+use crate::pcap::UtunPcapCapturer;
 use crate::resources::{MAX_GEOIP_MMDB_BYTES, is_http_url, load_external_resources_cache_first};
 use crate::settings::{
     PersistedDaemonSettings, effective_geoip_url, effective_log_level, geoip_mmdb_path,
@@ -425,6 +426,7 @@ pub(crate) struct DaemonState {
     pub telemetry: RwLock<RuntimeTelemetry>,
     pub sparkline: Mutex<SparklineState>,
     pub log_buffer: Arc<RedactedLogBuffer>,
+    pub pcap_capturer: Arc<UtunPcapCapturer>,
     shutdown_tx: watch::Sender<bool>,
     roaming_probe_inflight: AtomicBool,
     bautas: AsyncMutex<HashMap<String, Arc<BautaOutbound>>>,
@@ -593,10 +595,27 @@ impl DaemonState {
             warn!(warning = %w, "proxy chain PMTU warning");
         }
 
-        // Preserve existing live SelectGroup selections and SmartGroup EWMA/cooldown telemetry
-        // across hot reloads so subscription refreshes never wipe learned Smart scores (V001).
+        // Preserve existing live SelectGroup selections, SmartGroup EWMA/cooldown telemetry, and
+        // (for in-place reloads of the same profile) runtime `policy-avoid` and Smart decision
+        // audit history across hot reloads so refreshes never wipe operator diagnostics (V001,
+        // V009).
+        let same_profile = {
+            let active = self
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            active.name == profile_name
+        };
         let prev_policy_snapshot = self.policy_lookup.load();
         let prev_smart_states = prev_policy_snapshot.registry.export_smart_states();
+        let (prev_avoided, prev_smart_decisions) = if same_profile {
+            (
+                prev_policy_snapshot.registry.avoided_policies(),
+                prev_policy_snapshot.registry.export_smart_decisions(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut selections = self.selection_persistence.load().unwrap_or_default();
         for (group, member) in prev_policy_snapshot.registry.current_selections() {
             selections.insert(group, member);
@@ -636,6 +655,10 @@ impl DaemonState {
             &selections,
         )?;
         policy_registry.import_smart_states(&prev_smart_states);
+        if same_profile {
+            policy_registry.import_avoided_policies(&prev_avoided);
+            policy_registry.import_smart_decisions(prev_smart_decisions);
+        }
 
         let policy_snapshot = Arc::new(PolicySnapshot {
             registry: Arc::clone(&policy_registry),
@@ -866,8 +889,10 @@ impl DaemonState {
         }
     }
 
-    /// Stops Enhanced Mode, all listeners, active flows, and `bauta`/`masque` endpoints cleanly.
+    /// Stops Enhanced Mode, active `.pcap` capture, all listeners, active flows, and
+    /// `bauta`/`masque` endpoints cleanly.
     pub(crate) async fn shutdown(&self) {
+        let _ = self.pcap_capturer.stop("shutdown");
         let _ = self.shutdown_tx.send(true);
         self.inbound_router.load().shutdown();
 
@@ -1317,6 +1342,10 @@ impl VelumRuntime {
         let empty_profile = empty_doc
             .compile()
             .map_err(|err| anyhow!("empty profile compile failed: {err}"))?;
+        let initial_geo_asn = options
+            .geo_asn_override
+            .clone()
+            .unwrap_or_else(|| Arc::new(velum_rule_engine::EmptyGeoAsn));
 
         Ok(Arc::new(DaemonState {
             started_at: Instant::now(),
@@ -1349,12 +1378,13 @@ impl VelumRuntime {
                 external_resources: Vec::new(),
                 module_reports: Vec::new(),
                 rule_resources: Arc::new(RuleResources::new()),
-                geo_asn: Arc::new(velum_rule_engine::EmptyGeoAsn),
+                geo_asn: initial_geo_asn,
             }),
             temp_rules: RwLock::new(Vec::new()),
             telemetry: RwLock::new(RuntimeTelemetry::default()),
             sparkline: Mutex::new(SparklineState::new()),
             log_buffer,
+            pcap_capturer: Arc::new(UtunPcapCapturer::new()),
             shutdown_tx,
             roaming_probe_inflight: AtomicBool::new(false),
             bautas: AsyncMutex::new(HashMap::new()),

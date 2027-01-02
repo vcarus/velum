@@ -58,6 +58,8 @@ public struct SettingsDashboardView: View {
     @State private var preferences = VelumPreferences.shared
 
     // General
+    @State private var launchAtLoginStatus: VelumLaunchAtLoginStatus = .notRegistered
+    @State private var launchAtLoginError: String? = nil
     @State private var ipv6: Bool = false
     @State private var ipv6Vif: Bool = false
     @State private var vifLockdown: Bool = true
@@ -114,8 +116,10 @@ public struct SettingsDashboardView: View {
             }
         }
         .task {
+            syncLaunchAtLoginStatus()
             await store.refreshCompiledProfile()
             await store.refreshDaemonSettings()
+            await store.refreshEnginePerformance()
             await store.refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
             hydrate()
         }
@@ -143,6 +147,45 @@ public struct SettingsDashboardView: View {
     private var generalTab: some View {
         VStack(alignment: .leading, spacing: 14) {
             Form {
+                if VelumPlatformBridge.launchAtLoginStatus != nil {
+                    Section("Startup") {
+                        Toggle(
+                            "Launch Velum at Login",
+                            isOn: Binding(
+                                get: {
+                                    launchAtLoginStatus == .enabled
+                                        || launchAtLoginStatus == .requiresApproval
+                                },
+                                set: { next in
+                                    updateLaunchAtLogin(enabled: next)
+                                }
+                            )
+                        )
+
+                        if launchAtLoginStatus == .requiresApproval {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text("Approval required in System Settings -> General -> Login Items")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                Spacer()
+                                Button("Open Login Items...") {
+                                    VelumPlatformBridge.openLoginItemsSettings?()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+
+                        if let err = launchAtLoginError, !err.isEmpty {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
+
                 Section("Network & VIF") {
                     Toggle("IPv6 Underlay", isOn: $ipv6)
                     Toggle("Velum VIF IPv6 (ipv6-vif)", isOn: $ipv6Vif)
@@ -221,6 +264,25 @@ public struct SettingsDashboardView: View {
                 .disabled(store.isBusy)
             }
             .padding(.horizontal, 20)
+        }
+        .onAppear {
+            syncLaunchAtLoginStatus()
+        }
+    }
+
+    private func syncLaunchAtLoginStatus() {
+        guard let reader = VelumPlatformBridge.launchAtLoginStatus else { return }
+        launchAtLoginStatus = reader()
+    }
+
+    private func updateLaunchAtLogin(enabled: Bool) {
+        guard let setter = VelumPlatformBridge.setLaunchAtLogin else { return }
+        do {
+            launchAtLoginStatus = try setter(enabled)
+            launchAtLoginError = nil
+        } catch {
+            launchAtLoginError = error.localizedDescription
+            syncLaunchAtLoginStatus()
         }
     }
 
@@ -512,6 +574,47 @@ public struct SettingsDashboardView: View {
 
         return VStack(alignment: .leading, spacing: 14) {
             Form {
+                Section("Engine Memory & Table Footprint") {
+                    if let perf = store.enginePerformance {
+                        footprintRow(
+                            "Physical Footprint",
+                            perf.physFootprintBytes.map(VelumFormatters.bytes) ?? "--"
+                        )
+                        footprintRow(
+                            "Resident RSS",
+                            perf.residentSizeBytes.map(VelumFormatters.bytes) ?? "--"
+                        )
+                        footprintRow(
+                            "Active / Closed Flows",
+                            "\(perf.activeTcpFlows) TCP · \(perf.activeUdpFlows) UDP · \(perf.retainedClosedFlows) closed"
+                        )
+                        footprintRow(
+                            "Fake-IP Pool",
+                            "\(perf.fakeIpAllocated) / \(perf.fakeIpCapacity)"
+                        )
+                        footprintRow("DNS Cache", "\(perf.dnsCacheEntries)")
+                        footprintRow(
+                            "Compiled Rules (+Temp)",
+                            "\(perf.compiledRules) (+\(perf.tempRules) temp)"
+                        )
+                        footprintRow("Avoided Policies", "\(perf.avoidedPolicies)")
+                        footprintRow("Smart Decisions", "\(perf.smartDecisionEntries)")
+                    } else {
+                        Text("Engine footprint metrics unavailable.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack {
+                        Spacer()
+                        Button("Refresh") {
+                            Task { await store.refreshEnginePerformance() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
                 Section("Daemon Logging (Machine-Local)") {
                     Picker(
                         "Log Level",
@@ -596,6 +699,19 @@ public struct SettingsDashboardView: View {
                 .disabled(store.isBusy)
             }
             .padding(.horizontal, 20)
+        }
+        .task {
+            await store.refreshEnginePerformance()
+        }
+    }
+
+    private func footprintRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+            Spacer()
+            Text(value)
+                .font(.body.monospacedDigit())
+                .foregroundStyle(.secondary)
         }
     }
 

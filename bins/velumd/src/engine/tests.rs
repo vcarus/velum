@@ -310,6 +310,20 @@ impl DnsUpstream for CountingDnsUpstream {
 }
 
 async fn make_test_daemon_state(tag: &str) -> (Arc<DaemonState>, PathBuf) {
+    make_test_daemon_state_with_options(
+        tag,
+        EngineOptions {
+            skip_control_peer_verify: true,
+            ..EngineOptions::default()
+        },
+    )
+    .await
+}
+
+async fn make_test_daemon_state_with_options(
+    tag: &str,
+    options: EngineOptions,
+) -> (Arc<DaemonState>, PathBuf) {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
@@ -342,10 +356,7 @@ async fn make_test_daemon_state(tag: &str) -> (Arc<DaemonState>, PathBuf) {
         &cli,
         &paths,
         PersistedDaemonSettings::default(),
-        EngineOptions {
-            skip_control_peer_verify: true,
-            ..EngineOptions::default()
-        },
+        options,
         log_buffer,
     )
     .await
@@ -530,6 +541,7 @@ async fn control_doctor_reports_healthy_and_degraded_conditions() {
                 entry_count: 0,
                 fetched_unix_secs: None,
                 etag: None,
+                subscription_usage: None,
             });
     }
     let missing_resp = handler.handle(ControlRequest::Doctor).await;
@@ -657,6 +669,516 @@ async fn select_group_probe_failure_evicts_stale_rtt_and_distinguishes_failed_fr
     assert!(!live.last_probe_failed);
 
     ok_task.abort();
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn v009_subscription_userinfo_flows_to_external_resources_and_survives_304() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sub server");
+    let addr = listener.local_addr().expect("sub addr");
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_count_srv = Arc::clone(&req_count);
+    let srv_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let cnt = req_count_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let resp = if cnt > 0 && req_text.contains("If-None-Match: \"v1\"") {
+                    "HTTP/1.1 304 Not Modified\r\n\
+                     ETag: \"v1\"\r\n\
+                     Content-Length: 0\r\n\
+                     Connection: close\r\n\r\n"
+                        .to_owned()
+                } else {
+                    let body = "SubA = direct\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         ETag: \"v1\"\r\n\
+                         Subscription-Userinfo: upload=1024; download=2048; total=1048576; expire=1900000000\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (state, root) = make_test_daemon_state_with_options(
+        "v009-sub-usage",
+        EngineOptions {
+            skip_control_peer_verify: true,
+            allow_loopback_http_fetch: true,
+            ..EngineOptions::default()
+        },
+    )
+    .await;
+
+    let conf = format!(
+        "[Proxy Group]\n\
+         SubGroup = select, policy-path=http://{addr}/sub.txt\n\
+         [Rule]\n\
+         FINAL,DIRECT\n"
+    );
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path, conf)
+        .await
+        .expect("apply profile");
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let first = handler
+        .handle(ControlRequest::RefreshExternalResources {
+            name: Some("SubGroup".to_owned()),
+        })
+        .await;
+    let ControlResponse::ExternalResources(list1) = first else {
+        panic!("expected ExternalResources, got {first:?}");
+    };
+    let sub1 = list1
+        .iter()
+        .find(|r| r.name == "SubGroup" && r.kind == ExternalResourceKind::PolicyPath)
+        .expect("SubGroup resource");
+    let usage1 = sub1.subscription_usage.expect("subscription_usage on 200");
+    assert_eq!(usage1.upload_bytes, Some(1024));
+    assert_eq!(usage1.download_bytes, Some(2048));
+    assert_eq!(usage1.total_bytes, Some(1_048_576));
+    assert_eq!(usage1.expire_unix_secs, Some(1_900_000_000));
+
+    // Second refresh hits 304 Not Modified without a new header and must preserve usage.
+    let second = handler
+        .handle(ControlRequest::RefreshExternalResources {
+            name: Some("SubGroup".to_owned()),
+        })
+        .await;
+    let ControlResponse::ExternalResources(list2) = second else {
+        panic!("expected ExternalResources, got {second:?}");
+    };
+    let sub2 = list2
+        .iter()
+        .find(|r| r.name == "SubGroup" && r.kind == ExternalResourceKind::PolicyPath)
+        .expect("SubGroup resource after 304");
+    assert_eq!(sub2.subscription_usage, Some(usage1));
+    assert!(req_count.load(Ordering::SeqCst) >= 2);
+
+    srv_task.abort();
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn v009_lookup_geoip_and_list_connections_enrich_geo_asn_and_timing() {
+    use velum_control::ConnectionFilter;
+    use velum_core_types::{InboundSource, TransportProtocol};
+    use velum_inbound::FlowInit;
+    use velum_rule_engine::StaticGeoAsnMap;
+
+    let mut geo = StaticGeoAsnMap::new();
+    geo.insert_country("198.51.100.0/24".parse().expect("cidr"), "JP");
+    geo.insert_asn_with_org(
+        "198.51.100.0/24".parse().expect("cidr"),
+        64512,
+        "Example Transit",
+    );
+
+    let (state, root) = make_test_daemon_state_with_options(
+        "v009-geoip",
+        EngineOptions {
+            skip_control_peer_verify: true,
+            geo_asn_override: Some(Arc::new(geo)),
+            ..EngineOptions::default()
+        },
+    )
+    .await;
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let lookup = handler
+        .handle(ControlRequest::LookupGeoIp {
+            ip: "198.51.100.42".to_owned(),
+        })
+        .await;
+    let ControlResponse::GeoIpLookup(view) = lookup else {
+        panic!("expected GeoIpLookup, got {lookup:?}");
+    };
+    assert_eq!(view.ip, "198.51.100.42");
+    assert_eq!(view.country.as_deref(), Some("JP"));
+    assert_eq!(view.asn, Some(64512));
+    assert_eq!(view.as_org.as_deref(), Some("Example Transit"));
+    assert!(view.database_loaded);
+
+    let (handle, _cancel_rx) = state.flow_tracker.register_flow(FlowInit {
+        protocol: TransportProtocol::Tcp,
+        inbound: InboundSource::Http,
+        src_addr: None,
+        process_pid: None,
+        process_name: Some(Arc::from("curl")),
+        process_path: None,
+        target: TargetAddr::from_socket_addr("198.51.100.42:443".parse().expect("sa")),
+        domain_source: None,
+        rule_action: "DIRECT".to_owned(),
+        rule_summary: Arc::from("FINAL,DIRECT"),
+        rule_index: 0,
+        rule_line: 1,
+        rule_set_name: None,
+        rule_set_line: None,
+        eval_micros: 12,
+        outbound_chain: vec!["DIRECT".to_owned()],
+        handshake_ms: Some(15),
+        is_direct: true,
+    });
+    handle.set_dns_resolve_ms(4);
+    handle.add_rx(128);
+
+    let ControlResponse::Connections(conns) = handler
+        .handle(ControlRequest::ListConnections {
+            filter: ConnectionFilter {
+                query: None,
+                active_only: true,
+                policy: None,
+            },
+        })
+        .await
+    else {
+        panic!("expected Connections");
+    };
+    let flow = conns
+        .iter()
+        .find(|c| c.flow_id == handle.flow_id())
+        .expect("tracked flow");
+    assert_eq!(flow.dst_ip.as_deref(), Some("198.51.100.42"));
+    assert_eq!(flow.dst_country.as_deref(), Some("JP"));
+    assert_eq!(flow.dst_asn, Some(64512));
+    assert_eq!(flow.dst_as_org.as_deref(), Some("Example Transit"));
+    assert_eq!(flow.dns_resolve_ms, Some(4));
+    assert!(flow.first_byte_ms.is_some());
+
+    drop(handle);
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn v009_policy_avoid_and_smart_decisions_persist_across_reload() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind echo target");
+    let target_addr = listener.local_addr().expect("target addr");
+    let accept_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+
+    let (state, root) = make_test_daemon_state("v009-avoid-smart").await;
+    let conf = "[Proxy]\n\
+        NodeA = direct\n\
+        NodeB = direct\n\
+        [Proxy Group]\n\
+        SmartGrp = smart, NodeA, NodeB\n\
+        [Rule]\n\
+        FINAL,SmartGrp\n";
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path.clone(), conf.to_owned())
+        .await
+        .expect("apply profile");
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let ControlResponse::AvoidedPolicies { policies } = handler
+        .handle(ControlRequest::SetPolicyAvoided {
+            policy: "NodeA".to_owned(),
+            avoided: true,
+        })
+        .await
+    else {
+        panic!("expected AvoidedPolicies");
+    };
+    assert_eq!(policies, vec!["NodeA".to_owned()]);
+
+    // Dial through `SmartGrp` so a decision record is logged with `NodeB` preferred over avoided
+    // `NodeA`.
+    let dialer = state
+        .policy_lookup
+        .load()
+        .registry
+        .get("SmartGrp")
+        .expect("SmartGrp dialer");
+    let _stream = dialer
+        .dial_tcp(&TargetAddr::from_socket_addr(target_addr), &[])
+        .await
+        .expect("dial SmartGrp");
+
+    let ControlResponse::SmartDecisions { entries: before } = handler
+        .handle(ControlRequest::ListSmartDecisions {
+            group: Some("SmartGrp".to_owned()),
+            limit: 10,
+        })
+        .await
+    else {
+        panic!("expected SmartDecisions");
+    };
+    assert!(!before.is_empty());
+    assert_eq!(before[0].chosen_policy, "NodeB");
+
+    // Hot-reload the same profile from disk: both avoided policies and smart decisions survive.
+    let reload_resp = handler.handle(ControlRequest::ReloadProfile).await;
+    assert!(matches!(reload_resp, ControlResponse::CompiledProfile(_)));
+
+    let ControlResponse::AvoidedPolicies {
+        policies: after_avoid,
+    } = handler.handle(ControlRequest::ListAvoidedPolicies).await
+    else {
+        panic!("expected AvoidedPolicies");
+    };
+    assert_eq!(after_avoid, vec!["NodeA".to_owned()]);
+
+    let ControlResponse::Policies(pol_snap) = handler.handle(ControlRequest::ListPolicies).await
+    else {
+        panic!("expected Policies");
+    };
+    let card_a = pol_snap
+        .proxies
+        .iter()
+        .find(|p| p.name == "NodeA")
+        .expect("NodeA card");
+    assert!(card_a.avoided);
+
+    let ControlResponse::SmartDecisions { entries: after } = handler
+        .handle(ControlRequest::ListSmartDecisions {
+            group: Some("SmartGrp".to_owned()),
+            limit: 10,
+        })
+        .await
+    else {
+        panic!("expected SmartDecisions");
+    };
+    assert_eq!(after.len(), before.len());
+
+    let ControlResponse::AvoidedPolicies { policies: cleared } =
+        handler.handle(ControlRequest::ClearAvoidedPolicies).await
+    else {
+        panic!("expected AvoidedPolicies");
+    };
+    assert!(cleared.is_empty());
+
+    accept_task.abort();
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn v009_diagnose_policy_traces_loopback_http_and_stun_full_cone() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use velum_control::StunNatType;
+    use velum_rule_engine::StaticGeoAsnMap;
+
+    let trace_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind trace server");
+    let trace_addr = trace_listener.local_addr().expect("trace addr");
+    let trace_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = trace_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = "ip=203.0.113.55\nloc=SG\ncolo=SIN\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let stun_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind stun server");
+    let stun_addr = stun_sock.local_addr().expect("stun addr");
+    let stun_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = stun_sock.recv_from(&mut buf).await {
+            if n < 20 {
+                continue;
+            }
+            let mut resp = Vec::with_capacity(32);
+            // STUN Binding Success Response (0x0101), length 12 bytes, magic cookie, echoed tx_id.
+            resp.extend_from_slice(&0x0101u16.to_be_bytes());
+            resp.extend_from_slice(&12u16.to_be_bytes());
+            resp.extend_from_slice(&0x2112_A442u32.to_be_bytes());
+            resp.extend_from_slice(&buf[8..20]);
+            // XOR-MAPPED-ADDRESS (0x0020): 203.0.113.55:45678
+            let xport: u16 = 45678u16 ^ 0x2112u16;
+            let xip: u32 = u32::from(Ipv4Addr::new(203, 0, 113, 55)) ^ 0x2112_A442u32;
+            resp.extend_from_slice(&0x0020u16.to_be_bytes());
+            resp.extend_from_slice(&8u16.to_be_bytes());
+            resp.extend_from_slice(&[0x00, 0x01]);
+            resp.extend_from_slice(&xport.to_be_bytes());
+            resp.extend_from_slice(&xip.to_be_bytes());
+            let _ = stun_sock.send_to(&resp, peer).await;
+        }
+    });
+
+    let mut geo = StaticGeoAsnMap::new();
+    geo.insert_country("203.0.113.0/24".parse().expect("cidr"), "SG");
+    geo.insert_asn_with_org(
+        "203.0.113.0/24".parse().expect("cidr"),
+        64513,
+        "Test Cloud SG",
+    );
+
+    let (state, root) = make_test_daemon_state_with_options(
+        "v009-diagnose",
+        EngineOptions {
+            skip_control_peer_verify: true,
+            allow_loopback_http_fetch: true,
+            geo_asn_override: Some(Arc::new(geo)),
+            ..EngineOptions::default()
+        },
+    )
+    .await;
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let resp = handler
+        .handle(ControlRequest::DiagnosePolicy {
+            policy: "DIRECT".to_owned(),
+            trace_url: Some(format!("http://{trace_addr}/cdn-cgi/trace")),
+            stun_server: Some(stun_addr.to_string()),
+        })
+        .await;
+    let ControlResponse::PolicyDiagnostics(report) = resp else {
+        panic!("expected PolicyDiagnostics, got {resp:?}");
+    };
+    assert_eq!(report.external_ip.as_deref(), Some("203.0.113.55"));
+    assert_eq!(report.trace_colo.as_deref(), Some("SIN"));
+    assert_eq!(report.external_country.as_deref(), Some("SG"));
+    assert_eq!(report.external_asn, Some(64513));
+    assert_eq!(report.external_as_org.as_deref(), Some("Test Cloud SG"));
+    assert!(report.http_rtt_ms.is_some());
+    assert!(report.http_error.is_none());
+    assert_eq!(report.stun_nat_type, StunNatType::FullCone);
+    assert_eq!(
+        report.stun_mapped_addr.as_deref(),
+        Some("203.0.113.55:45678")
+    );
+    assert!(report.stun_rtt_ms.is_some());
+
+    trace_task.abort();
+    stun_task.abort();
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn v009_pcap_capture_enforces_mode_header_and_packet_byte_caps() {
+    let (state, root) = make_test_daemon_state("v009-pcap").await;
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+
+    let ControlResponse::PcapStatus(started) = handler
+        .handle(ControlRequest::StartPcapCapture {
+            max_bytes: Some(1024),
+            max_packets: Some(2),
+            duration_secs: Some(30),
+        })
+        .await
+    else {
+        panic!("expected PcapStatus");
+    };
+    assert!(started.active);
+    let file_path = PathBuf::from(started.file_path.clone().expect("pcap file_path"));
+    assert!(file_path.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&file_path)
+            .expect("pcap metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Minimal valid 20-byte IPv4 header + invalid non-IP payload (must be ignored).
+    let ipv4_pkt = [0x45u8; 20];
+    state.pcap_capturer.record_l3_packet(&[0x00, 0x01, 0x02]);
+    state.pcap_capturer.record_l3_packet(&ipv4_pkt);
+    state.pcap_capturer.record_l3_packet(&ipv4_pkt);
+    // Third packet must not be written because `max_packets == 2` auto-stopped the session.
+    state.pcap_capturer.record_l3_packet(&ipv4_pkt);
+
+    let ControlResponse::PcapStatus(done) = handler.handle(ControlRequest::GetPcapStatus).await
+    else {
+        panic!("expected PcapStatus");
+    };
+    assert!(!done.active);
+    assert_eq!(done.packets_written, 2);
+    assert_eq!(done.bytes_written, 24 + 2 * (16 + 20));
+    assert_eq!(done.stop_reason.as_deref(), Some("max_packets"));
+
+    let raw = std::fs::read(&file_path).expect("read pcap");
+    assert_eq!(raw.len(), usize::try_from(done.bytes_written).expect("len"));
+    assert_eq!(
+        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        0xA1B2_C3D4
+    );
+    assert_eq!(
+        u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]),
+        101
+    );
+
+    // Verify manual stop after starting a fresh capture.
+    let ControlResponse::PcapStatus(restarted) = handler
+        .handle(ControlRequest::StartPcapCapture {
+            max_bytes: Some(2048),
+            max_packets: Some(100),
+            duration_secs: Some(30),
+        })
+        .await
+    else {
+        panic!("expected PcapStatus");
+    };
+    assert!(restarted.active);
+    let ControlResponse::PcapStatus(stopped) =
+        handler.handle(ControlRequest::StopPcapCapture).await
+    else {
+        panic!("expected PcapStatus");
+    };
+    assert!(!stopped.active);
+    assert_eq!(stopped.stop_reason.as_deref(), Some("manual"));
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn v009_engine_performance_reports_memory_and_table_counts() {
+    let (state, root) = make_test_daemon_state("v009-perf").await;
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+
+    let ControlResponse::EnginePerformance(perf) =
+        handler.handle(ControlRequest::GetEnginePerformance).await
+    else {
+        panic!("expected EnginePerformance");
+    };
+    assert!(perf.resident_size_bytes.is_some_and(|b| b > 0));
+    #[cfg(target_os = "macos")]
+    assert!(perf.phys_footprint_bytes.is_some_and(|b| b > 0));
+    assert!(perf.fake_ip_capacity > 0);
+    assert!(!perf.pcap_active);
+
     state.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }

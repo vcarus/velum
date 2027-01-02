@@ -311,6 +311,7 @@ async fn https_fetch_etag_304_and_chunked_encoding_over_dialer() {
         last_modified: None,
         fetched_unix_secs: 100,
         byte_len: 10,
+        subscription_userinfo: None,
     };
     let reval = fetcher
         .fetch("https://rules.example.com/list", Some(&meta), &dialer)
@@ -658,6 +659,7 @@ async fn eof_delimited_body_conflicting_content_length_and_if_modified_since() {
         last_modified: Some("Thu, 02 Jan 2025 00:00:00 GMT".into()),
         fetched_unix_secs: 50,
         byte_len: 2,
+        subscription_userinfo: None,
     };
     let ims = fetcher
         .fetch(&ims_meta.url, Some(&ims_meta), &dialer)
@@ -829,4 +831,129 @@ async fn resource_fetcher_sends_surge_user_agent_and_validates_override() {
         "control/ESC bytes leaked in status_line: {sl:?}"
     );
     let _ = ansi_shutdown.send(());
+}
+
+#[test]
+fn parse_subscription_userinfo_handles_case_whitespace_and_malformed_tokens() {
+    assert_eq!(crate::parse_subscription_userinfo(""), None);
+    assert_eq!(
+        crate::parse_subscription_userinfo(
+            "unknown=123; badtoken; upload=-5; total=+9; expire=abc"
+        ),
+        None
+    );
+
+    let full = crate::parse_subscription_userinfo(
+        " Upload = 1024 ; DOWNLOAD=2048; unknown=ignored; Total=1073741824 ; ExPiRe=1800000000 ;",
+    )
+    .expect("valid header");
+    assert_eq!(
+        full,
+        crate::SubscriptionUserInfo {
+            upload_bytes: Some(1024),
+            download_bytes: Some(2048),
+            total_bytes: Some(1_073_741_824),
+            expire_unix_secs: Some(1_800_000_000),
+        }
+    );
+
+    let partial = crate::parse_subscription_userinfo("download=42; expire=notanumber")
+        .expect("partial header");
+    assert_eq!(
+        partial,
+        crate::SubscriptionUserInfo {
+            upload_bytes: None,
+            download_bytes: Some(42),
+            total_bytes: None,
+            expire_unix_secs: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn subscription_userinfo_is_cached_on_200_and_preserved_or_updated_on_304() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let stage = Arc::new(AtomicUsize::new(0));
+    let stage_srv = Arc::clone(&stage);
+    let (addr, shutdown) = spawn_http_server(move |req| {
+        let cur = stage_srv.fetch_add(1, Ordering::SeqCst);
+        match cur {
+            0 => b"HTTP/1.1 200 OK\r\nETag: \"sub-v1\"\r\nSubscription-Userinfo: upload=100; download=200; total=1000; expire=1900000000\r\nContent-Length: 4\r\n\r\nbody".to_vec(),
+            1 => {
+                assert_eq!(
+                    req.headers.get("if-none-match").map(String::as_str),
+                    Some("\"sub-v1\"")
+                );
+                // 304 without Subscription-Userinfo must preserve cached quota metadata.
+                b"HTTP/1.1 304 Not Modified\r\nETag: \"sub-v1\"\r\n\r\n".to_vec()
+            }
+            _ => {
+                // 304 carrying updated Subscription-Userinfo must overwrite cached quota metadata.
+                b"HTTP/1.1 304 Not Modified\r\nETag: \"sub-v1\"\r\nsubscription-userinfo: upload=150; download=350; total=1000; expire=1900000000\r\n\r\n".to_vec()
+            }
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache = ResourceCache::new(tmp.path());
+    let fetcher = ResourceFetcher::new()
+        .expect("fetcher")
+        .with_allow_loopback_http(true);
+    let dialer = LoopbackDialer::direct();
+    let url = format!("http://127.0.0.1:{}/sub", addr.port());
+
+    let loaded = cache
+        .load_cache_first("sub-key", &url, &fetcher, &dialer)
+        .await
+        .expect("initial 200 load");
+    assert!(!loaded.from_cache);
+    let initial_info = crate::SubscriptionUserInfo {
+        upload_bytes: Some(100),
+        download_bytes: Some(200),
+        total_bytes: Some(1000),
+        expire_unix_secs: Some(1_900_000_000),
+    };
+    assert_eq!(
+        loaded.resource.meta.subscription_userinfo,
+        Some(initial_info)
+    );
+
+    let preserved = cache
+        .refresh("sub-key", &url, &fetcher, &dialer)
+        .await
+        .expect("304 preserve refresh");
+    match preserved {
+        RefreshOutcome::NotModified(meta) => {
+            assert_eq!(meta.subscription_userinfo, Some(initial_info));
+        }
+        other => panic!("expected NotModified, got {other:?}"),
+    }
+
+    let updated = cache
+        .refresh("sub-key", &url, &fetcher, &dialer)
+        .await
+        .expect("304 update refresh");
+    let expected_updated = crate::SubscriptionUserInfo {
+        upload_bytes: Some(150),
+        download_bytes: Some(350),
+        total_bytes: Some(1000),
+        expire_unix_secs: Some(1_900_000_000),
+    };
+    match updated {
+        RefreshOutcome::NotModified(meta) => {
+            assert_eq!(meta.subscription_userinfo, Some(expected_updated));
+        }
+        other => panic!("expected NotModified, got {other:?}"),
+    }
+
+    let reread = cache
+        .read_cached("sub-key")
+        .await
+        .expect("read cached")
+        .expect("entry exists");
+    assert_eq!(reread.meta.subscription_userinfo, Some(expected_updated));
+
+    let _ = shutdown.send(());
 }

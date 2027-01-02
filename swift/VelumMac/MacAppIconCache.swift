@@ -42,6 +42,25 @@ public final class MacAppIconCache {
             let url = URL(fileURLWithPath: trimmed)
             NSWorkspace.shared.activateFileViewerSelecting([url])
         }
+
+        VelumPlatformBridge.revealFileInFinder = { path in
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let url = URL(fileURLWithPath: trimmed)
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+
+        VelumPlatformBridge.launchAtLoginStatus = {
+            MacLaunchAtLogin.currentStatus()
+        }
+
+        VelumPlatformBridge.setLaunchAtLogin = { enabled in
+            try MacLaunchAtLogin.setEnabled(enabled)
+        }
+
+        VelumPlatformBridge.openLoginItemsSettings = {
+            MacLaunchAtLogin.openLoginItemsSettings()
+        }
     }
 
     /// Resolves and caches a sized `NSImage` for `processName` and `processPath`.

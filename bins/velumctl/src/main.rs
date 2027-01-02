@@ -334,6 +334,74 @@ enum DnsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum PolicyAvoidCommand {
+    /// List all currently runtime-avoided policy names.
+    List,
+    /// Deprioritize a leaf policy across all `smart` groups without modifying `.conf`.
+    Add {
+        /// Policy name to deprioritize.
+        policy: String,
+    },
+    /// Restore normal ranking for a previously avoided policy.
+    Remove {
+        /// Policy name to restore.
+        policy: String,
+    },
+    /// Clear all active runtime `policy-avoid` entries.
+    Clear,
+}
+
+#[derive(Debug, Subcommand)]
+enum PolicyCommand {
+    /// Manage runtime ephemeral `policy-avoid` overrides (`list`, `add`, `remove`, `clear`).
+    Avoid {
+        /// Policy-avoid action.
+        #[command(subcommand)]
+        action: PolicyAvoidCommand,
+    },
+    /// Show recent `smart` group site-selection audit decisions ordered newest-first.
+    Decisions {
+        /// Optional exact `smart` group name filter.
+        #[arg(long)]
+        group: Option<String>,
+        /// Maximum entries to return (`1..=200`, default `50`).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Run a low-volume active policy diagnostic (egress IP trace, GeoIP/ASN, and STUN NAT type).
+    Diagnose {
+        /// Target policy or group name.
+        policy: String,
+        /// Optional egress trace URL override.
+        #[arg(long)]
+        trace_url: Option<String>,
+        /// Optional primary STUN `host:port` override.
+        #[arg(long)]
+        stun_server: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PcapCommand {
+    /// Start a bounded zero-MITM `DLT_RAW` `.pcap` capture on `utun`.
+    Start {
+        /// Maximum capture file bytes (`1024..=33554432`).
+        #[arg(long)]
+        max_bytes: Option<u64>,
+        /// Maximum captured packets (`1..=100000`).
+        #[arg(long)]
+        max_packets: Option<u64>,
+        /// Automatic stop timeout in seconds (`1..=300`).
+        #[arg(long)]
+        seconds: Option<u32>,
+    },
+    /// Stop an active `utun` `.pcap` capture session immediately.
+    Stop,
+    /// Show current or most recent `utun` `.pcap` capture status.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
 enum ModuleCommand {
     /// List all installed runtime `.sgmodule` overlays and their apply status.
     List,
@@ -607,6 +675,30 @@ enum Command {
         #[arg(long, default_value = "HEAD")]
         method: String,
     },
+    /// Look up GeoIP Country, ASN, and AS organization for an IPv4 or IPv6 literal.
+    #[command(name = "geoip")]
+    Geoip {
+        /// IPv4 or IPv6 address literal.
+        ip: String,
+    },
+    /// Manage runtime `policy-avoid` overrides, `smart` decision logs, and active policy diagnosis.
+    #[command(name = "policy")]
+    Policy {
+        /// Policy action (`avoid`, `decisions`, or `diagnose`).
+        #[command(subcommand)]
+        action: PolicyCommand,
+    },
+    /// Control bounded zero-MITM `utun` `DLT_RAW` `.pcap` packet capture (`start`, `stop`,
+    /// `status`).
+    #[command(name = "pcap")]
+    Pcap {
+        /// Packet capture action.
+        #[command(subcommand)]
+        action: PcapCommand,
+    },
+    /// Show daemon physical memory footprint (`phys_footprint`, RSS) and internal table counts.
+    #[command(name = "performance")]
+    Performance,
 }
 
 #[tokio::main]
@@ -853,6 +945,61 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Rule { action } => cmd_rule(action, &socket, json).await,
         Command::Config { action } => cmd_config(action, &socket, json).await,
         Command::Dns { action } => cmd_dns(action, &socket, json).await,
+        Command::Geoip { ip } => {
+            let resp = rpc_call(&socket, ControlRequest::LookupGeoIp { ip }).await?;
+            print_response(&resp, json)
+        }
+        Command::Policy { action } => {
+            let req = match action {
+                PolicyCommand::Avoid { action: avoid } => match avoid {
+                    PolicyAvoidCommand::List => ControlRequest::ListAvoidedPolicies,
+                    PolicyAvoidCommand::Add { policy } => ControlRequest::SetPolicyAvoided {
+                        policy,
+                        avoided: true,
+                    },
+                    PolicyAvoidCommand::Remove { policy } => ControlRequest::SetPolicyAvoided {
+                        policy,
+                        avoided: false,
+                    },
+                    PolicyAvoidCommand::Clear => ControlRequest::ClearAvoidedPolicies,
+                },
+                PolicyCommand::Decisions { group, limit } => {
+                    ControlRequest::ListSmartDecisions { group, limit }
+                }
+                PolicyCommand::Diagnose {
+                    policy,
+                    trace_url,
+                    stun_server,
+                } => ControlRequest::DiagnosePolicy {
+                    policy,
+                    trace_url,
+                    stun_server,
+                },
+            };
+            let resp = rpc_call(&socket, req).await?;
+            print_response(&resp, json)
+        }
+        Command::Pcap { action } => {
+            let req = match action {
+                PcapCommand::Start {
+                    max_bytes,
+                    max_packets,
+                    seconds,
+                } => ControlRequest::StartPcapCapture {
+                    max_bytes,
+                    max_packets,
+                    duration_secs: seconds,
+                },
+                PcapCommand::Stop => ControlRequest::StopPcapCapture,
+                PcapCommand::Status => ControlRequest::GetPcapStatus,
+            };
+            let resp = rpc_call(&socket, req).await?;
+            print_response(&resp, json)
+        }
+        Command::Performance => {
+            let resp = rpc_call(&socket, ControlRequest::GetEnginePerformance).await?;
+            print_response(&resp, json)
+        }
         Command::HttpProbe {
             url,
             policy,
@@ -2963,6 +3110,103 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
                 s.geoip_installed,
             );
         }
+        ControlResponse::GeoIpLookup(view) => {
+            println!(
+                "ip={} | country={} | asn={} | org={} | db_loaded={}",
+                view.ip,
+                view.country.as_deref().unwrap_or("-"),
+                view.asn
+                    .map(|n| format!("AS{n}"))
+                    .unwrap_or_else(|| "-".to_owned()),
+                view.as_org.as_deref().unwrap_or("-"),
+                view.database_loaded,
+            );
+        }
+        ControlResponse::AvoidedPolicies { policies } => {
+            if policies.is_empty() {
+                println!("No avoided policies.");
+            } else {
+                for p in policies {
+                    println!("{p}");
+                }
+            }
+        }
+        ControlResponse::SmartDecisions { entries } => {
+            if entries.is_empty() {
+                println!("No recent smart group decisions.");
+            } else {
+                for e in entries {
+                    println!(
+                        "{} | group={} | host={} | {} -> {} | reason={} | ewma={}ms",
+                        e.timestamp_unix_ms,
+                        e.group,
+                        e.target_host,
+                        e.previous_policy.as_deref().unwrap_or("-"),
+                        e.chosen_policy,
+                        e.reason,
+                        e.chosen_ewma_ms
+                            .map(|m| m.to_string())
+                            .unwrap_or_else(|| "-".to_owned()),
+                    );
+                }
+            }
+        }
+        ControlResponse::PolicyDiagnostics(rep) => {
+            println!(
+                "policy={} | chain={} | external_ip={} ({}/{}/{}) | http_rtt={}ms | nat={:?} | mapped={} | stun_rtt={}ms",
+                rep.policy,
+                rep.outbound_chain.join(" -> "),
+                rep.external_ip.as_deref().unwrap_or("-"),
+                rep.external_country.as_deref().unwrap_or("-"),
+                rep.external_asn
+                    .map(|n| format!("AS{n}"))
+                    .unwrap_or_else(|| "-".to_owned()),
+                rep.external_as_org.as_deref().unwrap_or("-"),
+                rep.http_rtt_ms
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+                rep.stun_nat_type,
+                rep.stun_mapped_addr.as_deref().unwrap_or("-"),
+                rep.stun_rtt_ms
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+            );
+        }
+        ControlResponse::PcapStatus(st) => {
+            println!(
+                "active={} | packets={}/{} | bytes={}/{} | file={} | stop_reason={}",
+                st.active,
+                st.packets_written,
+                st.max_packets,
+                st.bytes_written,
+                st.max_bytes,
+                st.file_path.as_deref().unwrap_or("-"),
+                st.stop_reason.as_deref().unwrap_or("-"),
+            );
+        }
+        ControlResponse::EnginePerformance(perf) => {
+            println!(
+                "uptime={}s | phys_footprint={} | rss={} | flows={}/{}/{} (tcp/udp/closed) | fake_ip={}/{} | dns_cache={} | rules={}(+{}) | avoided={} | smart_decisions={} | logs={}",
+                perf.uptime_secs,
+                perf.phys_footprint_bytes
+                    .map(|b| format!("{b} B"))
+                    .unwrap_or_else(|| "-".to_owned()),
+                perf.resident_size_bytes
+                    .map(|b| format!("{b} B"))
+                    .unwrap_or_else(|| "-".to_owned()),
+                perf.active_tcp_flows,
+                perf.active_udp_flows,
+                perf.retained_closed_flows,
+                perf.fake_ip_allocated,
+                perf.fake_ip_capacity,
+                perf.dns_cache_entries,
+                perf.compiled_rules,
+                perf.temp_rules,
+                perf.avoided_policies,
+                perf.smart_decision_entries,
+                perf.retained_logs,
+            );
+        }
         ControlResponse::Error { code, message } => {
             bail!("daemon error ({code:?}): {message}")
         }
@@ -3260,5 +3504,92 @@ app.local = 127.0.0.1
         assert!(matches!(parsed_cli.command, Command::Doctor));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clap_parses_v009_cli_subcommands() {
+        let geoip = Cli::try_parse_from(["velumctl", "--json", "geoip", "198.51.100.1"])
+            .expect("parse geoip");
+        assert!(geoip.json);
+        assert!(matches!(geoip.command, Command::Geoip { ref ip } if ip == "198.51.100.1"));
+
+        let avoid_add = Cli::try_parse_from(["velumctl", "policy", "avoid", "add", "EdgeHK"])
+            .expect("parse policy avoid add");
+        assert!(matches!(
+            avoid_add.command,
+            Command::Policy {
+                action: PolicyCommand::Avoid {
+                    action: PolicyAvoidCommand::Add { ref policy }
+                }
+            } if policy == "EdgeHK"
+        ));
+
+        let decisions = Cli::try_parse_from([
+            "velumctl",
+            "policy",
+            "decisions",
+            "--group",
+            "SMART",
+            "--limit",
+            "25",
+        ])
+        .expect("parse policy decisions");
+        assert!(matches!(
+            decisions.command,
+            Command::Policy {
+                action: PolicyCommand::Decisions {
+                    group: Some(ref g),
+                    limit: 25
+                }
+            } if g == "SMART"
+        ));
+
+        let diagnose = Cli::try_parse_from([
+            "velumctl",
+            "policy",
+            "diagnose",
+            "DIRECT",
+            "--trace-url",
+            "http://127.0.0.1:8080/trace",
+            "--stun-server",
+            "127.0.0.1:3478",
+        ])
+        .expect("parse policy diagnose");
+        assert!(matches!(
+            diagnose.command,
+            Command::Policy {
+                action: PolicyCommand::Diagnose {
+                    ref policy,
+                    trace_url: Some(_),
+                    stun_server: Some(_),
+                }
+            } if policy == "DIRECT"
+        ));
+
+        let pcap = Cli::try_parse_from([
+            "velumctl",
+            "pcap",
+            "start",
+            "--max-bytes",
+            "4096",
+            "--max-packets",
+            "100",
+            "--seconds",
+            "15",
+        ])
+        .expect("parse pcap start");
+        assert!(matches!(
+            pcap.command,
+            Command::Pcap {
+                action: PcapCommand::Start {
+                    max_bytes: Some(4096),
+                    max_packets: Some(100),
+                    seconds: Some(15),
+                }
+            }
+        ));
+
+        let perf = Cli::try_parse_from(["velumctl", "performance"]).expect("parse performance");
+        assert!(matches!(perf.command, Command::Performance));
     }
 }

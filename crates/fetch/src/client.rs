@@ -73,6 +73,59 @@ const MAX_CHUNK_LINE_BYTES: usize = 256;
 /// Upper bound on chunked trailer block size after the terminating `0` chunk.
 const MAX_TRAILER_BYTES: usize = 16 * 1024;
 
+/// Parsed `Subscription-Userinfo` response header quota and expiration metadata (V009).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubscriptionUserInfo {
+    /// Cumulative uploaded bytes reported by the subscription provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_bytes: Option<u64>,
+    /// Cumulative downloaded bytes reported by the subscription provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
+    /// Total traffic quota in bytes allocated to the subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    /// Subscription expiration time as a Unix timestamp in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_unix_secs: Option<u64>,
+}
+
+/// Parses a `;`-separated `Subscription-Userinfo` header value (`upload`, `download`, `total`,
+/// `expire`) case-insensitively as unsigned ASCII `u64` integers, returning `Some` iff at least
+/// one known field parsed cleanly (V009).
+#[must_use]
+pub fn parse_subscription_userinfo(raw: &str) -> Option<SubscriptionUserInfo> {
+    let mut info = SubscriptionUserInfo::default();
+    let mut any = false;
+    for token in raw.split(';') {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(parsed) = value.parse::<u64>() else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("upload") {
+            info.upload_bytes = Some(parsed);
+            any = true;
+        } else if key.eq_ignore_ascii_case("download") {
+            info.download_bytes = Some(parsed);
+            any = true;
+        } else if key.eq_ignore_ascii_case("total") {
+            info.total_bytes = Some(parsed);
+            any = true;
+        } else if key.eq_ignore_ascii_case("expire") {
+            info.expire_unix_secs = Some(parsed);
+            any = true;
+        }
+    }
+    any.then_some(info)
+}
+
 /// Payload and validators returned from an HTTP `200 OK` resource fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedResource {
@@ -84,6 +137,8 @@ pub struct FetchedResource {
     pub etag: Option<String>,
     /// Optional `Last-Modified` response header value.
     pub last_modified: Option<String>,
+    /// Optional parsed `Subscription-Userinfo` response header metadata.
+    pub subscription_userinfo: Option<SubscriptionUserInfo>,
 }
 
 /// Result of a conditional or unconditional fetch request.
@@ -99,6 +154,8 @@ pub enum FetchOutcome {
         etag: Option<String>,
         /// Optional updated `Last-Modified` validator echoed by the `304` response.
         last_modified: Option<String>,
+        /// Optional updated `Subscription-Userinfo` metadata echoed by the `304` response.
+        subscription_userinfo: Option<SubscriptionUserInfo>,
     },
 }
 
@@ -238,6 +295,7 @@ impl ResourceFetcher {
                         body: response.body,
                         etag: response.etag,
                         last_modified: response.last_modified,
+                        subscription_userinfo: response.subscription_userinfo,
                     }));
                 }
                 304 => {
@@ -245,6 +303,7 @@ impl ResourceFetcher {
                         final_url: current.as_url_string(),
                         etag: response.etag,
                         last_modified: response.last_modified,
+                        subscription_userinfo: response.subscription_userinfo,
                     });
                 }
                 301 | 302 | 307 | 308 => {
@@ -484,6 +543,7 @@ struct RawHttpResponse {
     etag: Option<String>,
     last_modified: Option<String>,
     location: Option<String>,
+    subscription_userinfo: Option<SubscriptionUserInfo>,
     body: Bytes,
 }
 
@@ -654,6 +714,7 @@ where
             etag: headers.etag,
             last_modified: headers.last_modified,
             location: headers.location,
+            subscription_userinfo: headers.subscription_userinfo,
             body: Bytes::new(),
         });
     }
@@ -671,6 +732,7 @@ where
         etag: headers.etag,
         last_modified: headers.last_modified,
         location: headers.location,
+        subscription_userinfo: headers.subscription_userinfo,
         body,
     })
 }
@@ -712,6 +774,7 @@ struct ParsedHeaders {
     etag: Option<String>,
     last_modified: Option<String>,
     location: Option<String>,
+    subscription_userinfo: Option<SubscriptionUserInfo>,
 }
 
 fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, FetchError> {
@@ -729,6 +792,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, FetchError> {
     let mut etag = None;
     let mut last_modified = None;
     let mut location = None;
+    let mut subscription_userinfo = None;
     let mut count = 0usize;
 
     for line in lines {
@@ -781,6 +845,8 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, FetchError> {
             last_modified = Some(value.to_owned());
         } else if name.eq_ignore_ascii_case("location") {
             location = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("subscription-userinfo") {
+            subscription_userinfo = parse_subscription_userinfo(value);
         }
     }
 
@@ -798,6 +864,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<ParsedHeaders, FetchError> {
         etag,
         last_modified,
         location,
+        subscription_userinfo,
     })
 }
 

@@ -1249,6 +1249,7 @@ public struct PolicyCard: Codable, Sendable, Equatable, Identifiable {
     public var tcpRttMs: UInt64?
     public var udpRttMs: UInt64?
     public var lastProbeFailed: Bool
+    public var avoided: Bool
 
     public var id: String { name }
 
@@ -1260,7 +1261,8 @@ public struct PolicyCard: Codable, Sendable, Equatable, Identifiable {
         supportsUdp: Bool = true,
         tcpRttMs: UInt64? = nil,
         udpRttMs: UInt64? = nil,
-        lastProbeFailed: Bool = false
+        lastProbeFailed: Bool = false,
+        avoided: Bool = false
     ) {
         self.name = name
         self.kind = kind
@@ -1270,6 +1272,7 @@ public struct PolicyCard: Codable, Sendable, Equatable, Identifiable {
         self.tcpRttMs = tcpRttMs
         self.udpRttMs = udpRttMs
         self.lastProbeFailed = lastProbeFailed
+        self.avoided = avoided
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1282,6 +1285,7 @@ public struct PolicyCard: Codable, Sendable, Equatable, Identifiable {
         self.tcpRttMs = try container.decodeIfPresent(UInt64.self, forKey: .tcpRttMs)
         self.udpRttMs = try container.decodeIfPresent(UInt64.self, forKey: .udpRttMs)
         self.lastProbeFailed = try container.decodeIfPresent(Bool.self, forKey: .lastProbeFailed) ?? false
+        self.avoided = try container.decodeIfPresent(Bool.self, forKey: .avoided) ?? false
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1293,6 +1297,7 @@ public struct PolicyCard: Codable, Sendable, Equatable, Identifiable {
         case tcpRttMs = "tcp_rtt_ms"
         case udpRttMs = "udp_rtt_ms"
         case lastProbeFailed = "last_probe_failed"
+        case avoided
     }
 }
 
@@ -1306,6 +1311,7 @@ public struct GroupMemberStatus: Codable, Sendable, Equatable, Identifiable {
     public var ewmaScoreMs: UInt64?
     public var inCooldown: Bool
     public var lastProbeFailed: Bool
+    public var avoided: Bool
 
     public var id: String { name }
 
@@ -1317,7 +1323,8 @@ public struct GroupMemberStatus: Codable, Sendable, Equatable, Identifiable {
         udpRttMs: UInt64? = nil,
         ewmaScoreMs: UInt64? = nil,
         inCooldown: Bool = false,
-        lastProbeFailed: Bool = false
+        lastProbeFailed: Bool = false,
+        avoided: Bool = false
     ) {
         self.name = name
         self.protocolChips = protocolChips
@@ -1327,6 +1334,7 @@ public struct GroupMemberStatus: Codable, Sendable, Equatable, Identifiable {
         self.ewmaScoreMs = ewmaScoreMs
         self.inCooldown = inCooldown
         self.lastProbeFailed = lastProbeFailed
+        self.avoided = avoided
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1339,6 +1347,7 @@ public struct GroupMemberStatus: Codable, Sendable, Equatable, Identifiable {
         self.ewmaScoreMs = try container.decodeIfPresent(UInt64.self, forKey: .ewmaScoreMs)
         self.inCooldown = try container.decode(Bool.self, forKey: .inCooldown)
         self.lastProbeFailed = try container.decodeIfPresent(Bool.self, forKey: .lastProbeFailed) ?? false
+        self.avoided = try container.decodeIfPresent(Bool.self, forKey: .avoided) ?? false
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1350,6 +1359,7 @@ public struct GroupMemberStatus: Codable, Sendable, Equatable, Identifiable {
         case ewmaScoreMs = "ewma_score_ms"
         case inCooldown = "in_cooldown"
         case lastProbeFailed = "last_probe_failed"
+        case avoided
     }
 }
 
@@ -1470,6 +1480,12 @@ public struct ConnectionSnapshot: Codable, Sendable, Equatable, Identifiable {
     public var rxBytes: UInt64
     public var startedUnixMs: UInt64
     public var closedUnixMs: UInt64?
+    public var dstIp: String?
+    public var dstCountry: String?
+    public var dstAsn: UInt32?
+    public var dstAsOrg: String?
+    public var dnsResolveMs: UInt64?
+    public var firstByteMs: UInt64?
 
     public var id: UInt64 { flowId }
 
@@ -1498,7 +1514,13 @@ public struct ConnectionSnapshot: Codable, Sendable, Equatable, Identifiable {
         txBytes: UInt64 = 0,
         rxBytes: UInt64 = 0,
         startedUnixMs: UInt64 = 0,
-        closedUnixMs: UInt64? = nil
+        closedUnixMs: UInt64? = nil,
+        dstIp: String? = nil,
+        dstCountry: String? = nil,
+        dstAsn: UInt32? = nil,
+        dstAsOrg: String? = nil,
+        dnsResolveMs: UInt64? = nil,
+        firstByteMs: UInt64? = nil
     ) {
         self.flowId = flowId
         self.active = active
@@ -1525,6 +1547,12 @@ public struct ConnectionSnapshot: Codable, Sendable, Equatable, Identifiable {
         self.rxBytes = rxBytes
         self.startedUnixMs = startedUnixMs
         self.closedUnixMs = closedUnixMs
+        self.dstIp = dstIp
+        self.dstCountry = dstCountry
+        self.dstAsn = dstAsn
+        self.dstAsOrg = dstAsOrg
+        self.dnsResolveMs = dnsResolveMs
+        self.firstByteMs = firstByteMs
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1553,6 +1581,12 @@ public struct ConnectionSnapshot: Codable, Sendable, Equatable, Identifiable {
         case rxBytes = "rx_bytes"
         case startedUnixMs = "started_unix_ms"
         case closedUnixMs = "closed_unix_ms"
+        case dstIp = "dst_ip"
+        case dstCountry = "dst_country"
+        case dstAsn = "dst_asn"
+        case dstAsOrg = "dst_as_org"
+        case dnsResolveMs = "dns_resolve_ms"
+        case firstByteMs = "first_byte_ms"
     }
 }
 
@@ -1920,6 +1954,50 @@ public struct ProfileInfo: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+/// Parsed `Subscription-Userinfo` quota and expiry telemetry matching
+/// `velum_control::SubscriptionUsage` (`V009`).
+public struct SubscriptionUsage: Codable, Sendable, Equatable {
+    public var uploadBytes: UInt64?
+    public var downloadBytes: UInt64?
+    public var totalBytes: UInt64?
+    public var expireUnixSecs: UInt64?
+
+    public init(
+        uploadBytes: UInt64? = nil,
+        downloadBytes: UInt64? = nil,
+        totalBytes: UInt64? = nil,
+        expireUnixSecs: UInt64? = nil
+    ) {
+        self.uploadBytes = uploadBytes
+        self.downloadBytes = downloadBytes
+        self.totalBytes = totalBytes
+        self.expireUnixSecs = expireUnixSecs
+    }
+
+    public var usedBytes: UInt64? {
+        guard uploadBytes != nil || downloadBytes != nil else { return nil }
+        let (sum, overflow) = (uploadBytes ?? 0).addingReportingOverflow(downloadBytes ?? 0)
+        return overflow ? UInt64.max : sum
+    }
+
+    public var remainingBytes: UInt64? {
+        guard let totalBytes, let usedBytes else { return nil }
+        return totalBytes > usedBytes ? (totalBytes - usedBytes) : 0
+    }
+
+    public var usedFraction: Double? {
+        guard let totalBytes, totalBytes > 0, let usedBytes else { return nil }
+        return min(max(Double(usedBytes) / Double(totalBytes), 0.0), 1.0)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case uploadBytes = "upload_bytes"
+        case downloadBytes = "download_bytes"
+        case totalBytes = "total_bytes"
+        case expireUnixSecs = "expire_unix_secs"
+    }
+}
+
 /// Cached external resource row matching `velum_control::ExternalResourceStatus`.
 public struct ExternalResourceStatus: Codable, Sendable, Equatable, Identifiable {
     public var name: String
@@ -1928,6 +2006,7 @@ public struct ExternalResourceStatus: Codable, Sendable, Equatable, Identifiable
     public var entryCount: Int
     public var fetchedUnixSecs: UInt64?
     public var etag: String?
+    public var subscriptionUsage: SubscriptionUsage?
 
     public var id: String { "\(kind.rawValue)-\(name)" }
 
@@ -1937,7 +2016,8 @@ public struct ExternalResourceStatus: Codable, Sendable, Equatable, Identifiable
         urlRedacted: String,
         entryCount: Int,
         fetchedUnixSecs: UInt64? = nil,
-        etag: String? = nil
+        etag: String? = nil,
+        subscriptionUsage: SubscriptionUsage? = nil
     ) {
         self.name = name
         self.kind = kind
@@ -1945,6 +2025,7 @@ public struct ExternalResourceStatus: Codable, Sendable, Equatable, Identifiable
         self.entryCount = entryCount
         self.fetchedUnixSecs = fetchedUnixSecs
         self.etag = etag
+        self.subscriptionUsage = subscriptionUsage
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1954,6 +2035,7 @@ public struct ExternalResourceStatus: Codable, Sendable, Equatable, Identifiable
         case entryCount = "entry_count"
         case fetchedUnixSecs = "fetched_unix_secs"
         case etag
+        case subscriptionUsage = "subscription_usage"
     }
 }
 
@@ -2710,6 +2792,310 @@ public struct HttpProbeReport: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - V009 Diagnostics, GeoIP, Smart Decisions, PCAP & Performance Models
+
+/// GeoIP Country and ASN lookup result matching `velum_control::GeoIpLookupView` (`V009`).
+public struct GeoIpLookupView: Codable, Sendable, Equatable {
+    public var ip: String
+    public var country: String?
+    public var asn: UInt32?
+    public var asOrg: String?
+    public var databaseLoaded: Bool
+
+    public init(
+        ip: String,
+        country: String? = nil,
+        asn: UInt32? = nil,
+        asOrg: String? = nil,
+        databaseLoaded: Bool = false
+    ) {
+        self.ip = ip
+        self.country = country
+        self.asn = asn
+        self.asOrg = asOrg
+        self.databaseLoaded = databaseLoaded
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ip
+        case country
+        case asn
+        case asOrg = "as_org"
+        case databaseLoaded = "database_loaded"
+    }
+}
+
+/// `SmartGroup` site-decision audit entry matching `velum_control::SmartDecisionEntry` (`V009`).
+public struct SmartDecisionEntry: Codable, Sendable, Equatable, Identifiable {
+    public var timestampUnixMs: UInt64
+    public var group: String
+    public var targetHost: String
+    public var previousPolicy: String?
+    public var chosenPolicy: String
+    public var reason: String
+    public var chosenEwmaMs: UInt64?
+
+    public var id: String { "\(timestampUnixMs)-\(group)-\(targetHost)-\(chosenPolicy)" }
+
+    public init(
+        timestampUnixMs: UInt64,
+        group: String,
+        targetHost: String,
+        previousPolicy: String? = nil,
+        chosenPolicy: String,
+        reason: String,
+        chosenEwmaMs: UInt64? = nil
+    ) {
+        self.timestampUnixMs = timestampUnixMs
+        self.group = group
+        self.targetHost = targetHost
+        self.previousPolicy = previousPolicy
+        self.chosenPolicy = chosenPolicy
+        self.reason = reason
+        self.chosenEwmaMs = chosenEwmaMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case timestampUnixMs = "timestamp_unix_ms"
+        case group
+        case targetHost = "target_host"
+        case previousPolicy = "previous_policy"
+        case chosenPolicy = "chosen_policy"
+        case reason
+        case chosenEwmaMs = "chosen_ewma_ms"
+    }
+}
+
+/// RFC 5389 / RFC 5780 UDP NAT behavior classification matching `velum_control::StunNatType`
+/// (`V009`).
+public enum StunNatType: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case openInternet = "open_internet"
+    case fullCone = "full_cone"
+    case restrictedCone = "restricted_cone"
+    case portRestrictedCone = "port_restricted_cone"
+    case symmetric = "symmetric"
+    case udpReachableConeOrUnknown = "udp_reachable_cone_or_unknown"
+    case udpUnsupported = "udp_unsupported"
+    case udpBlocked = "udp_blocked"
+
+    public var displayLabel: String {
+        switch self {
+        case .openInternet: return "Open Internet (No NAT)"
+        case .fullCone: return "Full Cone (Endpoint-Independent)"
+        case .restrictedCone: return "Address-Restricted Cone"
+        case .portRestrictedCone: return "Port-Restricted Cone"
+        case .symmetric: return "Symmetric NAT"
+        case .udpReachableConeOrUnknown: return "UDP Reachable (Single-Endpoint STUN)"
+        case .udpUnsupported: return "UDP Unsupported by Policy"
+        case .udpBlocked: return "UDP Blocked / Timed Out"
+        }
+    }
+
+    public var isHealthyForQuicAndGaming: Bool {
+        switch self {
+        case .openInternet, .fullCone, .restrictedCone, .portRestrictedCone, .udpReachableConeOrUnknown:
+            return true
+        case .symmetric, .udpUnsupported, .udpBlocked:
+            return false
+        }
+    }
+}
+
+/// Active policy diagnostic report matching `velum_control::PolicyDiagnosticsReport` (`V009`).
+public struct PolicyDiagnosticsReport: Codable, Sendable, Equatable {
+    public var policy: String
+    public var outboundChain: [String]
+    public var externalIp: String?
+    public var traceColo: String?
+    public var externalCountry: String?
+    public var externalAsn: UInt32?
+    public var externalAsOrg: String?
+    public var httpRttMs: UInt64?
+    public var httpError: String?
+    public var stunNatType: StunNatType
+    public var stunMappedAddr: String?
+    public var stunRttMs: UInt64?
+    public var stunServer: String?
+    public var stunError: String?
+
+    public init(
+        policy: String,
+        outboundChain: [String] = [],
+        externalIp: String? = nil,
+        traceColo: String? = nil,
+        externalCountry: String? = nil,
+        externalAsn: UInt32? = nil,
+        externalAsOrg: String? = nil,
+        httpRttMs: UInt64? = nil,
+        httpError: String? = nil,
+        stunNatType: StunNatType = .udpBlocked,
+        stunMappedAddr: String? = nil,
+        stunRttMs: UInt64? = nil,
+        stunServer: String? = nil,
+        stunError: String? = nil
+    ) {
+        self.policy = policy
+        self.outboundChain = outboundChain
+        self.externalIp = externalIp
+        self.traceColo = traceColo
+        self.externalCountry = externalCountry
+        self.externalAsn = externalAsn
+        self.externalAsOrg = externalAsOrg
+        self.httpRttMs = httpRttMs
+        self.httpError = httpError
+        self.stunNatType = stunNatType
+        self.stunMappedAddr = stunMappedAddr
+        self.stunRttMs = stunRttMs
+        self.stunServer = stunServer
+        self.stunError = stunError
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case policy
+        case outboundChain = "outbound_chain"
+        case externalIp = "external_ip"
+        case traceColo = "trace_colo"
+        case externalCountry = "external_country"
+        case externalAsn = "external_asn"
+        case externalAsOrg = "external_as_org"
+        case httpRttMs = "http_rtt_ms"
+        case httpError = "http_error"
+        case stunNatType = "stun_nat_type"
+        case stunMappedAddr = "stun_mapped_addr"
+        case stunRttMs = "stun_rtt_ms"
+        case stunServer = "stun_server"
+        case stunError = "stun_error"
+    }
+}
+
+/// Bounded `utun` `.pcap` packet capture status matching `velum_control::PcapCaptureStatus`
+/// (`V009`).
+public struct PcapCaptureStatus: Codable, Sendable, Equatable {
+    public var active: Bool
+    public var filePath: String?
+    public var packetsWritten: UInt64
+    public var bytesWritten: UInt64
+    public var maxBytes: UInt64
+    public var maxPackets: UInt64
+    public var maxDurationSecs: UInt32
+    public var startedUnixMs: UInt64?
+    public var remainingSecs: UInt32?
+    public var stopReason: String?
+
+    public init(
+        active: Bool,
+        filePath: String? = nil,
+        packetsWritten: UInt64 = 0,
+        bytesWritten: UInt64 = 0,
+        maxBytes: UInt64 = 8 * 1024 * 1024,
+        maxPackets: UInt64 = 10_000,
+        maxDurationSecs: UInt32 = 60,
+        startedUnixMs: UInt64? = nil,
+        remainingSecs: UInt32? = nil,
+        stopReason: String? = nil
+    ) {
+        self.active = active
+        self.filePath = filePath
+        self.packetsWritten = packetsWritten
+        self.bytesWritten = bytesWritten
+        self.maxBytes = maxBytes
+        self.maxPackets = maxPackets
+        self.maxDurationSecs = maxDurationSecs
+        self.startedUnixMs = startedUnixMs
+        self.remainingSecs = remainingSecs
+        self.stopReason = stopReason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case active
+        case filePath = "file_path"
+        case packetsWritten = "packets_written"
+        case bytesWritten = "bytes_written"
+        case maxBytes = "max_bytes"
+        case maxPackets = "max_packets"
+        case maxDurationSecs = "max_duration_secs"
+        case startedUnixMs = "started_unix_ms"
+        case remainingSecs = "remaining_secs"
+        case stopReason = "stop_reason"
+    }
+}
+
+/// Process memory footprint and internal table cardinality snapshot matching
+/// `velum_control::EnginePerformanceReport` (`V009`).
+public struct EnginePerformanceReport: Codable, Sendable, Equatable {
+    public var uptimeSecs: UInt64
+    public var physFootprintBytes: UInt64?
+    public var residentSizeBytes: UInt64?
+    public var activeTcpFlows: Int
+    public var activeUdpFlows: Int
+    public var retainedClosedFlows: Int
+    public var fakeIpAllocated: Int
+    public var fakeIpCapacity: Int
+    public var dnsCacheEntries: Int
+    public var compiledRules: Int
+    public var tempRules: Int
+    public var avoidedPolicies: Int
+    public var smartDecisionEntries: Int
+    public var retainedLogs: Int
+    public var geoipLoaded: Bool
+    public var pcapActive: Bool
+
+    public init(
+        uptimeSecs: UInt64,
+        physFootprintBytes: UInt64? = nil,
+        residentSizeBytes: UInt64? = nil,
+        activeTcpFlows: Int = 0,
+        activeUdpFlows: Int = 0,
+        retainedClosedFlows: Int = 0,
+        fakeIpAllocated: Int = 0,
+        fakeIpCapacity: Int = 0,
+        dnsCacheEntries: Int = 0,
+        compiledRules: Int = 0,
+        tempRules: Int = 0,
+        avoidedPolicies: Int = 0,
+        smartDecisionEntries: Int = 0,
+        retainedLogs: Int = 0,
+        geoipLoaded: Bool = false,
+        pcapActive: Bool = false
+    ) {
+        self.uptimeSecs = uptimeSecs
+        self.physFootprintBytes = physFootprintBytes
+        self.residentSizeBytes = residentSizeBytes
+        self.activeTcpFlows = activeTcpFlows
+        self.activeUdpFlows = activeUdpFlows
+        self.retainedClosedFlows = retainedClosedFlows
+        self.fakeIpAllocated = fakeIpAllocated
+        self.fakeIpCapacity = fakeIpCapacity
+        self.dnsCacheEntries = dnsCacheEntries
+        self.compiledRules = compiledRules
+        self.tempRules = tempRules
+        self.avoidedPolicies = avoidedPolicies
+        self.smartDecisionEntries = smartDecisionEntries
+        self.retainedLogs = retainedLogs
+        self.geoipLoaded = geoipLoaded
+        self.pcapActive = pcapActive
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case uptimeSecs = "uptime_secs"
+        case physFootprintBytes = "phys_footprint_bytes"
+        case residentSizeBytes = "resident_size_bytes"
+        case activeTcpFlows = "active_tcp_flows"
+        case activeUdpFlows = "active_udp_flows"
+        case retainedClosedFlows = "retained_closed_flows"
+        case fakeIpAllocated = "fake_ip_allocated"
+        case fakeIpCapacity = "fake_ip_capacity"
+        case dnsCacheEntries = "dns_cache_entries"
+        case compiledRules = "compiled_rules"
+        case tempRules = "temp_rules"
+        case avoidedPolicies = "avoided_policies"
+        case smartDecisionEntries = "smart_decision_entries"
+        case retainedLogs = "retained_logs"
+        case geoipLoaded = "geoip_loaded"
+        case pcapActive = "pcap_active"
+    }
+}
+
 // MARK: - ControlRequest & ControlResponse Envelopes
 
 /// Tagged RPC request matching `velum_control::ControlRequest` (`method` + optional `params`).
@@ -2776,6 +3162,16 @@ public enum ControlRequest: Sendable, Equatable {
     case createProfile(name: String)
     case deleteProfile(name: String)
     case installProfileFromUrl(url: String, name: String?, activate: Bool)
+    case lookupGeoIp(ip: String)
+    case setPolicyAvoided(policy: String, avoided: Bool)
+    case clearAvoidedPolicies
+    case listAvoidedPolicies
+    case listSmartDecisions(group: String?, limit: Int)
+    case diagnosePolicy(policy: String, traceUrl: String?, stunServer: String?)
+    case startPcapCapture(maxBytes: UInt64?, maxPackets: UInt64?, durationSecs: UInt32?)
+    case stopPcapCapture
+    case getPcapStatus
+    case getEnginePerformance
 }
 
 extension ControlRequest: Codable {
@@ -2890,6 +3286,37 @@ extension ControlRequest: Codable {
         let url: String
         let name: String?
         let activate: Bool
+    }
+    private struct LookupGeoIpParams: Codable {
+        let ip: String
+    }
+    private struct SetPolicyAvoidedParams: Codable {
+        let policy: String
+        let avoided: Bool
+    }
+    private struct ListSmartDecisionsParams: Codable {
+        let group: String?
+        let limit: Int
+    }
+    private struct DiagnosePolicyParams: Codable {
+        let policy: String
+        let traceUrl: String?
+        let stunServer: String?
+        private enum CodingKeys: String, CodingKey {
+            case policy
+            case traceUrl = "trace_url"
+            case stunServer = "stun_server"
+        }
+    }
+    private struct StartPcapCaptureParams: Codable {
+        let maxBytes: UInt64?
+        let maxPackets: UInt64?
+        let durationSecs: UInt32?
+        private enum CodingKeys: String, CodingKey {
+            case maxBytes = "max_bytes"
+            case maxPackets = "max_packets"
+            case durationSecs = "duration_secs"
+        }
     }
 
     public init(from decoder: Decoder) throws {
@@ -3038,6 +3465,39 @@ extension ControlRequest: Codable {
         case "install_profile_from_url":
             let p = try container.decode(InstallProfileFromUrlParams.self, forKey: .params)
             self = .installProfileFromUrl(url: p.url, name: p.name, activate: p.activate)
+        case "lookup_geo_ip":
+            let p = try container.decode(LookupGeoIpParams.self, forKey: .params)
+            self = .lookupGeoIp(ip: p.ip)
+        case "set_policy_avoided":
+            let p = try container.decode(SetPolicyAvoidedParams.self, forKey: .params)
+            self = .setPolicyAvoided(policy: p.policy, avoided: p.avoided)
+        case "clear_avoided_policies":
+            self = .clearAvoidedPolicies
+        case "list_avoided_policies":
+            self = .listAvoidedPolicies
+        case "list_smart_decisions":
+            let p = try container.decode(ListSmartDecisionsParams.self, forKey: .params)
+            self = .listSmartDecisions(group: p.group, limit: p.limit)
+        case "diagnose_policy":
+            let p = try container.decode(DiagnosePolicyParams.self, forKey: .params)
+            self = .diagnosePolicy(
+                policy: p.policy,
+                traceUrl: p.traceUrl,
+                stunServer: p.stunServer
+            )
+        case "start_pcap_capture":
+            let p = try container.decode(StartPcapCaptureParams.self, forKey: .params)
+            self = .startPcapCapture(
+                maxBytes: p.maxBytes,
+                maxPackets: p.maxPackets,
+                durationSecs: p.durationSecs
+            )
+        case "stop_pcap_capture":
+            self = .stopPcapCapture
+        case "get_pcap_status":
+            self = .getPcapStatus
+        case "get_engine_performance":
+            self = .getEnginePerformance
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .method,
@@ -3241,6 +3701,51 @@ extension ControlRequest: Codable {
                 InstallProfileFromUrlParams(url: url, name: name, activate: activate),
                 forKey: .params
             )
+        case let .lookupGeoIp(ip):
+            try container.encode("lookup_geo_ip", forKey: .method)
+            try container.encode(LookupGeoIpParams(ip: ip), forKey: .params)
+        case let .setPolicyAvoided(policy, avoided):
+            try container.encode("set_policy_avoided", forKey: .method)
+            try container.encode(
+                SetPolicyAvoidedParams(policy: policy, avoided: avoided),
+                forKey: .params
+            )
+        case .clearAvoidedPolicies:
+            try container.encode("clear_avoided_policies", forKey: .method)
+        case .listAvoidedPolicies:
+            try container.encode("list_avoided_policies", forKey: .method)
+        case let .listSmartDecisions(group, limit):
+            try container.encode("list_smart_decisions", forKey: .method)
+            try container.encode(
+                ListSmartDecisionsParams(group: group, limit: limit),
+                forKey: .params
+            )
+        case let .diagnosePolicy(policy, traceUrl, stunServer):
+            try container.encode("diagnose_policy", forKey: .method)
+            try container.encode(
+                DiagnosePolicyParams(
+                    policy: policy,
+                    traceUrl: traceUrl,
+                    stunServer: stunServer
+                ),
+                forKey: .params
+            )
+        case let .startPcapCapture(maxBytes, maxPackets, durationSecs):
+            try container.encode("start_pcap_capture", forKey: .method)
+            try container.encode(
+                StartPcapCaptureParams(
+                    maxBytes: maxBytes,
+                    maxPackets: maxPackets,
+                    durationSecs: durationSecs
+                ),
+                forKey: .params
+            )
+        case .stopPcapCapture:
+            try container.encode("stop_pcap_capture", forKey: .method)
+        case .getPcapStatus:
+            try container.encode("get_pcap_status", forKey: .method)
+        case .getEnginePerformance:
+            try container.encode("get_engine_performance", forKey: .method)
         }
     }
 }
@@ -3276,6 +3781,12 @@ public enum ControlResponse: Sendable, Equatable {
     case logs([LogEntry])
     case diagnosticsBundle(DiagnosticsBundle)
     case daemonSettings(DaemonSettingsView)
+    case geoIpLookup(GeoIpLookupView)
+    case avoidedPolicies([String])
+    case smartDecisions([SmartDecisionEntry])
+    case policyDiagnostics(PolicyDiagnosticsReport)
+    case pcapStatus(PcapCaptureStatus)
+    case enginePerformance(EnginePerformanceReport)
     case error(code: ControlErrorCode, message: String)
 }
 
@@ -3317,6 +3828,12 @@ extension ControlResponse: Codable {
         private enum CodingKeys: String, CodingKey {
             case clearedFakeIpEntries = "cleared_fake_ip_entries"
         }
+    }
+    private struct AvoidedPoliciesData: Codable {
+        let policies: [String]
+    }
+    private struct SmartDecisionsData: Codable {
+        let entries: [SmartDecisionEntry]
     }
     private struct ErrorData: Codable {
         let code: ControlErrorCode
@@ -3403,6 +3920,24 @@ extension ControlResponse: Codable {
         case "daemon_settings":
             self = .daemonSettings(
                 try container.decode(DaemonSettingsView.self, forKey: .data)
+            )
+        case "geo_ip_lookup":
+            self = .geoIpLookup(try container.decode(GeoIpLookupView.self, forKey: .data))
+        case "avoided_policies":
+            let d = try container.decode(AvoidedPoliciesData.self, forKey: .data)
+            self = .avoidedPolicies(d.policies)
+        case "smart_decisions":
+            let d = try container.decode(SmartDecisionsData.self, forKey: .data)
+            self = .smartDecisions(d.entries)
+        case "policy_diagnostics":
+            self = .policyDiagnostics(
+                try container.decode(PolicyDiagnosticsReport.self, forKey: .data)
+            )
+        case "pcap_status":
+            self = .pcapStatus(try container.decode(PcapCaptureStatus.self, forKey: .data))
+        case "engine_performance":
+            self = .enginePerformance(
+                try container.decode(EnginePerformanceReport.self, forKey: .data)
             )
         case "error":
             let d = try container.decode(ErrorData.self, forKey: .data)
@@ -3514,6 +4049,24 @@ extension ControlResponse: Codable {
         case let .daemonSettings(settings):
             try container.encode("daemon_settings", forKey: .status)
             try container.encode(settings, forKey: .data)
+        case let .geoIpLookup(view):
+            try container.encode("geo_ip_lookup", forKey: .status)
+            try container.encode(view, forKey: .data)
+        case let .avoidedPolicies(policies):
+            try container.encode("avoided_policies", forKey: .status)
+            try container.encode(AvoidedPoliciesData(policies: policies), forKey: .data)
+        case let .smartDecisions(entries):
+            try container.encode("smart_decisions", forKey: .status)
+            try container.encode(SmartDecisionsData(entries: entries), forKey: .data)
+        case let .policyDiagnostics(report):
+            try container.encode("policy_diagnostics", forKey: .status)
+            try container.encode(report, forKey: .data)
+        case let .pcapStatus(status):
+            try container.encode("pcap_status", forKey: .status)
+            try container.encode(status, forKey: .data)
+        case let .enginePerformance(report):
+            try container.encode("engine_performance", forKey: .status)
+            try container.encode(report, forKey: .data)
         case let .error(code, message):
             try container.encode("error", forKey: .status)
             try container.encode(ErrorData(code: code, message: message), forKey: .data)

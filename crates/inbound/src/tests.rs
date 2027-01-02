@@ -56,6 +56,11 @@ impl MockDns {
         self.fake_ips.insert(ip, Arc::from(domain));
         self
     }
+
+    fn with_tier2(mut self, domain: &str, ips: Vec<IpAddr>) -> Self {
+        self.tier2.insert(domain.to_ascii_lowercase(), ips);
+        self
+    }
 }
 
 impl DnsResolver for MockDns {
@@ -2846,4 +2851,65 @@ fn adaptive_quic_phase_exhaustive_bfs_model_check() {
     assert!(saw_probing && saw_blocked && saw_allowed);
     assert!(visited.len() >= 10);
     assert!(transitions >= 100);
+}
+
+#[tokio::test]
+async fn flow_tracker_records_dst_ip_dns_ms_first_byte_ms_and_table_counts() {
+    let direct = Arc::new(EchoDialer::new("DIRECT"));
+    let resolved_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
+    let dns = MockDns::new().with_tier2("geo.example.com", vec![resolved_ip]);
+    let (router, tracker) = build_router(
+        "IP-CIDR,203.0.113.0/24,DIRECT\nFINAL,DIRECT\n",
+        dns,
+        MockPolicyMap::new(direct),
+        RouterConfig::default(),
+    );
+
+    assert_eq!(tracker.flow_table_counts(), (0, 0, 0));
+
+    // Phase-2 IP-CIDR rule triggers Tier-2 DNS resolution, populating `dst_ip` and `dns_resolve_ms`.
+    let established = router
+        .dial_tcp(
+            InboundSource::Http,
+            Some(8080),
+            None,
+            None,
+            TargetAddr::from_domain("geo.example.com", 443),
+            None,
+            bytes::Bytes::new(),
+        )
+        .await
+        .expect("dial_tcp ok");
+    assert_eq!(tracker.flow_table_counts(), (1, 0, 0));
+
+    let pre_rx_snap = established.handle.snapshot();
+    assert_eq!(pre_rx_snap.dst_ip, Some(resolved_ip));
+    assert!(pre_rx_snap.dns_resolve_ms.is_some());
+    assert_eq!(pre_rx_snap.first_byte_ms, None);
+
+    // Explicitly verify FlowHandle::set_dst_ip / set_dns_resolve_ms overrides and relay_bidirectional
+    // latching `first_byte_ms` on first non-zero RX.
+    let override_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+    established.handle.set_dst_ip(override_ip);
+    established.handle.set_dns_resolve_ms(17);
+
+    let (mut cli_end, srv_end) = tokio::io::duplex(1024);
+    let router_clone = Arc::clone(&router);
+    let relay_task =
+        tokio::spawn(async move { router_clone.relay_tcp(srv_end, established).await });
+
+    cli_end.write_all(b"ttfb-probe").await.expect("write");
+    let mut echoed = [0u8; 10];
+    cli_end.read_exact(&mut echoed).await.expect("read");
+    assert_eq!(&echoed, b"ttfb-probe");
+    drop(cli_end);
+    relay_task.await.expect("join").expect("relay ok");
+
+    assert_eq!(tracker.flow_table_counts(), (0, 0, 1));
+    let closed = tracker.snapshot_flows(true);
+    assert_eq!(closed.len(), 1);
+    assert!(!closed[0].active);
+    assert_eq!(closed[0].dst_ip, Some(override_ip));
+    assert_eq!(closed[0].dns_resolve_ms, Some(17));
+    assert!(closed[0].first_byte_ms.is_some());
 }

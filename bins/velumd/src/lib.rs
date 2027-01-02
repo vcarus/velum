@@ -9,6 +9,7 @@ pub mod control;
 pub mod dns_builder;
 pub mod engine;
 pub mod modules;
+pub mod pcap;
 pub mod resources;
 pub mod settings;
 pub mod tun_bridge;

@@ -28,7 +28,7 @@ Enhanced Mode captures raw IPv4 and IPv6 packets on a kernel `utun` interface, t
 | Outbounds and chaining | In-process `bauta` and RFC 9298/9114 `masque` via `volto`, Shadowsocks AEAD and SS-2022 on `aws-lc-rs`, arbitrary DAG `underlying-proxy` chaining with cumulative MTU accounting, and CI-enforced single `aws-lc-sys` and single `quinn`. |
 | Rules and policy groups | `RuleSetAccelerator` (`DomainTrie` plus disjoint CIDR interval search) under lock-free `ArcSwap` snapshots, runtime `.sgmodule` overlays, and `select` / `smart` EWMA groups with `PreConnect` early-byte failover. |
 | Native macOS UI and CLI | `Velum.app` fixed-width archway status bar (`NSStatusItem` with corner mode micro-badge and live-refreshing interactive `NSMenu`), hybrid AppKit + SwiftUI console (`Console`, `Policies`, `Requests`, `Processes`, `Rules`, `Profiles & Modules`, `DNS & Logs`, `Settings`, and `Cmd+K` quick switcher), and `velumctl` control and diagnostics CLI. |
-| Verification | Exhaustive BFS state-machine model checkers, Kani `0.69.0` bounded model proofs (`23` harnesses), and live cross-stack interop against `shadowsocks-service`, `sing-box`, and Go `gotd/td`. |
+| Verification | Exhaustive BFS state-machine model checkers, Kani `0.69.0` bounded model proofs (`24` harnesses), and live cross-stack interop against `shadowsocks-service`, `sing-box`, and Go `gotd/td`. |
 
 Velum explicitly keeps MITM TLS decryption, scripting, URL or header rewriting, Snell, ShadowTLS, and external MTProto outbounds out of scope.
 

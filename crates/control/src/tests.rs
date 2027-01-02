@@ -82,6 +82,7 @@ impl ControlHandler for MockControlHandler {
                             ewma_score_ms: Some(43),
                             in_cooldown: false,
                             last_probe_failed: false,
+                            avoided: false,
                         }],
                     }],
                     proxies: vec![PolicyCard {
@@ -93,6 +94,7 @@ impl ControlHandler for MockControlHandler {
                         tcp_rtt_ms: Some(42),
                         udp_rtt_ms: Some(45),
                         last_probe_failed: false,
+                        avoided: false,
                     }],
                 }),
                 ControlRequest::TestPolicyLatency { policy, udp } => {
@@ -138,6 +140,12 @@ impl ControlHandler for MockControlHandler {
                         rx_bytes: 4096,
                         started_unix_ms: 1_700_000_000_000,
                         closed_unix_ms: None,
+                        dst_ip: Some("192.0.2.51".to_owned()),
+                        dst_country: Some("NL".to_owned()),
+                        dst_asn: Some(62041),
+                        dst_as_org: Some("Telegram Messenger Inc".to_owned()),
+                        dns_resolve_ms: Some(4),
+                        first_byte_ms: Some(39),
                     }])
                 }
                 ControlRequest::KillConnection { .. } | ControlRequest::DrainPolicy { .. } => {
@@ -224,6 +232,7 @@ impl ControlHandler for MockControlHandler {
                         entry_count: 120,
                         fetched_unix_secs: Some(1_700_000_000),
                         etag: Some("\"v1\"".to_owned()),
+                        subscription_usage: None,
                     }])
                 }
                 ControlRequest::ListModules => ControlResponse::Modules {
@@ -381,6 +390,96 @@ impl ControlHandler for MockControlHandler {
                         proxy_count: 1,
                         rule_count: 1,
                     }])
+                }
+                ControlRequest::LookupGeoIp { ip } => {
+                    ControlResponse::GeoIpLookup(crate::GeoIpLookupView {
+                        ip,
+                        country: Some("US".to_owned()),
+                        asn: Some(13335),
+                        as_org: Some("CLOUDFLARENET".to_owned()),
+                        database_loaded: true,
+                    })
+                }
+                ControlRequest::SetPolicyAvoided { policy, avoided } => {
+                    ControlResponse::AvoidedPolicies {
+                        policies: if avoided { vec![policy] } else { Vec::new() },
+                    }
+                }
+                ControlRequest::ClearAvoidedPolicies | ControlRequest::ListAvoidedPolicies => {
+                    ControlResponse::AvoidedPolicies {
+                        policies: Vec::new(),
+                    }
+                }
+                ControlRequest::ListSmartDecisions { .. } => ControlResponse::SmartDecisions {
+                    entries: Vec::new(),
+                },
+                ControlRequest::DiagnosePolicy { policy, .. } => {
+                    ControlResponse::PolicyDiagnostics(crate::PolicyDiagnosticsReport {
+                        policy: policy.clone(),
+                        outbound_chain: vec![policy],
+                        external_ip: Some("198.51.100.42".to_owned()),
+                        trace_colo: Some("HKG".to_owned()),
+                        external_country: Some("HK".to_owned()),
+                        external_asn: Some(13335),
+                        external_as_org: Some("CLOUDFLARENET".to_owned()),
+                        http_rtt_ms: Some(41),
+                        http_error: None,
+                        stun_nat_type: crate::StunNatType::FullCone,
+                        stun_mapped_addr: Some("198.51.100.42:54321".to_owned()),
+                        stun_rtt_ms: Some(28),
+                        stun_server: Some("127.0.0.1:3478".to_owned()),
+                        stun_error: None,
+                    })
+                }
+                ControlRequest::StartPcapCapture {
+                    max_bytes,
+                    max_packets,
+                    duration_secs,
+                } => ControlResponse::PcapStatus(crate::PcapCaptureStatus {
+                    active: true,
+                    file_path: Some("/tmp/velum-utun.pcap".to_owned()),
+                    packets_written: 0,
+                    bytes_written: 24,
+                    max_bytes: max_bytes.unwrap_or(8 * 1024 * 1024),
+                    max_packets: max_packets.unwrap_or(10_000),
+                    max_duration_secs: duration_secs.unwrap_or(60),
+                    started_unix_ms: Some(1_700_000_000_000),
+                    remaining_secs: Some(duration_secs.unwrap_or(60)),
+                    stop_reason: None,
+                }),
+                ControlRequest::StopPcapCapture | ControlRequest::GetPcapStatus => {
+                    ControlResponse::PcapStatus(crate::PcapCaptureStatus {
+                        active: false,
+                        file_path: None,
+                        packets_written: 0,
+                        bytes_written: 0,
+                        max_bytes: crate::MAX_PCAP_CAPTURE_BYTES,
+                        max_packets: crate::MAX_PCAP_CAPTURE_PACKETS,
+                        max_duration_secs: crate::MAX_PCAP_CAPTURE_SECS,
+                        started_unix_ms: None,
+                        remaining_secs: None,
+                        stop_reason: Some("manual".to_owned()),
+                    })
+                }
+                ControlRequest::GetEnginePerformance => {
+                    ControlResponse::EnginePerformance(crate::EnginePerformanceReport {
+                        uptime_secs: 120,
+                        phys_footprint_bytes: Some(17_400_000),
+                        resident_size_bytes: Some(22_000_000),
+                        active_tcp_flows: 3,
+                        active_udp_flows: 1,
+                        retained_closed_flows: 12,
+                        fake_ip_allocated: 18,
+                        fake_ip_capacity: 65530,
+                        dns_cache_entries: 24,
+                        compiled_rules: 45,
+                        temp_rules: 0,
+                        avoided_policies: 0,
+                        smart_decision_entries: 4,
+                        retained_logs: 10,
+                        geoip_loaded: true,
+                        pcap_active: false,
+                    })
                 }
             }
         })
@@ -1116,9 +1215,68 @@ fn policy_probe_failure_flag_defaults_to_false_on_legacy_json() {
         tcp_rtt_ms: None,
         udp_rtt_ms: None,
         last_probe_failed: true,
+        avoided: true,
     };
     let encoded = serde_json::to_string(&failed_card).expect("encode failed PolicyCard");
     let decoded: PolicyCard = serde_json::from_str(&encoded).expect("decode failed PolicyCard");
     assert!(decoded.last_probe_failed);
+    assert!(decoded.avoided);
     assert_eq!(decoded, failed_card);
+}
+
+#[test]
+fn v009_diagnostics_and_telemetry_requests_and_responses_round_trip() {
+    let requests = vec![
+        ControlRequest::LookupGeoIp {
+            ip: "1.1.1.1".to_owned(),
+        },
+        ControlRequest::SetPolicyAvoided {
+            policy: "EdgeBauta".to_owned(),
+            avoided: true,
+        },
+        ControlRequest::ClearAvoidedPolicies,
+        ControlRequest::ListAvoidedPolicies,
+        ControlRequest::ListSmartDecisions {
+            group: Some("SMART".to_owned()),
+            limit: 50,
+        },
+        ControlRequest::DiagnosePolicy {
+            policy: "EdgeBauta".to_owned(),
+            trace_url: None,
+            stun_server: None,
+        },
+        ControlRequest::StartPcapCapture {
+            max_bytes: Some(4 * 1024 * 1024),
+            max_packets: Some(5_000),
+            duration_secs: Some(30),
+        },
+        ControlRequest::StopPcapCapture,
+        ControlRequest::GetPcapStatus,
+        ControlRequest::GetEnginePerformance,
+    ];
+    for req in requests {
+        let json = serde_json::to_string(&req).expect("encode v009 request");
+        let parsed: ControlRequest = serde_json::from_str(&json).expect("decode v009 request");
+        assert_eq!(parsed, req);
+    }
+
+    let sub = crate::SubscriptionUsage {
+        upload_bytes: Some(1_073_741_824),
+        download_bytes: Some(5_368_709_120),
+        total_bytes: Some(107_374_182_400),
+        expire_unix_secs: Some(1_800_000_000),
+    };
+    let res = ExternalResourceStatus {
+        name: "carrier-sub".to_owned(),
+        kind: ExternalResourceKind::PolicyPath,
+        url_redacted: "https://sub.example.com/[REDACTED]".to_owned(),
+        entry_count: 16,
+        fetched_unix_secs: Some(1_700_000_000),
+        etag: None,
+        subscription_usage: Some(sub),
+    };
+    let res_json = serde_json::to_string(&res).expect("encode resource status");
+    let res_back: ExternalResourceStatus =
+        serde_json::from_str(&res_json).expect("decode resource status");
+    assert_eq!(res_back, res);
 }

@@ -41,6 +41,49 @@ pub struct ProcessInfo {
     pub exe_path: Arc<str>,
 }
 
+/// Calling process memory footprint snapshot (`ri_phys_footprint` and `ri_resident_size` on macOS
+/// via `proc_pid_rusage(RUSAGE_INFO_V2)`; `/proc/self/statm` resident pages on Linux, V009).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessMemoryStats {
+    /// Kernel physical memory footprint in bytes (`ri_phys_footprint` on Darwin; `None` on Linux).
+    pub phys_footprint_bytes: Option<u64>,
+    /// Resident set size (RSS) in bytes (`ri_resident_size` on Darwin; VmRSS on Linux).
+    pub resident_size_bytes: Option<u64>,
+}
+
+/// Queries the calling process's physical memory footprint and resident set size (`V009`).
+#[must_use]
+pub fn current_process_memory_stats() -> ProcessMemoryStats {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some((phys, rss)) = crate::macos_ffi::current_process_rusage_memory() {
+            return ProcessMemoryStats {
+                phys_footprint_bytes: Some(phys),
+                resident_size_bytes: Some(rss),
+            };
+        }
+        ProcessMemoryStats::default()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let rss = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|text| {
+                let resident_pages: u64 = text.split_whitespace().nth(1)?.parse().ok()?;
+                let page_bytes = u64::try_from(rustix::param::page_size()).ok()?;
+                resident_pages.checked_mul(page_bytes)
+            });
+        ProcessMemoryStats {
+            phys_footprint_bytes: None,
+            resident_size_bytes: rss,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        ProcessMemoryStats::default()
+    }
+}
+
 /// Resolves the local process owning the client socket identified by `(protocol, client_addr,
 /// listener_addr)` (V001, V006).
 ///

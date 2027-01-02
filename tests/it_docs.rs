@@ -103,12 +103,17 @@ const ALL_VELUMCTL_SUBCOMMANDS: &[&str] = &[
     "captive-bypass",
     "enhanced-mode",
     "system-proxy",
+    "mode",
     "update-resources",
     "module",
     "rule",
     "config",
     "dns",
     "http-probe",
+    "geoip",
+    "policy",
+    "pcap",
+    "performance",
 ];
 
 const ALL_UNIX_SOCKETS: &[&str] = &[
@@ -417,8 +422,8 @@ fn operations_doc_covers_all_velumctl_subcommands_and_socket_paths() {
 
     assert_eq!(
         ALL_VELUMCTL_SUBCOMMANDS.len(),
-        30,
-        "expected exactly 30 velumctl subcommands in test list"
+        35,
+        "expected exactly 35 velumctl subcommands in test list"
     );
     for subcmd in ALL_VELUMCTL_SUBCOMMANDS {
         let needle = format!("`{subcmd}`");
@@ -536,7 +541,7 @@ fn kani_workflow_and_workspace_proof_counts_match_exactly() {
             "duplicate package {pkg} in kani_matrix"
         );
     }
-    assert_eq!(expected_total, 23, "expected 23 Kani proof harnesses");
+    assert_eq!(expected_total, 24, "expected 24 Kani proof harnesses");
 
     let mut actual_by_pkg = std::collections::BTreeMap::new();
     for group in ["crates", "bins"] {

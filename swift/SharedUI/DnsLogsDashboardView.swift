@@ -59,6 +59,7 @@ public struct DnsLogsDashboardView: View {
         }
         .task {
             await store.refreshLogs(reset: store.logs.isEmpty)
+            await store.refreshPcapStatus()
             await store.refreshCompiledProfile()
             hydrateDns()
             await store.refreshFakeIp(query: nil, limit: 200)
@@ -168,6 +169,10 @@ public struct DnsLogsDashboardView: View {
 
             Divider()
 
+            pcapCaptureStrip
+
+            Divider()
+
             if let builder = VelumPlatformBridge.logsTableBuilder {
                 builder(store, store.logs)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -175,6 +180,80 @@ public struct DnsLogsDashboardView: View {
                 fallbackLogTable
             }
         }
+    }
+
+    private var pcapCaptureStrip: some View {
+        let status = store.pcapStatus
+        let isActive = status?.active ?? false
+        let statusText: String = {
+            if isActive {
+                if let rem = status?.remainingSecs {
+                    return "Capturing (\(rem)s left)"
+                }
+                return "Capturing"
+            }
+            if let reason = status?.stopReason, !reason.isEmpty {
+                return "Stopped: \(reason)"
+            }
+            return "Idle"
+        }()
+
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(isActive ? Color.green : Color.secondary.opacity(0.4))
+                .frame(width: 7, height: 7)
+
+            Text("utun Packet Capture (.pcap)")
+                .font(.caption.weight(.semibold))
+
+            Text(statusText)
+                .font(.caption)
+                .foregroundStyle(isActive ? .green : .secondary)
+
+            if let status,
+               status.active || status.packetsWritten > 0 || status.bytesWritten > 0
+            {
+                Text(
+                    "\(status.packetsWritten) / \(status.maxPackets) pkts · \(VelumFormatters.bytes(status.bytesWritten))"
+                )
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if let path = status?.filePath, !path.isEmpty {
+                Button("Copy Path") {
+                    VelumClipboard.copy(path)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                #if os(macOS)
+                Button("Reveal in Finder") {
+                    VelumPlatformBridge.revealFileInFinder?(path)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                #endif
+            }
+
+            if isActive {
+                Button("Stop Capture", role: .destructive) {
+                    Task { await store.stopPcapCapture() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            } else {
+                Button("Start 60s .pcap") {
+                    Task { await store.startPcapCapture() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
     }
 
     @ViewBuilder

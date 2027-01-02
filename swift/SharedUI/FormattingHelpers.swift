@@ -83,6 +83,69 @@ public enum VelumFormatters {
     }
 }
 
+/// Deterministic `Subscription-Userinfo` quota and UTC expiration formatter shared by
+/// `RulesDashboardView` and unit tests (`V009`).
+public enum VelumSubscriptionFormatter {
+    public enum ExpiryUrgency: Equatable, Sendable {
+        case normal
+        case expiringSoon
+        case expired
+    }
+
+    public struct ExpiryDisplay: Equatable, Sendable {
+        public let text: String
+        public let urgency: ExpiryUrgency
+
+        public init(text: String, urgency: ExpiryUrgency) {
+            self.text = text
+            self.urgency = urgency
+        }
+    }
+
+    /// Formats consumed and total bytes, falling back to separate upload/download counts when
+    /// `totalBytes` is omitted by the provider (`V009`).
+    public static func quotaSummary(for usage: SubscriptionUsage) -> String {
+        if let total = usage.totalBytes, let used = usage.usedBytes {
+            return "\(VelumFormatters.bytes(used)) / \(VelumFormatters.bytes(total))"
+        }
+        if usage.uploadBytes != nil || usage.downloadBytes != nil {
+            let up = VelumFormatters.bytes(usage.uploadBytes ?? 0)
+            let down = VelumFormatters.bytes(usage.downloadBytes ?? 0)
+            return "Up \(up) · Down \(down)"
+        }
+        if let total = usage.totalBytes {
+            return "0 B / \(VelumFormatters.bytes(total))"
+        }
+        return "--"
+    }
+
+    /// Formats `expireUnixSecs` as UTC `"Exp YYYY-MM-DD"` with 7-day warning and expiration states.
+    public static func expirySummary(
+        expireUnixSecs: UInt64?,
+        nowUnixSecs: UInt64 = UInt64(max(Date().timeIntervalSince1970, 0))
+    ) -> ExpiryDisplay? {
+        guard let expireUnixSecs, expireUnixSecs > 0 else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let date = Date(timeIntervalSince1970: TimeInterval(expireUnixSecs))
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let year = comps.year ?? 1970
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        let text = String(format: "Exp %04d-%02d-%02d", year, month, day)
+
+        let urgency: ExpiryUrgency
+        if expireUnixSecs <= nowUnixSecs {
+            urgency = .expired
+        } else if expireUnixSecs - nowUnixSecs <= 7 * 86_400 {
+            urgency = .expiringSoon
+        } else {
+            urgency = .normal
+        }
+        return ExpiryDisplay(text: text, urgency: urgency)
+    }
+}
+
 /// Cross-platform clipboard helper for copying `tg://proxy` links and diagnostics JSON.
 public enum VelumClipboard {
     public static func copy(_ text: String) {

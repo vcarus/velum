@@ -911,3 +911,25 @@ pub(crate) fn recvmsg_with_optional_fd(
 
     Ok((bytes_read, received_fds.pop()))
 }
+
+/// Queries `(phys_footprint_bytes, resident_size_bytes)` of the calling process via Darwin
+/// `proc_pid_rusage(getpid(), RUSAGE_INFO_V2)` so desktop diagnostics and Milestone 4 jetsam checks
+/// observe the exact kernel physical footprint metric (`V009`).
+pub(crate) fn current_process_rusage_memory() -> Option<(u64, u64)> {
+    let mut info = MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: `libc::getpid()` returns the calling process ID, and `info` provides zeroed, aligned
+    // writable storage for `rusage_info_v2` matching `RUSAGE_INFO_V2`.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr().cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `proc_pid_rusage` returned 0, guaranteeing `info` was initialized by XNU.
+    let info = unsafe { info.assume_init() };
+    Some((info.ri_phys_footprint, info.ri_resident_size))
+}

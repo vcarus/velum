@@ -289,23 +289,143 @@ public struct CompiledRuleTableRow: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Pure 4-stage per-flow timing waterfall (`DNS`, `Rule`, `Dial`, `TTFB`) normalizing microsecond
+/// phase durations into proportional horizontal bar segments with a minimum visible floor (`V009`).
+public struct VelumTimingWaterfall: Equatable, Sendable {
+    public enum StageKind: String, CaseIterable, Equatable, Sendable {
+        case dns
+        case rule
+        case dial
+        case ttfb
+
+        public var displayLabel: String {
+            switch self {
+            case .dns: return "DNS"
+            case .rule: return "Rule"
+            case .dial: return "Dial"
+            case .ttfb: return "TTFB"
+            }
+        }
+    }
+
+    public struct Segment: Equatable, Sendable, Identifiable {
+        public let kind: StageKind
+        public let micros: UInt64
+        public let fraction: Double
+        public let formattedDuration: String
+
+        public var id: String { kind.rawValue }
+
+        public init(
+            kind: StageKind,
+            micros: UInt64,
+            fraction: Double,
+            formattedDuration: String
+        ) {
+            self.kind = kind
+            self.micros = micros
+            self.fraction = fraction
+            self.formattedDuration = formattedDuration
+        }
+    }
+
+    public let segments: [Segment]
+    public let totalMicros: UInt64
+
+    /// Builds normalized segments when at least one timing stage is present; returns `nil` when
+    /// all four stages are `nil`.
+    public init?(
+        dnsResolveMs: UInt64?,
+        evalMicros: UInt64?,
+        handshakeMs: UInt64?,
+        firstByteMs: UInt64?
+    ) {
+        var rawStages: [(StageKind, UInt64)] = []
+        if let dnsResolveMs {
+            rawStages.append((.dns, dnsResolveMs &* 1_000))
+        }
+        if let evalMicros {
+            rawStages.append((.rule, evalMicros))
+        }
+        if let handshakeMs {
+            rawStages.append((.dial, handshakeMs &* 1_000))
+        }
+        if let firstByteMs {
+            rawStages.append((.ttfb, firstByteMs &* 1_000))
+        }
+        guard !rawStages.isEmpty else { return nil }
+
+        let total = rawStages.reduce(UInt64(0)) { $0 &+ $1.1 }
+        self.totalMicros = total
+
+        let rawFractions: [Double]
+        if total == 0 {
+            let equal = 1.0 / Double(rawStages.count)
+            rawFractions = Array(repeating: equal, count: rawStages.count)
+        } else {
+            // Apply a small visible floor so sub-millisecond Rule evaluation stays legible next to
+            // multi-millisecond Dial or TTFB phases, then re-normalize to sum to 1.0.
+            let minFloor = 0.04
+            let floored = rawStages.map { max(Double($0.1) / Double(total), minFloor) }
+            let sum = floored.reduce(0.0, +)
+            rawFractions = sum > 0 ? floored.map { $0 / sum } : floored
+        }
+
+        self.segments = zip(rawStages, rawFractions).map { stage, frac in
+            Segment(
+                kind: stage.0,
+                micros: stage.1,
+                fraction: frac,
+                formattedDuration: Self.formatDuration(micros: stage.1, kind: stage.0)
+            )
+        }
+    }
+
+    public static func formatDuration(micros: UInt64, kind: StageKind) -> String {
+        if kind == .rule {
+            if micros < 1_000 {
+                return "\(micros) us"
+            }
+            return String(format: "%.1f ms", Double(micros) / 1_000.0)
+        }
+        if micros > 0 && micros < 1_000 {
+            return "\(micros) us"
+        }
+        return "\(micros / 1_000) ms"
+    }
+}
+
 #if canImport(SwiftUI)
 
-// MARK: - 4. Platform Bridge Hooks (AppKit Icons, NSTableView, NSTextView)
+// MARK: - 4. Platform Bridge Hooks (AppKit Icons, NSTableView, NSTextView, SMAppService)
+
+/// Portable Launch-at-Login registration status mirroring `ServiceManagement.SMAppService.Status`
+/// without linking `ServiceManagement` into iOS or tvOS `SharedUI` (`V009`).
+public enum VelumLaunchAtLoginStatus: String, Sendable, Equatable {
+    case notRegistered
+    case enabled
+    case requiresApproval
+    case notFound
+    case unsupported
+}
 
 /// Runtime injection registry allowing `VelumMac` to supply native AppKit `NSWorkspace` icons,
-/// `NSTableView` high-density tables, and `NSTextView` `.conf` editing without linking AppKit into
-/// portable `SharedUI` (`V008`).
+/// `NSTableView` high-density tables, `NSTextView` `.conf` editing, and `SMAppService.mainApp`
+/// Launch-at-Login controls without linking AppKit into portable `SharedUI` (`V008`, `V009`).
 @MainActor
 public enum VelumPlatformBridge {
     public static var processIconViewBuilder: ((String?, String?, CGFloat) -> AnyView)?
     public static var revealProcessInFinder: ((String) -> Void)?
+    public static var revealFileInFinder: ((String) -> Void)?
     public static var requestsTableBuilder:
         ((VelumStore, VelumNavigationState, [ConnectionSnapshot]) -> AnyView)?
     public static var rulesTableBuilder:
         ((VelumStore, VelumNavigationState, [CompiledRuleTableRow]) -> AnyView)?
     public static var logsTableBuilder: ((VelumStore, [LogEntry]) -> AnyView)?
     public static var rawConfEditorBuilder: ((VelumStore, VelumNavigationState) -> AnyView)?
+    public static var launchAtLoginStatus: (() -> VelumLaunchAtLoginStatus)?
+    public static var setLaunchAtLogin: ((Bool) throws -> VelumLaunchAtLoginStatus)?
+    public static var openLoginItemsSettings: (() -> Void)?
 }
 
 /// Renders the native macOS `.app` or `>_` Unix executable icon when `VelumMac` has registered

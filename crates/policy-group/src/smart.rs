@@ -1,9 +1,9 @@
 //! Latency- and failure-aware `smart` policy group with `PreConnect` failover (V001, volto D170).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use tokio::task::JoinSet;
@@ -109,6 +109,29 @@ impl SmartConfig {
     }
 }
 
+/// Maximum number of `SmartGroup` selection records retained in the shared decision ring (V009).
+pub const MAX_SMART_DECISION_LOG: usize = 200;
+
+/// Diagnostic record of a `SmartGroup` candidate selection on a successful TCP or UDP dial (V009).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartDecisionRecord {
+    /// Selection timestamp in Unix epoch milliseconds.
+    pub timestamp_unix_ms: u64,
+    /// Name of the `SmartGroup` that made the decision.
+    pub group: Arc<str>,
+    /// Target host string of the dialed flow.
+    pub target_host: String,
+    /// Previous dialed incumbent policy name before this dial succeeded, if any.
+    pub previous_policy: Option<Arc<str>>,
+    /// Policy name that succeeded and became the active incumbent.
+    pub chosen_policy: Arc<str>,
+    /// Static reason tag (`"failover_cooldown"`, `"initial"`, `"avoided_deprioritized"`,
+    /// `"faster_candidate"`, or `"sticky"`).
+    pub reason: &'static str,
+    /// Chosen member's updated EWMA RTT rounded to milliseconds, if available.
+    pub chosen_ewma_ms: Option<u64>,
+}
+
 /// Snapshot of per-member health and latency telemetry exposed by [`SmartGroup`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemberStats {
@@ -127,6 +150,8 @@ pub struct MemberStats {
     pub consecutive_failures: u32,
     /// `true` while the member is inside an active failure cooldown window.
     pub in_cooldown: bool,
+    /// `true` when the operator has deprioritized this member via runtime policy avoidance (V009).
+    pub avoided: bool,
     /// Total successful dials and probes recorded on this member.
     pub total_successes: u64,
     /// Total failed dials and probes recorded on this member.
@@ -278,6 +303,7 @@ pub struct SmartGroupState {
 
 struct SmartState {
     incumbent: Option<Arc<str>>,
+    last_dialed: Option<Arc<str>>,
     telemetry: HashMap<Arc<str>, MemberTelemetry>,
 }
 
@@ -290,6 +316,8 @@ pub struct SmartGroup {
     config: SmartConfig,
     members: Arc<ArcSwap<Vec<Arc<dyn OutboundDialer>>>>,
     state: Arc<Mutex<SmartState>>,
+    avoided: Arc<RwLock<HashSet<String>>>,
+    decisions: Arc<Mutex<VecDeque<SmartDecisionRecord>>>,
     recovery_probe: Option<RecoveryProbeConfig>,
     reprobe_in_flight: Arc<AtomicBool>,
 }
@@ -318,11 +346,27 @@ impl SmartGroup {
             members: Arc::new(ArcSwap::from_pointee(members)),
             state: Arc::new(Mutex::new(SmartState {
                 incumbent,
+                last_dialed: None,
                 telemetry,
             })),
+            avoided: Arc::new(RwLock::new(HashSet::new())),
+            decisions: Arc::new(Mutex::new(VecDeque::new())),
             recovery_probe: None,
             reprobe_in_flight: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Attaches registry-shared avoided-policy and decision-log handles so runtime policy
+    /// avoidance and decision inspection work uniformly across all `SmartGroup`s (V009).
+    #[must_use]
+    pub fn with_shared_avoid_and_decisions(
+        mut self,
+        avoided: Arc<RwLock<HashSet<String>>>,
+        decisions: Arc<Mutex<VecDeque<SmartDecisionRecord>>>,
+    ) -> Self {
+        self.avoided = avoided;
+        self.decisions = decisions;
+        self
     }
 
     /// Configures per-member `policy-priority` scoring multipliers (clamped to `[0.05, 20.0]`).
@@ -494,11 +538,16 @@ impl SmartGroup {
     pub fn stats(&self) -> Vec<MemberStats> {
         let now = Instant::now();
         let members = self.members.load();
+        let avoided_set = self
+            .avoided
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = self.lock_state();
         members
             .iter()
             .map(|member| {
                 let name: Arc<str> = Arc::from(member.name());
+                let is_avoided = avoided_set.contains(name.as_ref());
                 let tel = state.telemetry.get(&name);
                 match tel {
                     Some(t) => MemberStats {
@@ -509,6 +558,7 @@ impl SmartGroup {
                         effective_score_ms: t.effective_score(&self.config),
                         consecutive_failures: t.consecutive_failures,
                         in_cooldown: t.is_cooling(now),
+                        avoided: is_avoided,
                         total_successes: t.total_successes,
                         total_failures: t.total_failures,
                     },
@@ -520,6 +570,7 @@ impl SmartGroup {
                         effective_score_ms: self.config.unknown_rtt_ms,
                         consecutive_failures: 0,
                         in_cooldown: false,
+                        avoided: is_avoided,
                         total_successes: 0,
                         total_failures: 0,
                     },
@@ -530,10 +581,11 @@ impl SmartGroup {
 
     /// Returns the members ordered for the next dial attempt at `now`.
     ///
-    /// Healthy members come first sorted by effective score, with `tolerance_ms` hysteresis keeping
-    /// the sticky incumbent in position 0 unless another healthy member beats it by more than
-    /// `tolerance_ms`. Members currently in failure cooldown follow as last-resort fallbacks so a
-    /// transient outage across all members never permanently blackholes traffic.
+    /// Ranking uses three tiers (V009): Tier 1 holds healthy non-avoided members sorted by
+    /// effective score (with `tolerance_ms` hysteresis keeping the sticky incumbent at index 0
+    /// only when it is in Tier 1); Tier 2 holds healthy avoided members sorted by effective score;
+    /// Tier 3 holds cooling members sorted by `(cooldown_until, effective_score, idx)` so traffic
+    /// is never permanently blackholed.
     #[must_use]
     pub fn rank_candidates(&self) -> Vec<Arc<dyn OutboundDialer>> {
         self.rank_candidates_at(Instant::now())
@@ -541,10 +593,15 @@ impl SmartGroup {
 
     pub(crate) fn rank_candidates_at(&self, now: Instant) -> Vec<Arc<dyn OutboundDialer>> {
         let members = self.members.load();
+        let avoided_set = self
+            .avoided
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = self.lock_state();
 
         let mut healthy: Vec<(usize, f64, Arc<dyn OutboundDialer>)> =
             Vec::with_capacity(members.len());
+        let mut avoided_healthy: Vec<(usize, f64, Arc<dyn OutboundDialer>)> = Vec::new();
         let mut cooling: Vec<(usize, Instant, f64, Arc<dyn OutboundDialer>)> = Vec::new();
 
         for (idx, member) in members.iter().enumerate() {
@@ -554,6 +611,8 @@ impl SmartGroup {
                 .unwrap_or(self.config.unknown_rtt_ms);
             if let Some(until) = tel.and_then(|t| t.cooldown_until).filter(|&u| u > now) {
                 cooling.push((idx, until, score, Arc::clone(member)));
+            } else if avoided_set.contains(member.name()) {
+                avoided_healthy.push((idx, score, Arc::clone(member)));
             } else {
                 healthy.push((idx, score, Arc::clone(member)));
             }
@@ -561,8 +620,8 @@ impl SmartGroup {
 
         healthy.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-        // Keep the incumbent at the front of healthy candidates when within `tolerance_ms` of the
-        // best score so minor RTT jitter does not flap established affinity.
+        // Keep the incumbent at the front of Tier 1 healthy candidates when within `tolerance_ms`
+        // of the best score; never pin an avoided incumbent ahead of non-avoided healthy members.
         if let Some(incumbent_name) = state.incumbent.as_deref()
             && let Some(best_score) = healthy.first().map(|item| item.1)
             && let Some(pos) = healthy
@@ -575,6 +634,8 @@ impl SmartGroup {
             healthy.insert(0, incumbent);
         }
 
+        avoided_healthy.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
         cooling.sort_by(|a, b| {
             a.1.cmp(&b.1)
                 .then_with(|| a.2.total_cmp(&b.2))
@@ -583,16 +644,74 @@ impl SmartGroup {
 
         let mut ordered = Vec::with_capacity(members.len());
         ordered.extend(healthy.into_iter().map(|(_, _, m)| m));
+        ordered.extend(avoided_healthy.into_iter().map(|(_, _, m)| m));
         ordered.extend(cooling.into_iter().map(|(_, _, _, m)| m));
         ordered
     }
 
-    fn record_dial_success(&self, member_name: &str, rtt: Duration) {
-        let mut state = self.lock_state();
-        if let Some(entry) = state.telemetry.get_mut(member_name) {
-            entry.record_rtt(rtt, self.config.ewma_alpha);
+    fn record_dial_success(
+        &self,
+        member_name: &str,
+        rtt: Duration,
+        target: &TargetAddr,
+        attempt_idx: usize,
+    ) {
+        let (previous_incumbent, chosen_ewma_ms) = {
+            let mut state = self.lock_state();
+            let prev = state.last_dialed.clone();
+            let ewma_ms = if let Some(entry) = state.telemetry.get_mut(member_name) {
+                entry.record_rtt(rtt, self.config.ewma_alpha);
+                entry.ewma_rtt_ms.and_then(f64_ms_to_u64)
+            } else {
+                None
+            };
+            let chosen_arc: Arc<str> = Arc::from(member_name);
+            state.incumbent = Some(Arc::clone(&chosen_arc));
+            state.last_dialed = Some(chosen_arc);
+            (prev, ewma_ms)
+        };
+
+        let prev_avoided = previous_incumbent.as_deref().is_some_and(|prev| {
+            prev != member_name
+                && self
+                    .avoided
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(prev)
+        });
+        let reason = if attempt_idx > 0 {
+            "failover_cooldown"
+        } else if previous_incumbent.is_none() {
+            "initial"
+        } else if prev_avoided {
+            "avoided_deprioritized"
+        } else if previous_incumbent.as_deref() != Some(member_name) {
+            "faster_candidate"
+        } else {
+            "sticky"
+        };
+
+        let target_host = match &target.host {
+            velum_core_types::TargetHost::Domain(domain) => domain.to_string(),
+            velum_core_types::TargetHost::Ip(ip) => ip.to_string(),
+        };
+        let record = SmartDecisionRecord {
+            timestamp_unix_ms: now_unix_ms(),
+            group: Arc::clone(&self.name),
+            target_host,
+            previous_policy: previous_incumbent,
+            chosen_policy: Arc::from(member_name),
+            reason,
+            chosen_ewma_ms,
+        };
+        let mut log = self
+            .decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while log.len() >= MAX_SMART_DECISION_LOG {
+            log.pop_front();
         }
-        state.incumbent = Some(Arc::from(member_name));
+        log.push_back(record);
     }
 
     #[cfg(test)]
@@ -746,7 +865,7 @@ impl OutboundDialer for SmartGroup {
             let candidates = self.rank_candidates();
             let mut last_err = None;
 
-            for member in candidates {
+            for (attempt_idx, member) in candidates.into_iter().enumerate() {
                 let start = Instant::now();
                 let dial_outcome = match tokio::time::timeout(
                     self.config.per_attempt_dial_timeout,
@@ -764,7 +883,12 @@ impl OutboundDialer for SmartGroup {
                 };
                 match dial_outcome {
                     Ok(stream) => {
-                        self.record_dial_success(member.name(), start.elapsed());
+                        self.record_dial_success(
+                            member.name(),
+                            start.elapsed(),
+                            target,
+                            attempt_idx,
+                        );
                         return Ok(stream);
                     }
                     Err(err) if err.is_failover_safe() => {
@@ -811,7 +935,7 @@ impl OutboundDialer for SmartGroup {
             let candidates = self.rank_candidates();
             let mut last_err = None;
 
-            for member in candidates {
+            for (attempt_idx, member) in candidates.into_iter().enumerate() {
                 let start = Instant::now();
                 let dial_outcome = match tokio::time::timeout(
                     self.config.per_attempt_dial_timeout,
@@ -829,7 +953,12 @@ impl OutboundDialer for SmartGroup {
                 };
                 match dial_outcome {
                     Ok(datagram) => {
-                        self.record_dial_success(member.name(), start.elapsed());
+                        self.record_dial_success(
+                            member.name(),
+                            start.elapsed(),
+                            target,
+                            attempt_idx,
+                        );
                         return Ok(datagram);
                     }
                     Err(err) if err.is_failover_safe() => {
@@ -855,4 +984,21 @@ impl OutboundDialer for SmartGroup {
             }))
         })
     }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn f64_ms_to_u64(ms: f64) -> Option<u64> {
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(ms.round() / 1000.0)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
 }

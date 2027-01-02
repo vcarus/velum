@@ -17,7 +17,8 @@ pub use cache::{
 };
 pub use client::{
     DEFAULT_FETCH_TIMEOUT, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_REDIRECTS, DEFAULT_USER_AGENT,
-    FetchOutcome, FetchedResource, HttpProbeOutcome, ResourceFetcher,
+    FetchOutcome, FetchedResource, HttpProbeOutcome, ResourceFetcher, SubscriptionUserInfo,
+    parse_subscription_userinfo,
 };
 pub use error::FetchError;
 pub use url::{ParsedUrl, Scheme};

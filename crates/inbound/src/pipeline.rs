@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,9 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use velum_core_types::{
-    DialError, DnsResolver, DomainSource, InboundSource, OutboundDialer, ProxyDatagram,
-    ProxyStream, SessionMeta, TargetAddr, TargetHost, TransportProtocol,
+    BoxFuture, DialError, DnsResolveError, DnsResolver, DnsTier, DomainSource, InboundSource,
+    OutboundDialer, ProxyDatagram, ProxyStream, SessionMeta, TargetAddr, TargetHost,
+    TransportProtocol,
 };
 use velum_dns_fakeip::is_fake_ip;
 use velum_rule_engine::{RouterEngine, RuleAction, RuleDecision};
@@ -775,10 +777,9 @@ impl InboundRouter {
             process_pid,
         };
 
-        let mut decision = self
-            .rules
-            .evaluate(&meta, inbound_port, self.dns.as_ref())
-            .await;
+        let timed_dns = TimedDnsResolver::new(self.dns.as_ref());
+        let mut decision = self.rules.evaluate(&meta, inbound_port, &timed_dns).await;
+        let dns_resolve_ms = timed_dns.elapsed_ms();
 
         if dyn_cfg.config.exclude_simple_hostnames
             && is_simple_hostname_target(&meta.target.host)
@@ -834,6 +835,12 @@ impl InboundRouter {
             Some(handshake_ms),
             is_direct,
         ));
+        if let Some(ip) = decision.resolved_ip.or_else(|| dial_target.host.as_ip()) {
+            handle.set_dst_ip(ip);
+        }
+        if let Some(ms) = dns_resolve_ms {
+            handle.set_dns_resolve_ms(ms);
+        }
         if !early.is_empty() {
             handle.add_tx(u64::try_from(early.len()).unwrap_or(u64::MAX));
         }
@@ -898,10 +905,9 @@ impl InboundRouter {
             process_pid,
         };
 
-        let mut decision = self
-            .rules
-            .evaluate(&meta, inbound_port, self.dns.as_ref())
-            .await;
+        let timed_dns = TimedDnsResolver::new(self.dns.as_ref());
+        let mut decision = self.rules.evaluate(&meta, inbound_port, &timed_dns).await;
+        let dns_resolve_ms = timed_dns.elapsed_ms();
 
         if dyn_cfg.config.exclude_simple_hostnames
             && is_simple_hostname_target(&meta.target.host)
@@ -1010,6 +1016,12 @@ impl InboundRouter {
             Some(handshake_ms),
             effective_direct,
         ));
+        if let Some(ip) = decision.resolved_ip.or_else(|| dial_target.host.as_ip()) {
+            handle.set_dst_ip(ip);
+        }
+        if let Some(ms) = dns_resolve_ms {
+            handle.set_dns_resolve_ms(ms);
+        }
 
         Ok(EstablishedUdpFlow {
             datagram,
@@ -1314,6 +1326,51 @@ fn is_final_fallback_decision(decision: &RuleDecision) -> bool {
         || summary
             .get(..5)
             .is_some_and(|head| head.eq_ignore_ascii_case("FINAL"))
+}
+
+/// Lightweight per-evaluation [`DnsResolver`] wrapper recording Phase-2 DNS resolution duration
+/// in milliseconds when rule evaluation triggers an upstream lookup (V009).
+struct TimedDnsResolver<'a> {
+    inner: &'a dyn DnsResolver,
+    elapsed_ms: AtomicU64,
+}
+
+impl<'a> TimedDnsResolver<'a> {
+    const UNSET: u64 = u64::MAX;
+
+    fn new(inner: &'a dyn DnsResolver) -> Self {
+        Self {
+            inner,
+            elapsed_ms: AtomicU64::new(Self::UNSET),
+        }
+    }
+
+    fn elapsed_ms(&self) -> Option<u64> {
+        let raw = self.elapsed_ms.load(Ordering::Relaxed);
+        (raw != Self::UNSET).then_some(raw)
+    }
+}
+
+impl DnsResolver for TimedDnsResolver<'_> {
+    fn resolve_ips<'a>(
+        &'a self,
+        domain: &'a str,
+        tier: DnsTier,
+    ) -> BoxFuture<'a, Result<Vec<IpAddr>, DnsResolveError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let res = self.inner.resolve_ips(domain, tier).await;
+            let ms = u64::try_from(started.elapsed().as_millis())
+                .unwrap_or(u64::MAX - 1)
+                .min(u64::MAX - 1);
+            self.elapsed_ms.store(ms, Ordering::Relaxed);
+            res
+        })
+    }
+
+    fn lookup_fake_ip(&self, ip: IpAddr) -> Option<Arc<str>> {
+        self.inner.lookup_fake_ip(ip)
+    }
 }
 
 fn build_flow_init(

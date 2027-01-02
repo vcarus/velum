@@ -9,6 +9,7 @@ pub mod chain;
 pub mod direct;
 pub mod masque;
 pub mod shadowsocks;
+pub mod stun;
 
 #[cfg(test)]
 mod tests;
@@ -31,6 +32,11 @@ pub use masque::{
     parse_obfuscation_key, parse_sha256_fingerprint,
 };
 pub use shadowsocks::{ShadowsocksConfig, ShadowsocksOutbound, udp_mtu_overhead};
+pub use stun::{
+    STUN_MAGIC_COOKIE, StunBindingResponse, StunChangeRequest, StunNatClass, StunParseError,
+    StunProbeOutcome, build_stun_binding_request, classify_stun_nat, parse_stun_binding_response,
+    probe_stun_nat,
+};
 pub use volto::client::{
     DatagramPoller, DatagramTransport, FecSettings, InProcessClient, InProcessDatapath,
     InProcessReload, TcpConnectError,

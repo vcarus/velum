@@ -15,6 +15,16 @@ pub trait GeoAsnLookup: Send + Sync {
 
     /// Returns the Autonomous System Number (ASN) for `ip`, if known.
     fn lookup_asn(&self, ip: IpAddr) -> Option<u32>;
+
+    /// Returns the Autonomous System Organization name for `ip`, if known (V009).
+    fn lookup_asn_org(&self, _ip: IpAddr) -> Option<String> {
+        None
+    }
+
+    /// Returns `true` when at least one Country or ASN database table is loaded (V009).
+    fn is_loaded(&self) -> bool {
+        false
+    }
 }
 
 /// No-op [`GeoAsnLookup`] returning `None` for all addresses when no MMDB is loaded.
@@ -110,6 +120,12 @@ impl MaxMindGeoAsn {
         let record: geoip2::Asn<'_> = result.decode().ok()??;
         record.autonomous_system_number
     }
+
+    fn query_asn_org_single(reader: &Reader<SharedBytes>, ip: IpAddr) -> Option<String> {
+        let result = reader.lookup(ip).ok()?;
+        let record: geoip2::Asn<'_> = result.decode().ok()??;
+        record.autonomous_system_organization.map(str::to_owned)
+    }
 }
 
 impl GeoAsnLookup for MaxMindGeoAsn {
@@ -134,13 +150,28 @@ impl GeoAsnLookup for MaxMindGeoAsn {
         host.extract_nat64_ipv4()
             .and_then(|v4| Self::query_asn_single(reader, IpAddr::V4(v4)))
     }
+
+    fn lookup_asn_org(&self, ip: IpAddr) -> Option<String> {
+        let reader = self.asn.as_ref()?;
+        let host = TargetHost::from_ip(ip);
+        let canonical = host.as_ip().unwrap_or(ip);
+        if let Some(org) = Self::query_asn_org_single(reader, canonical) {
+            return Some(org);
+        }
+        host.extract_nat64_ipv4()
+            .and_then(|v4| Self::query_asn_org_single(reader, IpAddr::V4(v4)))
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.country.is_some() || self.asn.is_some()
+    }
 }
 
 /// Deterministic in-memory CIDR-to-country/ASN table for unit tests and static overrides.
 #[derive(Debug, Default, Clone)]
 pub struct StaticGeoAsnMap {
     countries: Vec<(IpCidrNet, String)>,
-    asns: Vec<(IpCidrNet, u32)>,
+    asns: Vec<(IpCidrNet, u32, Option<String>)>,
 }
 
 impl StaticGeoAsnMap {
@@ -158,7 +189,13 @@ impl StaticGeoAsnMap {
 
     /// Associates CIDR prefix `net` with Autonomous System Number `asn`.
     pub fn insert_asn(&mut self, net: IpCidrNet, asn: u32) {
-        self.asns.push((net, asn));
+        self.asns.push((net, asn, None));
+    }
+
+    /// Associates CIDR prefix `net` with Autonomous System Number `asn` and organization name
+    /// `org` (V009).
+    pub fn insert_asn_with_org(&mut self, net: IpCidrNet, asn: u32, org: impl Into<String>) {
+        self.asns.push((net, asn, Some(org.into())));
     }
 }
 
@@ -173,7 +210,18 @@ impl GeoAsnLookup for StaticGeoAsnMap {
     fn lookup_asn(&self, ip: IpAddr) -> Option<u32> {
         self.asns
             .iter()
-            .find(|(net, _)| net.contains(ip))
-            .map(|(_, asn)| *asn)
+            .find(|(net, _, _)| net.contains(ip))
+            .map(|(_, asn, _)| *asn)
+    }
+
+    fn lookup_asn_org(&self, ip: IpAddr) -> Option<String> {
+        self.asns
+            .iter()
+            .find(|(net, _, _)| net.contains(ip))
+            .and_then(|(_, _, org)| org.clone())
+    }
+
+    fn is_loaded(&self) -> bool {
+        !self.countries.is_empty() || !self.asns.is_empty()
     }
 }

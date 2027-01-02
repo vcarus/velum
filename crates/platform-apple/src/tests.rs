@@ -1762,3 +1762,25 @@ fn dynamic_coprocessor_and_vm_bridge_validators_reject_bridge0_and_injection() {
         assert!(!is_local_vm_bridge_ifname(bad_vm), "{bad_vm}");
     }
 }
+
+#[test]
+fn current_process_memory_stats_reports_nonzero_rss_and_macos_phys_footprint() {
+    let stats = crate::current_process_memory_stats();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let rss = stats
+            .resident_size_bytes
+            .expect("resident_size_bytes must resolve on macOS and Linux");
+        assert!(rss > 64 * 1024, "unexpectedly tiny RSS: {rss}");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let phys = stats
+            .phys_footprint_bytes
+            .expect("phys_footprint_bytes must resolve via proc_pid_rusage on macOS");
+        assert!(
+            phys > 64 * 1024,
+            "unexpectedly tiny phys_footprint_bytes: {phys}"
+        );
+    }
+}

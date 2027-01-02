@@ -132,6 +132,7 @@ impl DaemonState {
                     Arc::clone(&self.dns_resolver),
                     Arc::clone(&self.inbound_router),
                     Arc::clone(&self.flow_tracker),
+                    Arc::clone(&self.pcap_capturer),
                 )
                 .await
                 {
@@ -254,6 +255,7 @@ impl DaemonState {
             Arc::clone(&self.dns_resolver),
             Arc::clone(&self.inbound_router),
             Arc::clone(&self.flow_tracker),
+            Arc::clone(&self.pcap_capturer),
         )
         .await?;
 

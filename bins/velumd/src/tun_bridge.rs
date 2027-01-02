@@ -36,6 +36,7 @@ use velum_utun_ffi::{AsyncTunDevice, MAX_UTUN_MTU, MIN_UTUN_MTU};
 use crate::control::csprng_16_bytes;
 use crate::dns_builder::SwappableDnsResolver;
 use crate::engine::validated_default_utun_mtu;
+use crate::pcap::{PcapTapTunDevice, UtunPcapCapturer};
 
 /// Virtual IPv4 DNS address advertised to `configd` and intercepted by `NetstackEngine` (V001).
 const ENHANCED_DNS_IPV4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
@@ -346,6 +347,7 @@ pub(crate) struct RunningEnhancedSession {
 
 /// Connects to `velum-helper`, opens and configures a `utun` device, installs routes/DNS/`pf`, and
 /// starts the [`NetstackEngine`] packet pump (V001).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_enhanced_session(
     helper_engine_socket: &Path,
     utun_mtu_override: Option<u16>,
@@ -354,6 +356,7 @@ pub(crate) async fn start_enhanced_session(
     dns_resolver: Arc<SwappableDnsResolver>,
     inbound_router: Arc<ArcSwap<InboundRouter>>,
     flow_tracker: Arc<FlowTracker>,
+    pcap_capturer: Arc<UtunPcapCapturer>,
 ) -> Result<RunningEnhancedSession, EnhancedModeError> {
     let mut client = HelperEngineClient::connect(helper_engine_socket)
         .await
@@ -438,18 +441,18 @@ pub(crate) async fn start_enhanced_session(
         return Err(EnhancedModeError::Internal(format!("ArmPf failed: {err}")));
     }
 
-    let tun_dev = match AsyncTunDevice::from_owned_fd(owned_fd, utun_name.as_str().to_owned(), mtu)
-    {
-        Ok(dev) => Arc::new(dev),
-        Err(err) => {
-            let _ = client.unpublish_dns().await;
-            let _ = client.clear_routes().await;
-            let _ = client.disarm_pf().await;
-            return Err(EnhancedModeError::Internal(format!(
-                "failed to initialize AsyncTunDevice for '{utun_name}': {err}"
-            )));
-        }
-    };
+    let tun_dev: Arc<dyn velum_core_types::TunDevice> =
+        match AsyncTunDevice::from_owned_fd(owned_fd, utun_name.as_str().to_owned(), mtu) {
+            Ok(dev) => Arc::new(PcapTapTunDevice::new(Arc::new(dev), pcap_capturer)),
+            Err(err) => {
+                let _ = client.unpublish_dns().await;
+                let _ = client.clear_routes().await;
+                let _ = client.disarm_pf().await;
+                return Err(EnhancedModeError::Internal(format!(
+                    "failed to initialize AsyncTunDevice for '{utun_name}': {err}"
+                )));
+            }
+        };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let netstack_cfg = build_netstack_config(mtu, general);

@@ -2,10 +2,10 @@
 //! traffic counters shared across all inbounds (V001).
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 use velum_core_types::{DomainSource, InboundSource, TargetAddr, TransportProtocol};
@@ -120,6 +120,12 @@ pub struct FlowSnapshot {
     pub outbound_chain: Vec<String>,
     /// Measured outbound dial handshake latency in milliseconds.
     pub handshake_ms: Option<u64>,
+    /// Resolved concrete destination IP address, when known (V009).
+    pub dst_ip: Option<IpAddr>,
+    /// Phase-2 DNS resolution duration in milliseconds when DNS was invoked during routing (V009).
+    pub dns_resolve_ms: Option<u64>,
+    /// Time from flow registration (dial completion) to first received byte in milliseconds (V009).
+    pub first_byte_ms: Option<u64>,
     /// Cumulative bytes transmitted from client to outbound.
     pub tx_bytes: u64,
     /// Cumulative bytes received from outbound to client.
@@ -149,6 +155,10 @@ struct ActiveFlowEntry {
     eval_micros: u64,
     outbound_chain: Vec<String>,
     handshake_ms: AtomicU64,
+    dst_ip: Mutex<Option<IpAddr>>,
+    dns_resolve_ms: AtomicU64,
+    dial_ready_at: Instant,
+    first_byte_ms: AtomicU64,
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
     started_unix_ms: u64,
@@ -156,17 +166,21 @@ struct ActiveFlowEntry {
     cancel_tx: watch::Sender<bool>,
 }
 
-/// Sentinel stored in [`ActiveFlowEntry::handshake_ms`] when handshake latency is not yet recorded.
-const NO_HANDSHAKE_MS: u64 = u64::MAX;
+/// Sentinel stored in optional millisecond timing atomics when not yet recorded.
+const NO_TIMING_MS: u64 = u64::MAX;
 
 impl ActiveFlowEntry {
     fn snapshot(&self, active: bool, closed_unix_ms: Option<u64>) -> FlowSnapshot {
         let raw_hs = self.handshake_ms.load(Ordering::Relaxed);
-        let handshake_ms = if raw_hs == NO_HANDSHAKE_MS {
-            None
-        } else {
-            Some(raw_hs)
-        };
+        let handshake_ms = (raw_hs != NO_TIMING_MS).then_some(raw_hs);
+        let raw_dns = self.dns_resolve_ms.load(Ordering::Relaxed);
+        let dns_resolve_ms = (raw_dns != NO_TIMING_MS).then_some(raw_dns);
+        let raw_fb = self.first_byte_ms.load(Ordering::Relaxed);
+        let first_byte_ms = (raw_fb != NO_TIMING_MS).then_some(raw_fb);
+        let dst_ip = *self
+            .dst_ip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         FlowSnapshot {
             flow_id: self.flow_id,
             active,
@@ -187,6 +201,9 @@ impl ActiveFlowEntry {
             eval_micros: self.eval_micros,
             outbound_chain: self.outbound_chain.clone(),
             handshake_ms,
+            dst_ip,
+            dns_resolve_ms,
+            first_byte_ms,
             tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
             rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
             started_unix_ms: self.started_unix_ms,
@@ -271,6 +288,7 @@ impl FlowTracker {
     pub fn register_flow(self: &Arc<Self>, init: FlowInit) -> (FlowHandle, watch::Receiver<bool>) {
         let flow_id = self.next_flow_id.fetch_add(1, Ordering::Relaxed);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let initial_dst_ip = init.target.host.as_ip();
         let entry = Arc::new(ActiveFlowEntry {
             flow_id,
             protocol: init.protocol,
@@ -289,7 +307,11 @@ impl FlowTracker {
             rule_set_line: init.rule_set_line,
             eval_micros: init.eval_micros,
             outbound_chain: init.outbound_chain,
-            handshake_ms: AtomicU64::new(init.handshake_ms.unwrap_or(NO_HANDSHAKE_MS)),
+            handshake_ms: AtomicU64::new(init.handshake_ms.unwrap_or(NO_TIMING_MS)),
+            dst_ip: Mutex::new(initial_dst_ip),
+            dns_resolve_ms: AtomicU64::new(NO_TIMING_MS),
+            dial_ready_at: Instant::now(),
+            first_byte_ms: AtomicU64::new(NO_TIMING_MS),
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             started_unix_ms: now_unix_ms(),
@@ -314,6 +336,7 @@ impl FlowTracker {
         let flow_id = self.next_flow_id.fetch_add(1, Ordering::Relaxed);
         self.totals.rejected_count.fetch_add(1, Ordering::Relaxed);
         let now = now_unix_ms();
+        let dst_ip = init.target.host.as_ip();
         let snapshot = FlowSnapshot {
             flow_id,
             active: false,
@@ -334,6 +357,9 @@ impl FlowTracker {
             eval_micros: init.eval_micros,
             outbound_chain: init.outbound_chain,
             handshake_ms: None,
+            dst_ip,
+            dns_resolve_ms: None,
+            first_byte_ms: None,
             tx_bytes: 0,
             rx_bytes: 0,
             started_unix_ms: now,
@@ -390,6 +416,14 @@ impl FlowTracker {
     /// Returns `(active_tcp_flows, active_udp_flows)`.
     #[must_use]
     pub fn active_counts(&self) -> (usize, usize) {
+        let (tcp, udp, _) = self.flow_table_counts();
+        (tcp, udp)
+    }
+
+    /// Returns `(active_tcp_flows, active_udp_flows, recent_closed_len)` atomically under one lock
+    /// acquisition (V009).
+    #[must_use]
+    pub fn flow_table_counts(&self) -> (usize, usize, usize) {
         let guard = self.lock_state();
         let mut tcp = 0usize;
         let mut udp = 0usize;
@@ -399,7 +433,7 @@ impl FlowTracker {
                 TransportProtocol::Udp => udp += 1,
             }
         }
-        (tcp, udp)
+        (tcp, udp, guard.recent_closed.len())
     }
 
     /// Returns snapshots of all active flows plus optionally the bounded recent closed-flow ring,
@@ -505,10 +539,22 @@ impl FlowHandle {
         }
     }
 
-    /// Records `bytes` received from the outbound and delivered to the client.
+    /// Records `bytes` received from the outbound and delivered to the client, latching
+    /// `first_byte_ms` on the first non-zero receive (V009).
     pub fn add_rx(&self, bytes: u64) {
         if bytes == 0 {
             return;
+        }
+        if self.entry.first_byte_ms.load(Ordering::Relaxed) == NO_TIMING_MS {
+            let elapsed_ms = u64::try_from(self.entry.dial_ready_at.elapsed().as_millis())
+                .unwrap_or(u64::MAX - 1)
+                .min(u64::MAX - 1);
+            let _ = self.entry.first_byte_ms.compare_exchange(
+                NO_TIMING_MS,
+                elapsed_ms,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         }
         self.entry.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
         if self.entry.is_direct {
@@ -540,7 +586,25 @@ impl FlowHandle {
 
     /// Updates the recorded outbound dial handshake duration in milliseconds.
     pub fn set_handshake_ms(&self, ms: u64) {
-        self.entry.handshake_ms.store(ms, Ordering::Relaxed);
+        self.entry
+            .handshake_ms
+            .store(ms.min(u64::MAX - 1), Ordering::Relaxed);
+    }
+
+    /// Records the resolved concrete destination IP address for this flow (V009).
+    pub fn set_dst_ip(&self, ip: IpAddr) {
+        *self
+            .entry
+            .dst_ip
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ip);
+    }
+
+    /// Records the Phase-2 DNS resolution duration in milliseconds for this flow (V009).
+    pub fn set_dns_resolve_ms(&self, ms: u64) {
+        self.entry
+            .dns_resolve_ms
+            .store(ms.min(u64::MAX - 1), Ordering::Relaxed);
     }
 
     /// Returns a live [`FlowSnapshot`] of this flow.

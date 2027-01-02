@@ -389,6 +389,16 @@ impl DnsEngine {
         &self.pool
     }
 
+    /// Returns the current number of cached upstream DNS entries retained across tiers (V009).
+    #[must_use]
+    pub fn upstream_cache_len(&self) -> usize {
+        self.upstream_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
     /// Clears ephemeral DNS state (all Fake-IP pool mappings and cached upstream IP responses),
     /// returning the number of cleared Fake-IP pool entries.
     pub fn flush_ephemeral_state(&self) -> usize {

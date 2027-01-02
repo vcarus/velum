@@ -148,6 +148,10 @@ pub struct PolicyCard {
     /// never-tested `None` in `Velum.app` and `velumctl` (`V008`).
     #[serde(default)]
     pub last_probe_failed: bool,
+    /// Whether this policy is temporarily deprioritized via runtime ephemeral `policy-avoid`
+    /// without mutating `.conf` on disk (`V009`).
+    #[serde(default)]
+    pub avoided: bool,
 }
 
 /// Live status of one member inside a `[Proxy Group]`.
@@ -171,6 +175,10 @@ pub struct GroupMemberStatus {
     /// across menu re-opens instead of reverting to untested (`V008`).
     #[serde(default)]
     pub last_probe_failed: bool,
+    /// Whether this member is temporarily deprioritized via runtime ephemeral `policy-avoid`
+    /// (`V009`).
+    #[serde(default)]
+    pub avoided: bool,
 }
 
 /// Visual summary card for one `[Proxy Group]` (`select` or `smart`).
@@ -274,6 +282,25 @@ pub struct ConnectionSnapshot {
     pub started_unix_ms: u64,
     /// Close timestamp in Unix epoch milliseconds when `active == false`.
     pub closed_unix_ms: Option<u64>,
+    /// Resolved destination IP address string when known (`V009`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_ip: Option<String>,
+    /// ISO 3166-1 alpha-2 country code from `MaxMindGeoAsn` (`V009`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_country: Option<String>,
+    /// Autonomous System Number from `MaxMindGeoAsn` (`V009`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_asn: Option<u32>,
+    /// Autonomous System organization name when available (`V009`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_as_org: Option<String>,
+    /// DNS resolution duration in milliseconds prior to outbound dialing (`V009`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_resolve_ms: Option<u64>,
+    /// Elapsed milliseconds from outbound dial completion to the first response payload byte
+    /// (`TTFB`, `V009`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_byte_ms: Option<u64>,
 }
 
 /// Surgical lossless CST mutation operation applied to a [`ProfileDocument`] (V001).
@@ -815,6 +842,24 @@ pub enum ExternalResourceKind {
     GeoIpMmdb,
 }
 
+/// Parsed `Subscription-Userinfo` quota and expiry telemetry attached to `policy-path` resources
+/// (`upload=...; download=...; total=...; expire=...`, V009).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionUsage {
+    /// Cumulative uploaded bytes reported by the subscription provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_bytes: Option<u64>,
+    /// Cumulative downloaded bytes reported by the subscription provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
+    /// Total quota bytes in the current billing window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    /// Subscription expiration timestamp in Unix epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_unix_secs: Option<u64>,
+}
+
 /// Cached status row for a remote external resource (redacts URL tokens).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalResourceStatus {
@@ -830,6 +875,9 @@ pub struct ExternalResourceStatus {
     pub fetched_unix_secs: Option<u64>,
     /// Cached HTTP `ETag` validator if provided by the origin server.
     pub etag: Option<String>,
+    /// Optional `Subscription-Userinfo` quota and expiration metadata (`V009`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_usage: Option<SubscriptionUsage>,
 }
 
 /// Redacted runtime view of one installed Surge `.sgmodule` overlay (redacts URL tokens, V001).
@@ -1255,6 +1303,194 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
+/// Hard ceiling on a single `utun` `.pcap` capture file (`32 MiB`, V009).
+pub const MAX_PCAP_CAPTURE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Hard ceiling on packets recorded in one `utun` `.pcap` session (`100_000`, V009).
+pub const MAX_PCAP_CAPTURE_PACKETS: u64 = 100_000;
+
+/// Hard ceiling on `utun` `.pcap` capture duration in seconds (`300 s`, V009).
+pub const MAX_PCAP_CAPTURE_SECS: u32 = 300;
+
+/// GeoIP Country and ASN lookup result returned by [`ControlRequest::LookupGeoIp`] (`V009`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeoIpLookupView {
+    /// Canonicalized queried IP address string.
+    pub ip: String,
+    /// ISO 3166-1 alpha-2 country code when matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// Autonomous System Number when matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<u32>,
+    /// Autonomous System organization name when matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_org: Option<String>,
+    /// `true` when a GeoIP/ASN database or static map is currently loaded in `velumd`.
+    pub database_loaded: bool,
+}
+
+/// Single audit record from a `smart` group's 200-entry site-decision ring buffer (`V009`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartDecisionEntry {
+    /// Decision timestamp in Unix epoch milliseconds.
+    pub timestamp_unix_ms: u64,
+    /// `smart` proxy group name.
+    pub group: String,
+    /// Canonical destination host or site key evaluated.
+    pub target_host: String,
+    /// Previously sticky member name for this site, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_policy: Option<String>,
+    /// Chosen member policy name.
+    pub chosen_policy: String,
+    /// Concise selection reason (`"initial"`, `"sticky"`, `"faster_candidate"`,
+    /// `"failover_cooldown"`, or `"avoided_deprioritized"`).
+    pub reason: String,
+    /// Chosen member EWMA score in milliseconds at selection time, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_ewma_ms: Option<u64>,
+}
+
+/// RFC 5389 / RFC 5780 UDP NAT mapping and filtering classification (`V009`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StunNatType {
+    /// Mapped address equals local socket address (no NAT).
+    OpenInternet,
+    /// RFC 5780 endpoint-independent mapping and endpoint-independent filtering.
+    FullCone,
+    /// Endpoint-independent mapping with address-dependent filtering.
+    RestrictedCone,
+    /// Endpoint-independent mapping with address-and-port-dependent filtering.
+    PortRestrictedCone,
+    /// Address-and-port-dependent mapping across distinct STUN destinations.
+    Symmetric,
+    /// Primary STUN server answered without RFC 5780 `OTHER-ADDRESS`; UDP relay and mapped external
+    /// endpoint succeeded.
+    UdpReachableConeOrUnknown,
+    /// Policy does not support UDP relay (`supports_udp == false`).
+    UdpUnsupported,
+    /// UDP STUN packets timed out or were blocked.
+    UdpBlocked,
+}
+
+/// Low-volume (`< 3 KiB`) active policy diagnostic report combining HTTPS egress IP trace,
+/// GeoIP/ASN attribution, and RFC 5389/5780 STUN UDP NAT classification (`V009`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyDiagnosticsReport {
+    /// Queried policy or group name.
+    pub policy: String,
+    /// Resolved outbound chain labels.
+    pub outbound_chain: Vec<String>,
+    /// Observed external TCP egress IP string, if HTTPS trace succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ip: Option<String>,
+    /// Observed trace colo or POP code (for example `"HKG"` or `"NRT"`), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_colo: Option<String>,
+    /// GeoIP ISO country code of `external_ip` (from local MMDB or trace fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_country: Option<String>,
+    /// ASN of `external_ip` from local MMDB when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_asn: Option<u32>,
+    /// AS organization name of `external_ip` from local MMDB when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_as_org: Option<String>,
+    /// End-to-end TCP/TLS egress trace duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_rtt_ms: Option<u64>,
+    /// Optional error message from the TCP egress IP trace phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_error: Option<String>,
+    /// Classified UDP NAT behavior from the STUN probe.
+    pub stun_nat_type: StunNatType,
+    /// External UDP mapped `ip:port` reported by the primary STUN server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stun_mapped_addr: Option<String>,
+    /// Measured primary STUN UDP round-trip latency in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stun_rtt_ms: Option<u64>,
+    /// Primary STUN server endpoint used for the probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stun_server: Option<String>,
+    /// Optional error message from the UDP STUN phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stun_error: Option<String>,
+}
+
+/// Status and output file summary for bounded `utun` `DLT_RAW` (linktype `101`) `.pcap` packet
+/// capture (`V009`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcapCaptureStatus {
+    /// `true` while L3 packets are actively tapped from `tun_bridge`.
+    pub active: bool,
+    /// Absolute path of the active or most recently completed `.pcap` file (`0600` mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// Packets written in the current or most recent session.
+    pub packets_written: u64,
+    /// Bytes written (including 24-byte global header and 16-byte record headers).
+    pub bytes_written: u64,
+    /// Effective byte limit for the session (`<= 32 MiB`).
+    pub max_bytes: u64,
+    /// Effective packet limit for the session (`<= 100_000`).
+    pub max_packets: u64,
+    /// Effective duration limit in seconds (`<= 300 s`).
+    pub max_duration_secs: u32,
+    /// Session start timestamp in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_unix_ms: Option<u64>,
+    /// Remaining seconds before automatic timer stop when `active == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_secs: Option<u32>,
+    /// Reason the most recent session stopped (`"manual"`, `"max_bytes"`, `"max_packets"`,
+    /// `"max_duration"`, or `"shutdown"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+}
+
+/// Process memory footprint and internal table cardinality snapshot returned by
+/// [`ControlRequest::GetEnginePerformance`] (`V009`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnginePerformanceReport {
+    /// Daemon uptime in seconds.
+    pub uptime_secs: u64,
+    /// Kernel physical memory footprint in bytes (`ri_phys_footprint` on macOS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phys_footprint_bytes: Option<u64>,
+    /// Resident set size (RSS) in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_size_bytes: Option<u64>,
+    /// Currently active TCP flow count.
+    pub active_tcp_flows: usize,
+    /// Currently active UDP flow count.
+    pub active_udp_flows: usize,
+    /// Retained recently closed flow entries in `ConnectionTracker`.
+    pub retained_closed_flows: usize,
+    /// Currently allocated domains in the Fake-IP LRU pool.
+    pub fake_ip_allocated: usize,
+    /// Maximum capacity of the Fake-IP LRU pool.
+    pub fake_ip_capacity: usize,
+    /// Currently cached positive/negative entries in the DNS response cache.
+    pub dns_cache_entries: usize,
+    /// Compiled rule count in the active rule engine snapshot.
+    pub compiled_rules: usize,
+    /// Active ephemeral in-memory rule count (`rule temp`).
+    pub temp_rules: usize,
+    /// Active runtime-avoided policy count (`policy-avoid`).
+    pub avoided_policies: usize,
+    /// Retained `smart` group decision audit entries.
+    pub smart_decision_entries: usize,
+    /// Retained redacted log entries in memory.
+    pub retained_logs: usize,
+    /// `true` when a GeoIP/ASN database or map is currently loaded.
+    pub geoip_loaded: bool,
+    /// `true` while a bounded `utun` `.pcap` capture is active.
+    pub pcap_active: bool,
+}
+
 /// Structured machine-readable RPC error category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1540,6 +1776,64 @@ pub enum ControlRequest {
         #[serde(default)]
         activate: bool,
     },
+    /// Look up GeoIP Country, ASN, and AS organization for an IPv4 or IPv6 literal (`V009`).
+    LookupGeoIp {
+        /// IPv4 or IPv6 address literal.
+        ip: String,
+    },
+    /// Add (`avoided = true`) or remove (`avoided = false`) a policy in the runtime ephemeral
+    /// `policy-avoid` set across all `smart` groups without mutating `.conf` on disk (`V009`).
+    SetPolicyAvoided {
+        /// Target leaf policy name.
+        policy: String,
+        /// `true` to deprioritize, `false` to restore normal ranking.
+        avoided: bool,
+    },
+    /// Clear all active runtime `policy-avoid` entries (`V009`).
+    ClearAvoidedPolicies,
+    /// List all currently avoided policy names sorted lexicographically (`V009`).
+    ListAvoidedPolicies,
+    /// Return recent `smart` group site-selection decisions ordered newest-first (`V009`).
+    ListSmartDecisions {
+        /// Optional exact `smart` group filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        /// Maximum entries to return (`0` defaults to `100`).
+        #[serde(default)]
+        limit: usize,
+    },
+    /// Run a low-volume (`< 3 KiB`) active policy diagnostic combining external egress IP trace,
+    /// GeoIP/ASN lookup, and RFC 5389/5780 STUN UDP NAT classification (`V009`).
+    DiagnosePolicy {
+        /// Target policy or group name.
+        policy: String,
+        /// Optional trace URL override (`http://127.0.0.1:...` supported for deterministic tests).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_url: Option<String>,
+        /// Optional primary STUN `host:port` override (defaults to `stun.cloudflare.com:3478`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stun_server: Option<String>,
+    },
+    /// Start a bounded zero-MITM `DLT_RAW` (linktype `101`) `.pcap` packet capture on `utun`
+    /// (`V009`).
+    StartPcapCapture {
+        /// Maximum capture file bytes (clamped to `<= 32 MiB`, default `8 MiB`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+        /// Maximum packets captured (clamped to `<= 100_000`, default `10_000`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_packets: Option<u64>,
+        /// Automatic stop timeout in seconds (clamped to `1..=300`, default `60`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_secs: Option<u32>,
+    },
+    /// Stop an active `utun` `.pcap` packet capture session immediately (`V009`).
+    StopPcapCapture,
+    /// Query current or most recent `utun` `.pcap` capture session status (`V009`).
+    GetPcapStatus,
+    /// Query daemon physical memory footprint (`phys_footprint`, RSS) and internal table counts
+    /// (`V009`).
+    GetEnginePerformance,
 }
 
 /// Tagged RPC response enum paired with [`ControlRequest`] (V001).
@@ -1651,6 +1945,26 @@ pub enum ControlResponse {
     /// Response to [`ControlRequest::GetDaemonSettings`] or
     /// [`ControlRequest::UpdateDaemonSettings`].
     DaemonSettings(DaemonSettingsView),
+    /// Response to [`ControlRequest::LookupGeoIp`] (`V009`).
+    GeoIpLookup(GeoIpLookupView),
+    /// Response to [`ControlRequest::SetPolicyAvoided`], [`ControlRequest::ClearAvoidedPolicies`],
+    /// or [`ControlRequest::ListAvoidedPolicies`] (`V009`).
+    AvoidedPolicies {
+        /// Sorted list of currently avoided policy names.
+        policies: Vec<String>,
+    },
+    /// Response to [`ControlRequest::ListSmartDecisions`] (`V009`).
+    SmartDecisions {
+        /// Recent `smart` group site-selection audit entries (newest first).
+        entries: Vec<SmartDecisionEntry>,
+    },
+    /// Response to [`ControlRequest::DiagnosePolicy`] (`V009`).
+    PolicyDiagnostics(PolicyDiagnosticsReport),
+    /// Response to [`ControlRequest::StartPcapCapture`], [`ControlRequest::StopPcapCapture`], or
+    /// [`ControlRequest::GetPcapStatus`] (`V009`).
+    PcapStatus(PcapCaptureStatus),
+    /// Response to [`ControlRequest::GetEnginePerformance`] (`V009`).
+    EnginePerformance(EnginePerformanceReport),
     /// Structured error response.
     Error {
         /// Machine-readable error category.

@@ -521,6 +521,15 @@ public struct DecisionInspectorView: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         detailRow("Target", "\(conn.targetHost):\(conn.targetPort)")
+                        if let dstIp = conn.dstIp, !dstIp.isEmpty {
+                            detailRow("Destination IP", dstIp)
+                        }
+                        if conn.dstCountry != nil
+                            || conn.dstAsn != nil
+                            || !(conn.dstAsOrg ?? "").isEmpty
+                        {
+                            geoIpAttributionRow(conn)
+                        }
                         detailRow(
                             "Process / PID",
                             conn.processPid.map { "\(conn.processName ?? "Unknown") (\($0))" }
@@ -553,6 +562,9 @@ public struct DecisionInspectorView: View {
                         let hs = conn.handshakeMs.map { "\($0) ms" } ?? "--"
                         let rtt = conn.rttMs.map { "\($0) ms" } ?? "--"
                         detailRow("Handshake / RTT", "\(hs) / \(rtt)")
+                        if let waterfall = flowTimingWaterfall(for: conn) {
+                            timingWaterfallCard(waterfall)
+                        }
                     }
 
                     Divider()
@@ -624,6 +636,107 @@ public struct DecisionInspectorView: View {
             hops.append(iface)
         }
         return hops.isEmpty ? [conn.ruleAction] : hops
+    }
+
+    private func geoIpAttributionRow(_ conn: ConnectionSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("GeoIP / ASN")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 5) {
+                if let country = conn.dstCountry, !country.isEmpty {
+                    CapabilityChip(country, tint: .blue)
+                }
+                if let asn = conn.dstAsn {
+                    CapabilityChip("AS\(asn)", tint: .indigo)
+                }
+                if let org = conn.dstAsOrg, !org.isEmpty {
+                    Text(org)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+    }
+
+    private func flowTimingWaterfall(for conn: ConnectionSnapshot) -> VelumTimingWaterfall? {
+        let hasAnyPhase =
+            conn.dnsResolveMs != nil
+            || conn.handshakeMs != nil
+            || conn.firstByteMs != nil
+            || conn.evalMicros > 0
+        guard hasAnyPhase else { return nil }
+        return VelumTimingWaterfall(
+            dnsResolveMs: conn.dnsResolveMs,
+            evalMicros: conn.evalMicros,
+            handshakeMs: conn.handshakeMs,
+            firstByteMs: conn.firstByteMs
+        )
+    }
+
+    private func timingWaterfallCard(_ waterfall: VelumTimingWaterfall) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("Timing Waterfall")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(
+                    waterfall.totalMicros < 1_000
+                        ? "\(waterfall.totalMicros) us"
+                        : "\(waterfall.totalMicros / 1_000) ms"
+                )
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+
+            GeometryReader { geo in
+                HStack(spacing: 1.5) {
+                    ForEach(waterfall.segments) { seg in
+                        Rectangle()
+                            .fill(waterfallColor(seg.kind))
+                            .frame(width: max(geo.size.width * CGFloat(seg.fraction) - 1.5, 3))
+                    }
+                }
+            }
+            .frame(height: 8)
+            .clipShape(Capsule())
+
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), alignment: .leading),
+                    GridItem(.flexible(), alignment: .leading),
+                ],
+                alignment: .leading,
+                spacing: 4
+            ) {
+                ForEach(waterfall.segments) { seg in
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(waterfallColor(seg.kind))
+                            .frame(width: 6, height: 6)
+                        Text(seg.kind.displayLabel)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Text(seg.formattedDuration)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
+        }
+        .velumWell(padding: 8)
+    }
+
+    private func waterfallColor(_ kind: VelumTimingWaterfall.StageKind) -> Color {
+        switch kind {
+        case .dns: return .blue
+        case .rule: return .purple
+        case .dial: return .orange
+        case .ttfb: return .green
+        }
     }
 
     private func detailRow(_ label: String, _ value: String) -> some View {

@@ -1877,3 +1877,201 @@ fn smart_group_two_member_exhaustive_bfs_non_starvation_and_recovery_reclamation
     assert!(saw_recovery_reclamation);
     assert!(visited.len() >= 20);
 }
+
+#[tokio::test]
+async fn smart_group_three_tier_avoid_ranking_decision_log_and_reload_persistence() {
+    let a = MockDialer::new(
+        "NodeA",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+    let b = MockDialer::new(
+        "NodeB",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+    let c = MockDialer::new(
+        "NodeC",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::FailPreConnect("unused"),
+    );
+    let flaky = MockDialer::new(
+        "Flaky",
+        TcpBehavior::FailPreConnect("down"),
+        UdpBehavior::FailPreConnect("down"),
+    );
+
+    let build_reg = || {
+        PolicyRegistry::build(
+            dialers(&[&a, &b, &c, &flaky]),
+            vec![
+                GroupSpec {
+                    name: "SEL".into(),
+                    kind: GroupKind::Select,
+                    members: vec!["NodeA".into(), "NodeB".into()],
+                    include_other_groups: Vec::new(),
+                    smart_config: None,
+                    member_priorities: HashMap::new(),
+                    priority_resolver: None,
+                    recovery_probe: None,
+                    hidden: false,
+                    test_url: None,
+                    test_udp: None,
+                    test_udp_domain: None,
+                },
+                GroupSpec {
+                    name: "SMART".into(),
+                    kind: GroupKind::Smart,
+                    members: vec![
+                        "NodeA".into(),
+                        "NodeB".into(),
+                        "NodeC".into(),
+                        "Flaky".into(),
+                    ],
+                    include_other_groups: Vec::new(),
+                    smart_config: Some(SmartConfig {
+                        ewma_alpha: 1.0,
+                        tolerance_ms: 50.0,
+                        base_cooldown: Duration::from_secs(30),
+                        max_cooldown: Duration::from_secs(60),
+                        ..SmartConfig::default()
+                    }),
+                    member_priorities: HashMap::new(),
+                    priority_resolver: None,
+                    recovery_probe: None,
+                    hidden: false,
+                    test_url: None,
+                    test_udp: None,
+                    test_udp_domain: None,
+                },
+            ],
+            &BTreeMap::new(),
+        )
+        .expect("build registry")
+    };
+
+    let reg = build_reg();
+    let smart = reg.get_smart("SMART").expect("SMART");
+
+    // Seed latencies: NodeA (10ms) < NodeB (40ms) < NodeC (90ms), and put Flaky in cooldown.
+    smart.record_probe_rtt("NodeA", Duration::from_millis(10));
+    smart.record_probe_rtt("NodeB", Duration::from_millis(40));
+    smart.record_probe_rtt("NodeC", Duration::from_millis(90));
+    smart.record_failure("Flaky");
+
+    // 1. Initial dial selects NodeA with reason "initial".
+    let target = example_target();
+    let _ = smart.dial_tcp(&target, b"hi").await.expect("initial dial");
+    let decs = reg.recent_smart_decisions(Some("SMART"), 10);
+    assert_eq!(decs.len(), 1);
+    assert_eq!(decs[0].chosen_policy.as_ref(), "NodeA");
+    assert_eq!(decs[0].previous_policy, None);
+    assert_eq!(decs[0].reason, "initial");
+
+    // 2. Second dial stays on NodeA with reason "sticky".
+    let _ = smart.dial_tcp(&target, b"hi").await.expect("sticky dial");
+    let decs = reg.recent_smart_decisions(Some("SMART"), 10);
+    assert_eq!(decs[0].chosen_policy.as_ref(), "NodeA");
+    assert_eq!(decs[0].previous_policy.as_deref(), Some("NodeA"));
+    assert_eq!(decs[0].reason, "sticky");
+
+    // 3. Marking incumbent NodeA avoided immediately displaces it to Tier 2 behind NodeB & NodeC,
+    //    ahead of cooling Flaky (Tier 3), and snapshots reflect avoided on both Select and Smart.
+    assert_eq!(
+        reg.set_policy_avoided("NodeA", true),
+        vec!["NodeA".to_owned()]
+    );
+    assert!(reg.is_policy_avoided("NodeA"));
+    let ranked: Vec<String> = smart
+        .rank_candidates()
+        .into_iter()
+        .map(|m| m.name().to_owned())
+        .collect();
+    assert_eq!(ranked, vec!["NodeB", "NodeC", "NodeA", "Flaky"]);
+
+    let sel_snap = reg.group_snapshot("SEL").expect("SEL snap");
+    assert!(sel_snap.members[0].avoided);
+    assert!(!sel_snap.members[1].avoided);
+    let smart_snap = reg.group_snapshot("SMART").expect("SMART snap");
+    assert!(smart_snap.members[0].avoided);
+    assert!(!smart_snap.members[1].avoided);
+
+    // Dialing now chooses NodeB with reason "avoided_deprioritized".
+    let _ = smart
+        .dial_tcp(&target, b"hi")
+        .await
+        .expect("avoided_deprioritized dial");
+    let decs = reg.recent_smart_decisions(Some("SMART"), 10);
+    assert_eq!(decs[0].chosen_policy.as_ref(), "NodeB");
+    assert_eq!(decs[0].previous_policy.as_deref(), Some("NodeA"));
+    assert_eq!(decs[0].reason, "avoided_deprioritized");
+
+    // 4. Faster candidate beats incumbent by > tolerance_ms -> "faster_candidate".
+    smart.record_probe_rtt("NodeB", Duration::from_millis(200));
+    smart.record_probe_rtt("NodeC", Duration::from_millis(10));
+    let _ = smart
+        .dial_tcp(&target, b"hi")
+        .await
+        .expect("faster_candidate dial");
+    let decs = reg.recent_smart_decisions(Some("SMART"), 10);
+    assert_eq!(decs[0].chosen_policy.as_ref(), "NodeC");
+    assert_eq!(decs[0].previous_policy.as_deref(), Some("NodeB"));
+    assert_eq!(decs[0].reason, "faster_candidate");
+
+    // 5. All-avoided non-blackhole fallback: avoiding all healthy members still ranks them by score
+    //    ahead of cooling Flaky.
+    reg.set_policy_avoided("NodeB", true);
+    reg.set_policy_avoided("NodeC", true);
+    assert_eq!(
+        reg.avoided_policies(),
+        vec!["NodeA".to_owned(), "NodeB".to_owned(), "NodeC".to_owned()]
+    );
+    let all_avoided_ranked: Vec<String> = smart
+        .rank_candidates()
+        .into_iter()
+        .map(|m| m.name().to_owned())
+        .collect();
+    assert_eq!(all_avoided_ranked.len(), 4);
+    assert_eq!(all_avoided_ranked[3], "Flaky");
+
+    // 6. Failover cooldown reason when candidate 0 fails and candidate 1 succeeds.
+    assert!(reg.clear_avoided_policies().is_empty());
+    smart.record_probe_rtt("Flaky", Duration::from_millis(1));
+    smart.record_probe_rtt("NodeA", Duration::from_millis(100));
+    smart.record_probe_rtt("NodeB", Duration::from_millis(200));
+    smart.record_probe_rtt("NodeC", Duration::from_millis(300));
+    let _ = smart
+        .dial_tcp(&target, b"hi")
+        .await
+        .expect("failover from Flaky to NodeA");
+    let decs = reg.recent_smart_decisions(Some("SMART"), 10);
+    assert_eq!(decs[0].chosen_policy.as_ref(), "NodeA");
+    assert_eq!(decs[0].reason, "failover_cooldown");
+
+    // 7. Ring buffer cap at MAX_SMART_DECISION_LOG (200) and reload export/import preservation.
+    for _ in 0..210 {
+        let _ = smart.dial_tcp(&target, b"hi").await.expect("ring fill");
+    }
+    assert_eq!(reg.smart_decision_count(), crate::MAX_SMART_DECISION_LOG);
+    assert_eq!(
+        reg.recent_smart_decisions(None, 500).len(),
+        crate::MAX_SMART_DECISION_LOG
+    );
+
+    reg.set_policy_avoided("NodeB", true);
+    let exported_avoid = reg.avoided_policies();
+    let exported_decisions = reg.export_smart_decisions();
+
+    let reg2 = build_reg();
+    reg2.import_avoided_policies(&exported_avoid);
+    reg2.import_smart_decisions(exported_decisions.clone());
+    assert_eq!(reg2.avoided_policies(), vec!["NodeB".to_owned()]);
+    assert_eq!(reg2.smart_decision_count(), crate::MAX_SMART_DECISION_LOG);
+    assert_eq!(reg2.export_smart_decisions(), exported_decisions);
+}

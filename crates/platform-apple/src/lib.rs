@@ -41,4 +41,6 @@ pub use peer_auth::{
     CS_DEBUGGED, CS_HARD, CS_KILL, CS_RUNTIME, CS_VALID, PeerAuthError, PeerAuthPolicy,
     REQUIRED_HARDENED_CS_FLAGS, VerifiedPeer, verify_cdhash_constant_time, verify_unix_peer,
 };
-pub use process::{ProcessInfo, lookup_local_socket_process};
+pub use process::{
+    ProcessInfo, ProcessMemoryStats, current_process_memory_stats, lookup_local_socket_process,
+};

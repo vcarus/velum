@@ -2118,3 +2118,462 @@ final class V008DesignSystemAndAdaptiveStoreTests: XCTestCase {
         XCTAssertEqual(prefs.proxyWarnRttMs, 500)
     }
 }
+
+private actor MockV009ControlTransport: VelumControlTransport {
+    private var avoided: Set<String> = []
+    private var pcapActive: Bool = false
+    private var pcapPackets: UInt64 = 0
+    private var pcapBytes: UInt64 = 0
+    private var pcapStopReason: String? = nil
+    private var pcapPath: String? = nil
+
+    func send(_ request: ControlRequest) async throws -> ControlResponse {
+        switch request {
+        case .listPolicies:
+            let card = PolicyCard(
+                name: "HK01",
+                kind: "bauta",
+                tcpRttMs: 42,
+                avoided: avoided.contains("HK01")
+            )
+            let member = GroupMemberStatus(
+                name: "HK01",
+                protocolChips: ["bauta"],
+                tcpRttMs: 42,
+                avoided: avoided.contains("HK01")
+            )
+            let group = ProxyGroupCard(
+                name: "Smart",
+                kind: .smart,
+                selected: "HK01",
+                members: [member]
+            )
+            return .policies(PoliciesSnapshot(groups: [group], proxies: [card]))
+        case let .setPolicyAvoided(policy, isAvoided):
+            if isAvoided {
+                avoided.insert(policy)
+            } else {
+                avoided.remove(policy)
+            }
+            return .avoidedPolicies(avoided.sorted())
+        case .clearAvoidedPolicies:
+            avoided.removeAll()
+            return .avoidedPolicies([])
+        case .listAvoidedPolicies:
+            return .avoidedPolicies(avoided.sorted())
+        case let .listSmartDecisions(group, _):
+            let all = [
+                SmartDecisionEntry(
+                    timestampUnixMs: 1_750_000_001_000,
+                    group: "Smart",
+                    targetHost: "api.example.com",
+                    previousPolicy: "JP01",
+                    chosenPolicy: "HK01",
+                    reason: "ewma_improved",
+                    chosenEwmaMs: 38
+                ),
+                SmartDecisionEntry(
+                    timestampUnixMs: 1_750_000_002_000,
+                    group: "Media",
+                    targetHost: "cdn.example.net",
+                    previousPolicy: nil,
+                    chosenPolicy: "SG01",
+                    reason: "initial_pick",
+                    chosenEwmaMs: 55
+                ),
+            ]
+            let filtered = group.map { g in all.filter { $0.group == g } } ?? all
+            return .smartDecisions(filtered)
+        case let .diagnosePolicy(policy, _, _):
+            return .policyDiagnostics(
+                PolicyDiagnosticsReport(
+                    policy: policy,
+                    outboundChain: ["Smart", policy],
+                    externalIp: "203.0.113.42",
+                    traceColo: "HKG",
+                    externalCountry: "HK",
+                    externalAsn: 13335,
+                    externalAsOrg: "Example Cloud",
+                    httpRttMs: 64,
+                    stunNatType: .fullCone,
+                    stunMappedAddr: "203.0.113.42:54321",
+                    stunRttMs: 31,
+                    stunServer: "stun.example.net:3478"
+                )
+            )
+        case let .lookupGeoIp(ip):
+            return .geoIpLookup(
+                GeoIpLookupView(
+                    ip: ip,
+                    country: "JP",
+                    asn: 2497,
+                    asOrg: "IIJ",
+                    databaseLoaded: true
+                )
+            )
+        case let .startPcapCapture(maxBytes, maxPackets, durationSecs):
+            pcapActive = true
+            pcapPackets = 42
+            pcapBytes = 32_768
+            pcapStopReason = nil
+            pcapPath = "/var/tmp/velum-capture-test.pcap"
+            return .pcapStatus(
+                PcapCaptureStatus(
+                    active: true,
+                    filePath: pcapPath,
+                    packetsWritten: pcapPackets,
+                    bytesWritten: pcapBytes,
+                    maxBytes: maxBytes ?? 8 * 1024 * 1024,
+                    maxPackets: maxPackets ?? 10_000,
+                    maxDurationSecs: durationSecs ?? 60,
+                    startedUnixMs: 1_750_000_000_000,
+                    remainingSecs: durationSecs ?? 60,
+                    stopReason: nil
+                )
+            )
+        case .stopPcapCapture:
+            pcapActive = false
+            pcapStopReason = "user_stopped"
+            return .pcapStatus(
+                PcapCaptureStatus(
+                    active: false,
+                    filePath: pcapPath,
+                    packetsWritten: pcapPackets,
+                    bytesWritten: pcapBytes,
+                    maxBytes: 8 * 1024 * 1024,
+                    maxPackets: 10_000,
+                    maxDurationSecs: 60,
+                    startedUnixMs: 1_750_000_000_000,
+                    remainingSecs: 0,
+                    stopReason: pcapStopReason
+                )
+            )
+        case .getPcapStatus:
+            return .pcapStatus(
+                PcapCaptureStatus(
+                    active: pcapActive,
+                    filePath: pcapPath,
+                    packetsWritten: pcapPackets,
+                    bytesWritten: pcapBytes,
+                    stopReason: pcapStopReason
+                )
+            )
+        case .getEnginePerformance:
+            return .enginePerformance(
+                EnginePerformanceReport(
+                    uptimeSecs: 3_600,
+                    physFootprintBytes: 24 * 1024 * 1024,
+                    residentSizeBytes: 31 * 1024 * 1024,
+                    activeTcpFlows: 18,
+                    activeUdpFlows: 4,
+                    retainedClosedFlows: 120,
+                    fakeIpAllocated: 64,
+                    fakeIpCapacity: 65_534,
+                    dnsCacheEntries: 92,
+                    compiledRules: 420,
+                    tempRules: 3,
+                    avoidedPolicies: avoided.count,
+                    smartDecisionEntries: 12,
+                    retainedLogs: 256,
+                    geoipLoaded: true,
+                    pcapActive: pcapActive
+                )
+            )
+        default:
+            return .ok
+        }
+    }
+}
+
+final class V009ObservabilityAndDiagnosticsTests: XCTestCase {
+    func testV009WireModelsAndControlEnvelopeRoundTrips() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let usage = SubscriptionUsage(
+            uploadBytes: 1_073_741_824,
+            downloadBytes: 3_221_225_472,
+            totalBytes: 10_737_418_240,
+            expireUnixSecs: 1_893_456_000
+        )
+        let resource = ExternalResourceStatus(
+            name: "ProviderA",
+            kind: .policyPath,
+            urlRedacted: "https://example.com/sub?token=***",
+            entryCount: 24,
+            fetchedUnixSecs: 1_750_000_000,
+            etag: "\"v1\"",
+            subscriptionUsage: usage
+        )
+        let decodedResource = try decoder.decode(
+            ExternalResourceStatus.self,
+            from: try encoder.encode(resource)
+        )
+        XCTAssertEqual(decodedResource, resource)
+        XCTAssertEqual(decodedResource.subscriptionUsage?.usedBytes, 4_294_967_296)
+        XCTAssertEqual(decodedResource.subscriptionUsage?.remainingBytes, 6_442_450_944)
+        XCTAssertEqual(decodedResource.subscriptionUsage?.usedFraction ?? 0, 0.4, accuracy: 0.0001)
+
+        let conn = ConnectionSnapshot(
+            flowId: 99,
+            active: true,
+            protocolKind: .tcp,
+            inbound: .tun,
+            targetHost: "edge.example.com",
+            targetPort: 443,
+            ruleAction: "Smart",
+            ruleSummary: "DOMAIN-SUFFIX,example.com,Smart",
+            ruleIndex: 1,
+            ruleLine: 12,
+            evalMicros: 15,
+            outboundChain: ["Smart", "HK01"],
+            handshakeMs: 42,
+            rttMs: 44,
+            dstIp: "203.0.113.9",
+            dstCountry: "HK",
+            dstAsn: 13335,
+            dstAsOrg: "Example Net",
+            dnsResolveMs: 8,
+            firstByteMs: 65
+        )
+        let decodedConn = try decoder.decode(
+            ConnectionSnapshot.self,
+            from: try encoder.encode(conn)
+        )
+        XCTAssertEqual(decodedConn, conn)
+
+        let avoidedCard = PolicyCard(name: "HK01", kind: "bauta", avoided: true)
+        XCTAssertEqual(
+            try decoder.decode(PolicyCard.self, from: try encoder.encode(avoidedCard)),
+            avoidedCard
+        )
+        let avoidedMember = GroupMemberStatus(name: "HK01", avoided: true)
+        XCTAssertEqual(
+            try decoder.decode(GroupMemberStatus.self, from: try encoder.encode(avoidedMember)),
+            avoidedMember
+        )
+
+        let requests: [ControlRequest] = [
+            .lookupGeoIp(ip: "203.0.113.1"),
+            .setPolicyAvoided(policy: "HK01", avoided: true),
+            .clearAvoidedPolicies,
+            .listAvoidedPolicies,
+            .listSmartDecisions(group: "Smart", limit: 50),
+            .diagnosePolicy(
+                policy: "HK01",
+                traceUrl: "https://example.com/trace",
+                stunServer: "stun.example.net:3478"
+            ),
+            .startPcapCapture(maxBytes: 4_194_304, maxPackets: 5_000, durationSecs: 45),
+            .stopPcapCapture,
+            .getPcapStatus,
+            .getEnginePerformance,
+        ]
+        for req in requests {
+            let decoded = try decoder.decode(ControlRequest.self, from: try encoder.encode(req))
+            XCTAssertEqual(decoded, req)
+        }
+
+        let responses: [ControlResponse] = [
+            .geoIpLookup(
+                GeoIpLookupView(
+                    ip: "203.0.113.1",
+                    country: "US",
+                    asn: 64512,
+                    asOrg: "Example ASN",
+                    databaseLoaded: true
+                )
+            ),
+            .avoidedPolicies(["HK01", "JP02"]),
+            .smartDecisions([
+                SmartDecisionEntry(
+                    timestampUnixMs: 1_750_000_000_000,
+                    group: "Smart",
+                    targetHost: "example.com",
+                    previousPolicy: "JP01",
+                    chosenPolicy: "HK01",
+                    reason: "cooldown_failover",
+                    chosenEwmaMs: 41
+                )
+            ]),
+            .policyDiagnostics(
+                PolicyDiagnosticsReport(
+                    policy: "HK01",
+                    outboundChain: ["HK01"],
+                    externalIp: "203.0.113.42",
+                    traceColo: "HKG",
+                    externalCountry: "HK",
+                    externalAsn: 13335,
+                    externalAsOrg: "Example",
+                    httpRttMs: 55,
+                    stunNatType: .portRestrictedCone,
+                    stunMappedAddr: "203.0.113.42:50000",
+                    stunRttMs: 28,
+                    stunServer: "stun.example.net:3478"
+                )
+            ),
+            .pcapStatus(
+                PcapCaptureStatus(
+                    active: true,
+                    filePath: "/var/tmp/test.pcap",
+                    packetsWritten: 128,
+                    bytesWritten: 65_536,
+                    remainingSecs: 52
+                )
+            ),
+            .enginePerformance(
+                EnginePerformanceReport(
+                    uptimeSecs: 900,
+                    physFootprintBytes: 18_000_000,
+                    residentSizeBytes: 22_000_000,
+                    activeTcpFlows: 10,
+                    activeUdpFlows: 2,
+                    retainedClosedFlows: 50,
+                    fakeIpAllocated: 32,
+                    fakeIpCapacity: 65_534,
+                    dnsCacheEntries: 44,
+                    compiledRules: 300,
+                    tempRules: 2,
+                    avoidedPolicies: 1,
+                    smartDecisionEntries: 8,
+                    retainedLogs: 128,
+                    geoipLoaded: true,
+                    pcapActive: true
+                )
+            ),
+        ]
+        for resp in responses {
+            let decoded = try decoder.decode(ControlResponse.self, from: try encoder.encode(resp))
+            XCTAssertEqual(decoded, resp)
+        }
+
+        XCTAssertTrue(StunNatType.fullCone.isHealthyForQuicAndGaming)
+        XCTAssertFalse(StunNatType.symmetric.isHealthyForQuicAndGaming)
+        XCTAssertFalse(StunNatType.udpBlocked.isHealthyForQuicAndGaming)
+    }
+
+    func testTimingWaterfallAndSubscriptionFormatterEdgeCases() {
+        XCTAssertNil(
+            VelumTimingWaterfall(
+                dnsResolveMs: nil,
+                evalMicros: nil,
+                handshakeMs: nil,
+                firstByteMs: nil
+            )
+        )
+
+        let full = VelumTimingWaterfall(
+            dnsResolveMs: 10,
+            evalMicros: 5,
+            handshakeMs: 40,
+            firstByteMs: 50
+        )
+        XCTAssertNotNil(full)
+        if let full {
+            XCTAssertEqual(full.segments.count, 4)
+            XCTAssertEqual(full.totalMicros, 100_005)
+            let fractionSum = full.segments.reduce(0.0) { $0 + $1.fraction }
+            XCTAssertEqual(fractionSum, 1.0, accuracy: 1e-6)
+            // Rule stage at 5 us still receives a visible non-zero floor fraction.
+            let ruleSeg = full.segments.first(where: { $0.kind == .rule })
+            XCTAssertGreaterThan(ruleSeg?.fraction ?? 0, 0.03)
+            XCTAssertEqual(ruleSeg?.formattedDuration, "5 us")
+            XCTAssertEqual(full.segments.first(where: { $0.kind == .dns })?.formattedDuration, "10 ms")
+        }
+
+        let zeroOnly = VelumTimingWaterfall(
+            dnsResolveMs: 0,
+            evalMicros: 0,
+            handshakeMs: nil,
+            firstByteMs: nil
+        )
+        XCTAssertEqual(zeroOnly?.segments.count, 2)
+        XCTAssertEqual(zeroOnly?.segments[0].fraction ?? 0, 0.5, accuracy: 1e-6)
+
+        // Subscription-Userinfo formatting & expiry urgency buckets.
+        let withTotal = SubscriptionUsage(
+            uploadBytes: 1_073_741_824,
+            downloadBytes: 2_147_483_648,
+            totalBytes: 10_737_418_240,
+            expireUnixSecs: 1_767_225_600 // 2026-01-01 00:00:00 UTC
+        )
+        XCTAssertEqual(
+            VelumSubscriptionFormatter.quotaSummary(for: withTotal),
+            "3.00 GB / 10.00 GB"
+        )
+
+        let withoutTotal = SubscriptionUsage(uploadBytes: 2_048, downloadBytes: 4_096)
+        XCTAssertEqual(
+            VelumSubscriptionFormatter.quotaSummary(for: withoutTotal),
+            "Up 2.0 KB · Down 4.0 KB"
+        )
+
+        let emptyUsage = SubscriptionUsage()
+        XCTAssertEqual(VelumSubscriptionFormatter.quotaSummary(for: emptyUsage), "--")
+        XCTAssertNil(VelumSubscriptionFormatter.expirySummary(expireUnixSecs: nil))
+
+        let expNormal = VelumSubscriptionFormatter.expirySummary(
+            expireUnixSecs: 1_767_225_600,
+            nowUnixSecs: 1_767_225_600 - 30 * 86_400
+        )
+        XCTAssertEqual(expNormal?.text, "Exp 2026-01-01")
+        XCTAssertEqual(expNormal?.urgency, .normal)
+
+        let expSoon = VelumSubscriptionFormatter.expirySummary(
+            expireUnixSecs: 1_767_225_600,
+            nowUnixSecs: 1_767_225_600 - 3 * 86_400
+        )
+        XCTAssertEqual(expSoon?.urgency, .expiringSoon)
+
+        let expExpired = VelumSubscriptionFormatter.expirySummary(
+            expireUnixSecs: 1_767_225_600,
+            nowUnixSecs: 1_767_225_600 + 60
+        )
+        XCTAssertEqual(expExpired?.urgency, .expired)
+    }
+
+    @MainActor
+    func testVelumStoreV009AsyncWorkflows() async {
+        let mockControl = MockV009ControlTransport()
+        let mockHelper = MockHelperAdminTransport(initialMode: .disarmed)
+        let store = VelumStore(controlTransport: mockControl, helperTransport: mockHelper)
+
+        await store.setPolicyAvoided(policy: "HK01", avoided: true)
+        XCTAssertEqual(store.avoidedPolicies, ["HK01"])
+        XCTAssertEqual(store.policies.proxies.first?.avoided, true)
+        XCTAssertEqual(store.policies.groups.first?.members.first?.avoided, true)
+
+        await store.clearAvoidedPolicies()
+        XCTAssertTrue(store.avoidedPolicies.isEmpty)
+        XCTAssertEqual(store.policies.proxies.first?.avoided, false)
+
+        await store.refreshSmartDecisions(group: "Smart", limit: 50)
+        XCTAssertEqual(store.smartDecisions.count, 1)
+        XCTAssertEqual(store.smartDecisions.first?.chosenPolicy, "HK01")
+
+        let diag = await store.diagnosePolicy("HK01")
+        XCTAssertFalse(store.isDiagnosingPolicy)
+        XCTAssertEqual(diag?.externalIp, "203.0.113.42")
+        XCTAssertEqual(diag?.stunNatType, .fullCone)
+        XCTAssertEqual(store.policyDiagnostics?.traceColo, "HKG")
+
+        let geo = await store.lookupGeoIp("203.0.113.9")
+        XCTAssertEqual(geo?.country, "JP")
+        XCTAssertEqual(store.geoIpLookupResult?.asn, 2497)
+
+        await store.startPcapCapture(maxBytes: 4 * 1024 * 1024, maxPackets: 5_000, durationSecs: 60)
+        XCTAssertEqual(store.pcapStatus?.active, true)
+        XCTAssertEqual(store.pcapStatus?.packetsWritten, 42)
+        XCTAssertEqual(store.pcapStatus?.filePath, "/var/tmp/velum-capture-test.pcap")
+
+        await store.stopPcapCapture()
+        XCTAssertEqual(store.pcapStatus?.active, false)
+        XCTAssertEqual(store.pcapStatus?.stopReason, "user_stopped")
+
+        await store.refreshEnginePerformance()
+        XCTAssertEqual(store.enginePerformance?.physFootprintBytes, 24 * 1024 * 1024)
+        XCTAssertEqual(store.enginePerformance?.compiledRules, 420)
+        XCTAssertEqual(store.enginePerformance?.tempRules, 3)
+        XCTAssertNil(store.lastError)
+    }
+}

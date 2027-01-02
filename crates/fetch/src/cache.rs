@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 use velum_core_types::OutboundDialer;
 
-use crate::{FetchError, FetchOutcome, ResourceFetcher};
+use crate::{FetchError, FetchOutcome, ResourceFetcher, SubscriptionUserInfo};
 
 /// Monotonic suffix ensuring concurrent atomic temp-file writes never collide in the same process.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -30,6 +30,9 @@ pub struct CachedResourceMeta {
     pub fetched_unix_secs: u64,
     /// Exact payload length in bytes, verified on load to detect torn or truncated cache files.
     pub byte_len: u64,
+    /// Optional parsed `Subscription-Userinfo` header metadata persisted across refreshes (V009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_userinfo: Option<SubscriptionUserInfo>,
 }
 
 /// Cached resource payload and metadata pair.
@@ -164,6 +167,7 @@ impl ResourceCache {
             last_modified: fetched.last_modified,
             fetched_unix_secs: now_unix_secs(),
             byte_len: u64::try_from(fetched.body.len()).unwrap_or(u64::MAX),
+            subscription_userinfo: fetched.subscription_userinfo,
         };
         self.store(key, &fetched.body, &meta).await?;
         Ok(LoadedResource {
@@ -197,6 +201,7 @@ impl ResourceCache {
             FetchOutcome::NotModified {
                 etag,
                 last_modified,
+                subscription_userinfo,
                 ..
             } => {
                 let mut updated = existing.map(|entry| entry.meta).ok_or_else(|| {
@@ -209,6 +214,9 @@ impl ResourceCache {
                 }
                 if last_modified.is_some() {
                     updated.last_modified = last_modified;
+                }
+                if subscription_userinfo.is_some() {
+                    updated.subscription_userinfo = subscription_userinfo;
                 }
                 updated.fetched_unix_secs = now_unix_secs();
                 let (_, meta_path) = self.entry_paths(key)?;
@@ -223,6 +231,7 @@ impl ResourceCache {
                     last_modified: fetched.last_modified,
                     fetched_unix_secs: now_unix_secs(),
                     byte_len: u64::try_from(fetched.body.len()).unwrap_or(u64::MAX),
+                    subscription_userinfo: fetched.subscription_userinfo,
                 };
                 self.store(key, &fetched.body, &meta).await?;
                 Ok(RefreshOutcome::Updated(CachedResource {

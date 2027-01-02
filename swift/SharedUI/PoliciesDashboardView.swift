@@ -14,6 +14,11 @@ public struct PoliciesDashboardView: View {
         var id: String { rawValue }
     }
 
+    private struct PolicyDiagnosticTarget: Identifiable {
+        let name: String
+        var id: String { name }
+    }
+
     @State private var preferences = VelumPreferences.shared
     @State private var searchText: String = ""
     @State private var sortOrder: MemberSortOrder = .profile
@@ -23,6 +28,9 @@ public struct PoliciesDashboardView: View {
     @State private var showAddProxySheet: Bool = false
     @State private var editingGroup: ProxyGroupView? = nil
     @State private var showAddGroupSheet: Bool = false
+    @State private var showSmartDecisionsSheet: Bool = false
+    @State private var smartDecisionsInitialGroup: String? = nil
+    @State private var diagnosingPolicyTarget: PolicyDiagnosticTarget? = nil
     @FocusState private var isSearchFocused: Bool
 
     public init(store: VelumStore, navigation: VelumNavigationState? = nil) {
@@ -131,6 +139,22 @@ public struct PoliciesDashboardView: View {
                 isPresented: $showAddGroupSheet
             )
         }
+        .sheet(isPresented: $showSmartDecisionsSheet) {
+            SmartDecisionsSheet(
+                store: store,
+                initialGroup: smartDecisionsInitialGroup
+            ) {
+                showSmartDecisionsSheet = false
+            }
+        }
+        .sheet(item: $diagnosingPolicyTarget) { target in
+            PolicyDiagnosticsSheet(
+                store: store,
+                policyName: target.name
+            ) {
+                diagnosingPolicyTarget = nil
+            }
+        }
     }
 
     // MARK: - Top Outbound Mode & Filter Bar
@@ -190,6 +214,24 @@ public struct PoliciesDashboardView: View {
             .frame(width: 130)
 
             Spacer()
+
+            if !store.avoidedPolicies.isEmpty {
+                Button("Clear Avoided (\(store.avoidedPolicies.count))") {
+                    Task { await store.clearAvoidedPolicies() }
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .controlSize(.small)
+            }
+
+            if store.policies.groups.contains(where: { $0.kind == .smart }) {
+                Button("Smart Decisions...") {
+                    smartDecisionsInitialGroup = nil
+                    showSmartDecisionsSheet = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
 
             Toggle("Show Hidden", isOn: $store.showHiddenGroups)
                 #if os(macOS)
@@ -287,6 +329,15 @@ public struct PoliciesDashboardView: View {
 
                 Spacer()
 
+                if group.kind == .smart {
+                    Button("Smart Decisions...") {
+                        smartDecisionsInitialGroup = group.name
+                        showSmartDecisionsSheet = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
                 if let groupView = groupViewByName[group.name] {
                     Button("Edit") {
                         editingGroup = groupView
@@ -381,6 +432,9 @@ public struct PoliciesDashboardView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 2)
+                    if member.avoided {
+                        avoidedTagView
+                    }
                     if isSmartActive {
                         Circle()
                             .fill(Color.accentColor)
@@ -437,6 +491,26 @@ public struct PoliciesDashboardView: View {
             }
             Button("Drain Active Flows") {
                 Task { await store.drainPolicy(member.name) }
+            }
+            if member.name.caseInsensitiveCompare("REJECT") != .orderedSame {
+                Divider()
+                Button(member.avoided ? "Stop Avoiding Policy" : "Avoid Policy") {
+                    Task {
+                        await store.setPolicyAvoided(
+                            policy: member.name,
+                            avoided: !member.avoided
+                        )
+                    }
+                }
+                Button("Diagnose Policy...") {
+                    diagnosingPolicyTarget = PolicyDiagnosticTarget(name: member.name)
+                }
+            }
+            if group.kind == .smart {
+                Button("Smart Decisions...") {
+                    smartDecisionsInitialGroup = group.name
+                    showSmartDecisionsSheet = true
+                }
             }
             Divider()
             Button("Copy Policy Name") {
@@ -599,10 +673,16 @@ public struct PoliciesDashboardView: View {
             Task { await probeSinglePolicy(proxy.name, udp: false) }
         } label: {
             VStack(alignment: .leading, spacing: 3) {
-                Text(protoText)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(protoText)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    if proxy.avoided {
+                        avoidedTagView
+                    }
+                }
                 Text(proxy.name)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.primary)
@@ -635,6 +715,22 @@ public struct PoliciesDashboardView: View {
             Button("Drain Active Flows") {
                 Task { await store.drainPolicy(proxy.name) }
             }
+            if proxy.name.caseInsensitiveCompare("REJECT") != .orderedSame
+                && !proxy.kind.lowercased().hasPrefix("reject")
+            {
+                Divider()
+                Button(proxy.avoided ? "Stop Avoiding Policy" : "Avoid Policy") {
+                    Task {
+                        await store.setPolicyAvoided(
+                            policy: proxy.name,
+                            avoided: !proxy.avoided
+                        )
+                    }
+                }
+                Button("Diagnose Policy...") {
+                    diagnosingPolicyTarget = PolicyDiagnosticTarget(name: proxy.name)
+                }
+            }
             Divider()
             if let view = standaloneProxyByName[proxy.name] {
                 Button("Edit Proxy...") {
@@ -645,6 +741,352 @@ public struct PoliciesDashboardView: View {
                 }
             }
         }
+    }
+
+    private var avoidedTagView: some View {
+        Text("Avoid")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 5)
+            .frame(height: 14)
+            .background(VelumLatencyClassifier.warnFill.swiftUIColor, in: Capsule())
+    }
+}
+
+/// Modal audit sheet listing recent `SmartGroup` per-site routing switches (`V009`).
+public struct SmartDecisionsSheet: View {
+    @Bindable public var store: VelumStore
+    public let initialGroup: String?
+    public let onClose: () -> Void
+
+    @State private var selectedGroup: String = ""
+
+    public init(
+        store: VelumStore,
+        initialGroup: String? = nil,
+        onClose: @escaping () -> Void
+    ) {
+        self.store = store
+        self.initialGroup = initialGroup
+        self.onClose = onClose
+        self._selectedGroup = State(initialValue: initialGroup ?? "")
+    }
+
+    private struct IndexedDecisionRow: Identifiable {
+        let index: Int
+        let entry: SmartDecisionEntry
+        var id: String { "\(index)-\(entry.id)" }
+    }
+
+    private var indexedDecisions: [IndexedDecisionRow] {
+        store.smartDecisions.enumerated().map {
+            IndexedDecisionRow(index: $0.offset, entry: $0.element)
+        }
+    }
+
+    private var smartGroups: [String] {
+        store.policies.groups.filter { $0.kind == .smart }.map(\.name)
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Text("Smart Group Decisions")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                Picker("Group", selection: $selectedGroup) {
+                    Text("All Groups").tag("")
+                    ForEach(smartGroups, id: \.self) { name in
+                        Text(name).tag(name)
+                    }
+                }
+                .controlSize(.small)
+                .frame(maxWidth: 180)
+                .onChange(of: selectedGroup) { _, next in
+                    Task {
+                        await store.refreshSmartDecisions(
+                            group: next.isEmpty ? nil : next,
+                            limit: 100
+                        )
+                    }
+                }
+
+                Button("Refresh") {
+                    Task {
+                        await store.refreshSmartDecisions(
+                            group: selectedGroup.isEmpty ? nil : selectedGroup,
+                            limit: 100
+                        )
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("Close") { onClose() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+
+            Divider()
+
+            if store.smartDecisions.isEmpty {
+                ContentUnavailableView(
+                    "No Smart Group Decisions Recorded",
+                    systemImage: "arrow.triangle.swap"
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                #if os(macOS)
+                Table(indexedDecisions) {
+                    TableColumn("Time") { row in
+                        Text(VelumFormatters.logTimestamp(row.entry.timestampUnixMs))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .width(min: 74, ideal: 86, max: 96)
+
+                    TableColumn("Group") { row in
+                        Text(row.entry.group)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .width(min: 76, ideal: 100, max: 130)
+
+                    TableColumn("Host") { row in
+                        Text(row.entry.targetHost)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .width(min: 140, ideal: 190)
+
+                    TableColumn("Switch") { row in
+                        let prev = row.entry.previousPolicy ?? "--"
+                        Text("\(prev) -> \(row.entry.chosenPolicy)")
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .width(min: 130, ideal: 170)
+
+                    TableColumn("Reason") { row in
+                        CapabilityChip(row.entry.reason, tint: .indigo)
+                    }
+                    .width(min: 92, ideal: 118, max: 150)
+
+                    TableColumn("EWMA") { row in
+                        Text(row.entry.chosenEwmaMs.map { "\($0) ms" } ?? "--")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .width(min: 56, ideal: 68, max: 82)
+                }
+                .tableStyle(.inset(alternatesRowBackgrounds: true))
+                #else
+                List(indexedDecisions) { row in
+                    let entry = row.entry
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(entry.targetHost)
+                                .font(.caption.monospaced().weight(.medium))
+                            Spacer()
+                            Text(VelumFormatters.logTimestamp(entry.timestampUnixMs))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 6) {
+                            Text("\(entry.previousPolicy ?? "--") -> \(entry.chosenPolicy)")
+                                .font(.caption.monospaced())
+                            CapabilityChip(entry.reason, tint: .indigo)
+                            if let ewma = entry.chosenEwmaMs {
+                                Text("\(ewma) ms")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                #endif
+            }
+        }
+        .padding(18)
+        #if os(macOS)
+        .frame(minWidth: 740, minHeight: 420)
+        #endif
+        .task {
+            await store.refreshSmartDecisions(
+                group: selectedGroup.isEmpty ? nil : selectedGroup,
+                limit: 100
+            )
+        }
+    }
+}
+
+/// Modal active policy diagnostics sheet running egress IP / GeoIP / HTTP RTT and RFC 5389 STUN
+/// UDP NAT behavior classification through a selected policy (`V009`).
+public struct PolicyDiagnosticsSheet: View {
+    @Bindable public var store: VelumStore
+    public let policyName: String
+    public let onClose: () -> Void
+
+    public init(
+        store: VelumStore,
+        policyName: String,
+        onClose: @escaping () -> Void
+    ) {
+        self.store = store
+        self.policyName = policyName
+        self.onClose = onClose
+    }
+
+    private var matchingReport: PolicyDiagnosticsReport? {
+        guard let report = store.policyDiagnostics, report.policy == policyName else { return nil }
+        return report
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Policy Diagnostics")
+                        .font(.title3.weight(.semibold))
+                    Text(policyName)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Re-test") {
+                    Task { _ = await store.diagnosePolicy(policyName) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.isDiagnosingPolicy)
+
+                Button("Close") { onClose() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+
+            Divider()
+
+            if store.isDiagnosingPolicy {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Probing egress IP, HTTP trace, and STUN UDP NAT type via \(policyName)...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 160, alignment: .center)
+            } else if let report = matchingReport {
+                VStack(alignment: .leading, spacing: 10) {
+                    diagnosticRow(
+                        "Outbound Chain",
+                        report.outboundChain.isEmpty
+                            ? report.policy
+                            : report.outboundChain.joined(separator: " -> ")
+                    )
+                    diagnosticRow("External Egress IP", report.externalIp ?? "--")
+                    diagnosticRow("Country / ASN / Org", geoSummary(for: report))
+                    diagnosticRow(
+                        "Trace POP & HTTP RTT",
+                        "\(report.traceColo ?? "--") · \(report.httpRttMs.map { "\($0) ms" } ?? "--")"
+                    )
+
+                    Divider()
+
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("UDP NAT Type")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        CapabilityChip(
+                            report.stunNatType.displayLabel,
+                            tint: report.stunNatType.isHealthyForQuicAndGaming ? .green : .orange
+                        )
+                    }
+                    diagnosticRow("STUN Mapped Address", report.stunMappedAddr ?? "--")
+                    diagnosticRow(
+                        "STUN UDP RTT",
+                        stunRttSummary(for: report)
+                    )
+
+                    if let httpErr = report.httpError, !httpErr.isEmpty {
+                        diagnosticErrorBanner("HTTP Trace Error", message: httpErr)
+                    }
+                    if let stunErr = report.stunError, !stunErr.isEmpty {
+                        diagnosticErrorBanner("STUN Probe Error", message: stunErr)
+                    }
+                }
+                .velumPane(padding: 12)
+            } else {
+                ContentUnavailableView(
+                    "No Diagnostic Report",
+                    systemImage: "waveform.path.ecg"
+                )
+                .frame(maxWidth: .infinity, minHeight: 160)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(18)
+        #if os(macOS)
+        .frame(minWidth: 500, minHeight: 340)
+        #endif
+        .task {
+            _ = await store.diagnosePolicy(policyName)
+        }
+    }
+
+    private func diagnosticRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(.caption.monospaced())
+                .multilineTextAlignment(.trailing)
+                #if !os(tvOS)
+                .textSelection(.enabled)
+                #endif
+        }
+    }
+
+    private func diagnosticErrorBanner(_ title: String, message: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.red)
+            Text(message)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.red)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func geoSummary(for report: PolicyDiagnosticsReport) -> String {
+        var parts: [String] = []
+        if let country = report.externalCountry, !country.isEmpty {
+            parts.append(country)
+        }
+        if let asn = report.externalAsn {
+            parts.append("AS\(asn)")
+        }
+        if let org = report.externalAsOrg, !org.isEmpty {
+            parts.append(org)
+        }
+        return parts.isEmpty ? "--" : parts.joined(separator: " · ")
+    }
+
+    private func stunRttSummary(for report: PolicyDiagnosticsReport) -> String {
+        let rtt = report.stunRttMs.map { "\($0) ms" } ?? "--"
+        if let server = report.stunServer, !server.isEmpty {
+            return "\(rtt) (\(server))"
+        }
+        return rtt
     }
 }
 #endif
