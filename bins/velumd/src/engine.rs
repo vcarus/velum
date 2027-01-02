@@ -323,6 +323,7 @@ pub(crate) struct RuntimeTelemetry {
     pub tier2_dns_rtt_ms: Option<u64>,
     pub proxy_tcp_rtt: HashMap<String, u64>,
     pub proxy_udp_rtt: HashMap<String, u64>,
+    pub proxy_probe_failed: HashSet<String>,
     pub last_reload_error: Option<String>,
 }
 
@@ -339,6 +340,7 @@ impl Default for RuntimeTelemetry {
             tier2_dns_rtt_ms: None,
             proxy_tcp_rtt: HashMap::new(),
             proxy_udp_rtt: HashMap::new(),
+            proxy_probe_failed: HashSet::new(),
             last_reload_error: None,
         }
     }

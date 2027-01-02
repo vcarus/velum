@@ -1,19 +1,40 @@
 #if canImport(SwiftUI)
-import Darwin
 import SwiftUI
 
-/// Panel 5 (`Policy`): Outbound Mode segmented bar (`Direct` / `Global` / `Rule`) paired with
-/// Surge-style high-density uniform tile grids per `[Proxy Group]`, right-click context actions,
-/// and a collapsible Standalone Proxies section with 2-column `EditProxySheet` (V001).
+/// High-density `Policies` section (`Cmd+2`) featuring Outbound Mode switching, `Cmd+F` node
+/// filtering, profile/latency sorting, inline group health counts, 64pt uniform member tiles with
+/// solid two-domain `VelumLatencyPillView` badges, and CST group/proxy editing (`V001`, `V008`).
 public struct PoliciesDashboardView: View {
     @Bindable public var store: VelumStore
+    public var navigation: VelumNavigationState?
+
+    private enum MemberSortOrder: String, CaseIterable, Identifiable {
+        case profile = "Profile"
+        case latency = "Latency"
+        var id: String { rawValue }
+    }
+
+    @State private var preferences = VelumPreferences.shared
+    @State private var searchText: String = ""
+    @State private var sortOrder: MemberSortOrder = .profile
     @State private var probingTargets: Set<String> = []
     @State private var showStandaloneProxies: Bool = false
     @State private var editingProxy: ProxyView? = nil
     @State private var showAddProxySheet: Bool = false
+    @State private var editingGroup: ProxyGroupView? = nil
+    @State private var showAddGroupSheet: Bool = false
+    @FocusState private var isSearchFocused: Bool
 
-    public init(store: VelumStore) {
+    public init(store: VelumStore, navigation: VelumNavigationState? = nil) {
         self.store = store
+        self.navigation = navigation
+    }
+
+    private var proxyDomain: VelumLatencyClassifier.Domain {
+        .proxyBenchmark(
+            goodMs: preferences.proxyGoodRttMs,
+            warnMs: preferences.proxyWarnRttMs
+        )
     }
 
     private var visibleGroups: [ProxyGroupCard] {
@@ -23,6 +44,12 @@ public struct PoliciesDashboardView: View {
     private var standaloneProxyByName: [String: ProxyView] {
         Dictionary(
             uniqueKeysWithValues: (store.compiledProfile?.proxies ?? []).map { ($0.name, $0) }
+        )
+    }
+
+    private var groupViewByName: [String: ProxyGroupView] {
+        Dictionary(
+            uniqueKeysWithValues: (store.compiledProfile?.proxyGroups ?? []).map { ($0.name, $0) }
         )
     }
 
@@ -37,7 +64,7 @@ public struct PoliciesDashboardView: View {
             modeToolbar
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 18) {
                     if visibleGroups.isEmpty {
                         ContentUnavailableView(
                             "No Visible Policy Groups",
@@ -46,13 +73,19 @@ public struct PoliciesDashboardView: View {
                         .padding(.vertical, 32)
                     } else {
                         ForEach(visibleGroups) { group in
-                            groupSection(group)
+                            let filtered = filteredMembers(for: group)
+                            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || !filtered.isEmpty
+                                || group.name.localizedCaseInsensitiveContains(searchText)
+                            {
+                                groupSection(group, members: filtered)
+                            }
                         }
                     }
 
                     standaloneProxiesDisclosure
                 }
-                .padding(20)
+                .padding(16)
             }
         }
         .task {
@@ -61,8 +94,11 @@ public struct PoliciesDashboardView: View {
                 await store.refreshCompiledProfile()
             }
         }
+        .onChange(of: navigation?.searchFocusGeneration ?? 0) { _, _ in
+            isSearchFocused = true
+        }
         .sheet(item: $editingProxy) { proxy in
-            EditProxySheet(
+            ProxyEditorSheet(
                 store: store,
                 existing: proxy,
                 isPresented: Binding(
@@ -72,88 +108,146 @@ public struct PoliciesDashboardView: View {
             )
         }
         .sheet(isPresented: $showAddProxySheet) {
-            EditProxySheet(
+            ProxyEditorSheet(
                 store: store,
                 existing: nil,
                 isPresented: $showAddProxySheet
             )
         }
+        .sheet(item: $editingGroup) { grp in
+            ProxyGroupEditorSheet(
+                store: store,
+                existing: grp,
+                isPresented: Binding(
+                    get: { editingGroup != nil },
+                    set: { shown in if !shown { editingGroup = nil } }
+                )
+            )
+        }
+        .sheet(isPresented: $showAddGroupSheet) {
+            ProxyGroupEditorSheet(
+                store: store,
+                existing: nil,
+                isPresented: $showAddGroupSheet
+            )
+        }
     }
 
-    // MARK: - Top Outbound Mode Bar
+    // MARK: - Top Outbound Mode & Filter Bar
 
     private var modeToolbar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Picker(
                 "Outbound Mode",
                 selection: Binding(
                     get: { store.activeOutboundMode },
-                    set: { mode in
-                        Task { await store.setOutboundMode(mode) }
-                    }
+                    set: { mode in Task { await store.setOutboundMode(mode) } }
                 )
             ) {
-                Text("Direct Outbound").tag(OutboundMode.direct)
-                Text("Global Proxy").tag(OutboundMode.global)
-                Text("Rule-Based Proxy").tag(OutboundMode.rule)
+                Text("Direct").tag(OutboundMode.direct)
+                Text("Global").tag(OutboundMode.global)
+                Text("Rule").tag(OutboundMode.rule)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.small)
-            .frame(maxWidth: 390)
+            .frame(width: 195)
 
             if store.activeOutboundMode == .global {
                 let candidates = store.globalPolicyCandidates
-                HStack(spacing: 6) {
-                    Text("Global Target:")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    Picker(
-                        "Global Target",
-                        selection: Binding(
-                            get: { store.activeGlobalPolicy ?? candidates.first ?? "DIRECT" },
-                            set: { target in
-                                Task {
-                                    await store.setOutboundMode(.global, globalPolicy: target)
-                                }
-                            }
-                        )
-                    ) {
-                        ForEach(candidates, id: \.self) { name in
-                            Text(name).tag(name)
+                Picker(
+                    "Global Target",
+                    selection: Binding(
+                        get: { store.activeGlobalPolicy ?? candidates.first ?? "DIRECT" },
+                        set: { target in
+                            Task { await store.setOutboundMode(.global, globalPolicy: target) }
                         }
+                    )
+                ) {
+                    ForEach(candidates, id: \.self) { name in
+                        Text(name).tag(name)
                     }
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(maxWidth: 160)
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(maxWidth: 150)
+            }
+
+            TextField("Filter policies...", text: $searchText)
+                .velumRoundedTextField()
+                .controlSize(.small)
+                .focused($isSearchFocused)
+                .frame(maxWidth: 210)
+
+            Picker("Sort", selection: $sortOrder) {
+                ForEach(MemberSortOrder.allCases) { item in
+                    Text(item.rawValue).tag(item)
                 }
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 130)
 
             Spacer()
 
             Toggle("Show Hidden", isOn: $store.showHiddenGroups)
+                #if os(macOS)
                 .toggleStyle(.checkbox)
+                #endif
                 .controlSize(.small)
 
-            Button {
-                Task {
-                    await store.refreshPolicies()
-                    await store.refreshCompiledProfile()
-                }
-            } label: {
-                Image(systemName: "arrow.clockwise")
+            Button("+ Group...") {
+                showAddGroupSheet = true
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help("Refresh policies")
+
+            Button(probingTargets.contains("all") ? "Testing..." : "Benchmark All") {
+                benchmarkAllVisibleGroups()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(probingTargets.contains("all") || visibleGroups.isEmpty)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
     }
 
-    // MARK: - Surge-Style Group Sections & Uniform Tile Grid
+    // MARK: - Group Section & Uniform 64pt Member Tiles
 
-    private func groupSection(_ group: ProxyGroupCard) -> some View {
+    private func filteredMembers(for group: ProxyGroupCard) -> [GroupMemberStatus] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base: [GroupMemberStatus]
+        if query.isEmpty || group.name.lowercased().contains(query) {
+            base = group.members
+        } else {
+            base = group.members.filter { member in
+                member.name.lowercased().contains(query)
+                    || protocolSummary(for: member).lowercased().contains(query)
+            }
+        }
+        switch sortOrder {
+        case .profile:
+            return base
+        case .latency:
+            return base.sorted { lhs, rhs in
+                let lScore = latencySortKey(lhs)
+                let rScore = latencySortKey(rhs)
+                if lScore != rScore { return lScore < rScore }
+                return lhs.name < rhs.name
+            }
+        }
+    }
+
+    private func latencySortKey(_ member: GroupMemberStatus) -> UInt64 {
+        if member.lastProbeFailed || member.inCooldown {
+            return UInt64.max - 1
+        }
+        return member.tcpRttMs ?? (UInt64.max - 2)
+    }
+
+    private func groupSection(_ group: ProxyGroupCard, members: [GroupMemberStatus]) -> some View {
         let strategySubtitle: String = {
             switch group.kind {
             case .select:
@@ -165,21 +259,43 @@ public struct PoliciesDashboardView: View {
                 return "Smart"
             }
         }()
+        let counts = healthCounts(for: group.members)
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Text(group.name)
                     .font(.headline)
                 Text(strategySubtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if group.hidden {
-                    Text("Hidden")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    CapabilityChip("Hidden", tint: .secondary)
                 }
+
+                // Inline green / amber / red health summary pills
+                HStack(spacing: 4) {
+                    if counts.good > 0 {
+                        healthCountPill(counts.good, fill: VelumLatencyClassifier.goodFill)
+                    }
+                    if counts.warn > 0 {
+                        healthCountPill(counts.warn, fill: VelumLatencyClassifier.warnFill)
+                    }
+                    if counts.bad > 0 {
+                        healthCountPill(counts.bad, fill: VelumLatencyClassifier.criticalFill)
+                    }
+                }
+
                 Spacer()
-                Button(probingTargets.contains("group:\(group.name)") ? "Testing..." : "Test All") {
+
+                if let groupView = groupViewByName[group.name] {
+                    Button("Edit") {
+                        editingGroup = groupView
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                Button(probingTargets.contains("group:\(group.name)") ? "Testing..." : "Benchmark") {
                     Task {
                         let key = "group:\(group.name)"
                         probingTargets.insert(key)
@@ -197,11 +313,41 @@ public struct PoliciesDashboardView: View {
                 alignment: .leading,
                 spacing: 10
             ) {
-                ForEach(group.members) { member in
+                ForEach(members) { member in
                     memberTile(group: group, member: member)
                 }
             }
         }
+        .velumPane(padding: 12)
+    }
+
+    private func healthCounts(for members: [GroupMemberStatus]) -> (good: Int, warn: Int, bad: Int) {
+        var good = 0
+        var warn = 0
+        var bad = 0
+        for m in members {
+            switch VelumLatencyClassifier.classify(
+                rttMs: m.tcpRttMs,
+                failed: m.lastProbeFailed,
+                inCooldown: m.inCooldown,
+                domain: proxyDomain
+            ) {
+            case .measured(_, .good): good += 1
+            case .measured(_, .warn): warn += 1
+            case .measured(_, .critical), .failed: bad += 1
+            case .untested, .probing: break
+            }
+        }
+        return (good, warn, bad)
+    }
+
+    private func healthCountPill(_ count: Int, fill: VelumLatencyClassifier.SrgbColor) -> some View {
+        Text("\(count)")
+            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 5)
+            .frame(height: 15)
+            .background(fill.swiftUIColor, in: Capsule())
     }
 
     private func memberTile(group: ProxyGroupCard, member: GroupMemberStatus) -> some View {
@@ -211,7 +357,15 @@ public struct PoliciesDashboardView: View {
         let isProbing =
             probingTargets.contains("policy:\(member.name)")
             || probingTargets.contains("group:\(group.name)")
+            || probingTargets.contains("all")
         let subtitle = protocolSummary(for: member)
+        let badgeState = VelumLatencyClassifier.classify(
+            rttMs: member.tcpRttMs,
+            failed: member.lastProbeFailed,
+            inCooldown: member.inCooldown,
+            isProbing: isProbing,
+            domain: proxyDomain
+        )
 
         return Button {
             if group.kind == .select {
@@ -220,7 +374,7 @@ public struct PoliciesDashboardView: View {
                 Task { await probeSinglePolicy(member.name, udp: false) }
             }
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
                     Text(subtitle)
                         .font(.system(size: 10))
@@ -242,17 +396,25 @@ public struct PoliciesDashboardView: View {
 
                 Spacer(minLength: 0)
 
-                latencyLabel(member: member, isProbing: isProbing)
+                HStack(spacing: 6) {
+                    VelumLatencyPillView(state: badgeState, untestedPlaceholder: "--")
+                    if let udp = member.udpRttMs, !isProbing {
+                        Text("UDP \(udp) ms")
+                            .font(.system(size: 9.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: 68, maxHeight: 68, alignment: .topLeading)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .topLeading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(
                         isSelectHighlight
                             ? Color.accentColor.opacity(0.14)
-                            : Color.primary.opacity(0.035)
+                            : Color.primary.opacity(0.032)
                     )
             )
             .overlay(
@@ -285,34 +447,11 @@ public struct PoliciesDashboardView: View {
                     editingProxy = proxyView
                 }
             }
-        }
-    }
-
-    @ViewBuilder
-    private func latencyLabel(member: GroupMemberStatus, isProbing: Bool) -> some View {
-        if isProbing {
-            Text("Testing...")
-                .font(.system(size: 11).monospacedDigit())
-                .foregroundStyle(.secondary)
-        } else if member.inCooldown {
-            Text("Cooldown")
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .foregroundStyle(.red)
-        } else if let rtt = member.tcpRttMs {
-            HStack(spacing: 6) {
-                Text("\(rtt) ms")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(VelumLatencyStyle.color(for: rtt))
-                if let udp = member.udpRttMs {
-                    Text("UDP \(udp) ms")
-                        .font(.system(size: 10).monospacedDigit())
-                        .foregroundStyle(.secondary)
+            if let groupView = groupViewByName[group.name] {
+                Button("Edit Group...") {
+                    editingGroup = groupView
                 }
             }
-        } else {
-            Text("Tap to Test")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -356,41 +495,88 @@ public struct PoliciesDashboardView: View {
         probingTargets.remove(key)
     }
 
+    private func benchmarkAllVisibleGroups() {
+        let targets = visibleGroups.map(\.name)
+        guard !targets.isEmpty else { return }
+        probingTargets.insert("all")
+        Task {
+            defer { probingTargets.remove("all") }
+            for name in targets {
+                _ = await store.testGroupLatency(group: name, udp: false)
+            }
+        }
+    }
+
     // MARK: - Collapsible Standalone Proxies
 
+    private var filteredStandaloneProxies: [PolicyCard] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base = query.isEmpty
+            ? store.policies.proxies
+            : store.policies.proxies.filter {
+                $0.name.lowercased().contains(query) || $0.kind.lowercased().contains(query)
+            }
+        switch sortOrder {
+        case .profile:
+            return base
+        case .latency:
+            return base.sorted { lhs, rhs in
+                let l = lhs.lastProbeFailed ? UInt64.max - 1 : (lhs.tcpRttMs ?? UInt64.max - 2)
+                let r = rhs.lastProbeFailed ? UInt64.max - 1 : (rhs.tcpRttMs ?? UInt64.max - 2)
+                return l != r ? l < r : lhs.name < rhs.name
+            }
+        }
+    }
+
     private var standaloneProxiesDisclosure: some View {
-        DisclosureGroup(isExpanded: $showStandaloneProxies) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("\(store.policies.proxies.count) standalone definitions")
-                        .font(.caption)
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                showStandaloneProxies.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: showStandaloneProxies ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Text("Standalone Proxies (\(store.policies.proxies.count))")
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button {
-                        showAddProxySheet = true
-                    } label: {
-                        Label("Add Proxy...", systemImage: "plus")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
-                .padding(.top, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 185, maximum: 235), spacing: 10)],
-                    alignment: .leading,
-                    spacing: 10
-                ) {
-                    ForEach(store.policies.proxies) { proxy in
-                        standaloneProxyTile(proxy)
+            if showStandaloneProxies {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("\(filteredStandaloneProxies.count) standalone definitions")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            showAddProxySheet = true
+                        } label: {
+                            Label("Add Proxy...", systemImage: "plus")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.top, 2)
+
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 185, maximum: 235), spacing: 10)],
+                        alignment: .leading,
+                        spacing: 10
+                    ) {
+                        ForEach(filteredStandaloneProxies) { proxy in
+                            standaloneProxyTile(proxy)
+                        }
                     }
                 }
             }
-        } label: {
-            Text("Standalone Proxies (\(store.policies.proxies.count))")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
         }
+        .velumPane(padding: 12)
     }
 
     private func standaloneProxyTile(_ proxy: PolicyCard) -> some View {
@@ -402,11 +588,17 @@ public struct PoliciesDashboardView: View {
             }
             return base
         }()
+        let badgeState = VelumLatencyClassifier.classify(
+            rttMs: proxy.tcpRttMs,
+            failed: proxy.lastProbeFailed,
+            isProbing: isProbing,
+            domain: proxyDomain
+        )
 
         return Button {
             Task { await probeSinglePolicy(proxy.name, udp: false) }
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(protoText)
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
@@ -416,26 +608,14 @@ public struct PoliciesDashboardView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                if isProbing {
-                    Text("Testing...")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                } else if let rtt = proxy.tcpRttMs {
-                    Text("\(rtt) ms")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(VelumLatencyStyle.color(for: rtt))
-                } else {
-                    Text("Tap to Test")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
+                VelumLatencyPillView(state: badgeState, untestedPlaceholder: "--")
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: 68, maxHeight: 68, alignment: .topLeading)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 64, maxHeight: 64, alignment: .topLeading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.primary.opacity(0.035))
+                    .fill(Color.primary.opacity(0.032))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -465,528 +645,6 @@ public struct PoliciesDashboardView: View {
                 }
             }
         }
-    }
-}
-
-/// Clean 2-column proxy creation and editing sheet backed by lossless CST `UpsertProxy` (V001).
-public struct EditProxySheet: View {
-    @Bindable public var store: VelumStore
-    public let existing: ProxyView?
-    @Binding public var isPresented: Bool
-
-    @State private var protocolKind: String
-    @State private var name: String
-    @State private var host: String
-    @State private var port: String
-    @State private var username: String = ""
-    @State private var password: String = ""
-    @State private var sni: String
-    @State private var certPin: String = ""
-    @State private var mlDsaPin: String = ""
-    @State private var mlDsaAlgorithm: String
-    @State private var echConfig: String = ""
-    @State private var obfuscationKey: String = ""
-    @State private var fec: Bool
-    @State private var fecBurstMb: String
-    @State private var fecRateMbps: String
-    @State private var ssCipher: ShadowsocksCipher
-    @State private var udpRelay: Bool
-    @State private var networkInterface: String
-    @State private var underlyingProxy: String
-    @State private var showShareLinkSheet: Bool = false
-    @State private var shareLinkInput: String = ""
-    @State private var shareLinkError: String? = nil
-    @State private var testingLatency: Bool = false
-    @State private var latencyStatusText: String? = nil
-    @State private var latencyIsError: Bool = false
-
-    public init(store: VelumStore, existing: ProxyView?, isPresented: Binding<Bool>) {
-        self.store = store
-        self.existing = existing
-        self._isPresented = isPresented
-        let kind = existing?.kind ?? "bauta"
-        let normalizedKind = ["bauta", "masque", "ss"].contains(kind) ? kind : "bauta"
-        self._protocolKind = State(initialValue: normalizedKind)
-        self._name = State(initialValue: existing?.name ?? "")
-        self._host = State(initialValue: existing?.host ?? "192.0.2.10")
-        self._port = State(initialValue: existing?.port.map(String.init) ?? "443")
-        self._sni = State(initialValue: existing?.sni ?? "")
-        self._mlDsaAlgorithm = State(initialValue: existing?.mlDsaAlgorithm?.surgeValue ?? "")
-        self._fec = State(initialValue: existing?.fec ?? false)
-        self._fecBurstMb = State(initialValue: existing?.fecBurstMb.map(String.init) ?? "")
-        self._fecRateMbps = State(initialValue: existing?.fecRateMbps.map(String.init) ?? "")
-        self._ssCipher = State(initialValue: existing?.cipher ?? .blake3_2022Aes256Gcm)
-        self._udpRelay = State(initialValue: existing?.udpRelay ?? true)
-        self._networkInterface = State(initialValue: existing?.interface ?? "")
-        self._underlyingProxy = State(initialValue: existing?.underlyingProxy ?? "")
-    }
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(existing == nil ? "Add Proxy" : "Edit Proxy: \(existing?.name ?? "")")
-                    .font(.title3.weight(.semibold))
-                Spacer()
-                Menu("Share Link") {
-                    Button("Import...") {
-                        shareLinkInput = ""
-                        shareLinkError = nil
-                        showShareLinkSheet = true
-                    }
-                }
-                .controlSize(.small)
-                Picker("Protocol", selection: $protocolKind) {
-                    Text("Bauta").tag("bauta")
-                    Text("MASQUE").tag("masque")
-                    Text("Shadowsocks").tag("ss")
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 260)
-            }
-
-            if let error = store.lastError {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                    Spacer()
-                }
-                .padding(8)
-                .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
-            }
-
-            if existing != nil {
-                Text("Secrets and pins are redacted in compiled views; re-enter credentials or pins when updating this proxy.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            HStack(alignment: .top, spacing: 16) {
-                VStack(alignment: .leading, spacing: 10) {
-                    labeledField("Name", text: $name)
-                    labeledField("Server Host", text: $host)
-                    labeledField("Port", text: $port)
-
-                    Text("Egress Control")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 2)
-                    labeledField("Underlying Proxy", text: $underlyingProxy)
-                    labeledField("Network Interface", placeholder: "e.g. en0", text: $networkInterface)
-
-                    if protocolKind == "ss" {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Cipher")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Picker("Cipher", selection: $ssCipher) {
-                                ForEach(ShadowsocksCipher.allCases, id: \.self) { cipher in
-                                    Text(cipher.surgeMethodName).tag(cipher)
-                                }
-                            }
-                            .labelsHidden()
-                        }
-                        Toggle("UDP Relay", isOn: $udpRelay)
-                    } else {
-                        labeledField("TLS SNI", text: $sni)
-                        labeledField("Username", text: $username)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-
-                VStack(alignment: .leading, spacing: 10) {
-                    labeledSecureField(
-                        protocolKind == "ss" ? "Password / PSK" : "Password",
-                        text: $password
-                    )
-
-                    if protocolKind != "ss" {
-                        labeledField("SHA-256 Leaf Pin", text: $certPin)
-                        labeledField("ML-DSA Leaf Pin", text: $mlDsaPin)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("ML-DSA Algorithm")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Picker("ML-DSA Algorithm", selection: $mlDsaAlgorithm) {
-                                Text("None").tag("")
-                                ForEach(MlDsaAlgorithm.allCases, id: \.self) { alg in
-                                    Text(alg.surgeValue).tag(alg.surgeValue)
-                                }
-                            }
-                            .labelsHidden()
-                        }
-                    }
-
-                    if protocolKind == "bauta" {
-                        labeledField("ECH Config (Base64)", text: $echConfig)
-                        labeledSecureField("Obfuscation Key (Base64)", text: $obfuscationKey)
-                        Toggle("Enable FEC", isOn: $fec)
-                        if fec {
-                            HStack(spacing: 8) {
-                                labeledField("Burst MB (1..16)", text: $fecBurstMb)
-                                labeledField("Rate Mbps (1..32)", text: $fecRateMbps)
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-            }
-
-            Divider()
-
-            HStack(spacing: 10) {
-                Button("Test Current Settings...") {
-                    testCurrentSettings()
-                }
-                .buttonStyle(.bordered)
-                .disabled(
-                    testingLatency
-                        || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
-
-                if testingLatency {
-                    ProgressView()
-                        .controlSize(.small)
-                } else if let latencyStatusText {
-                    Text(latencyStatusText)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(latencyIsError ? .red : .green)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-
-                Spacer()
-                Button("Cancel") { isPresented = false }
-                    .buttonStyle(.bordered)
-                Button("Done") { saveProxy() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(20)
-        #if os(macOS)
-        .frame(minWidth: 620)
-        #endif
-        .sheet(isPresented: $showShareLinkSheet) {
-            shareLinkImportSheet
-        }
-    }
-
-    private var shareLinkImportSheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Import Share Link")
-                .font(.headline)
-            Text("Supports ss:// (SIP002 or legacy), https://, masque://, and bauta:// links.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            TextField("ss://... or https://...", text: $shareLinkInput)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption.monospaced())
-            if let shareLinkError {
-                Text(shareLinkError)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-            HStack {
-                Spacer()
-                Button("Cancel") { showShareLinkSheet = false }
-                    .buttonStyle(.bordered)
-                Button("Apply") { applyShareLink() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(shareLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(18)
-        #if os(macOS)
-        .frame(minWidth: 440)
-        #endif
-    }
-
-    private func applyShareLink() {
-        do {
-            let parsed = try ProxyShareLinkParser.parse(shareLinkInput)
-            if let parsedName = parsed.name, !parsedName.isEmpty {
-                name = parsedName
-            }
-            host = parsed.host
-            port = String(parsed.port)
-            protocolKind = parsed.scheme
-            if parsed.scheme == "ss" {
-                if let parsedCipher = parsed.cipher {
-                    ssCipher = parsedCipher
-                }
-                if let parsedPass = parsed.password {
-                    password = parsedPass
-                }
-                udpRelay = true
-            } else {
-                if let parsedUser = parsed.username {
-                    username = parsedUser
-                }
-                if let parsedPass = parsed.password {
-                    password = parsedPass
-                }
-                if !isIpLiteral(parsed.host) {
-                    sni = parsed.host
-                }
-            }
-            shareLinkError = nil
-            showShareLinkSheet = false
-        } catch {
-            shareLinkError = error.localizedDescription
-        }
-    }
-
-    private func labeledField(
-        _ label: String,
-        placeholder: String? = nil,
-        text: Binding<String>
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            TextField(placeholder ?? label, text: text)
-                .textFieldStyle(.roundedBorder)
-        }
-    }
-
-    private func labeledSecureField(_ label: String, text: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            SecureField(label, text: text)
-                .textFieldStyle(.roundedBorder)
-        }
-    }
-
-    private func saveProxy() {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isValidSurgeIdentifier(trimmedName) else {
-            store.lastError = "Invalid proxy name: cannot be empty or contain '=', CR, or LF."
-            return
-        }
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty, !trimmedHost.contains("\r"), !trimmedHost.contains("\n") else {
-            store.lastError = "Server host must be a non-empty single-line hostname or IP."
-            return
-        }
-        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsedPort = UInt16(trimmedPort), parsedPort > 0 else {
-            store.lastError = "Port must be an integer between 1 and 65535."
-            return
-        }
-
-        var parts = [protocolKind, formatSurgeValue(trimmedHost), String(parsedPort)]
-
-        if protocolKind == "ss" {
-            guard !password.isEmpty else {
-                store.lastError = "Shadowsocks password / PSK must not be empty."
-                return
-            }
-            parts.append("encrypt-method=\(ssCipher.surgeMethodName)")
-            parts.append("password=\(formatSurgeValue(password))")
-            parts.append("udp-relay=\(udpRelay ? "true" : "false")")
-        } else {
-            let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedUser.isEmpty != !password.isEmpty {
-                store.lastError = "Username and password must both be set or both left empty."
-                return
-            }
-            if !trimmedUser.isEmpty && trimmedUser.contains(":") {
-                store.lastError = "Username must not contain ':'."
-                return
-            }
-            let trimmedSni = sni.trimmingCharacters(in: .whitespacesAndNewlines)
-            if isIpLiteral(trimmedHost) && trimmedSni.isEmpty {
-                store.lastError = "TLS SNI is required when server host is an IP literal."
-                return
-            }
-            let trimmedCertPin = certPin.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trimmedMlDsaPin = mlDsaPin.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedCertPin.isEmpty && !trimmedMlDsaPin.isEmpty {
-                store.lastError = "SHA-256 Leaf Pin and ML-DSA Leaf Pin are mutually exclusive."
-                return
-            }
-            if protocolKind == "bauta" && trimmedCertPin.isEmpty && trimmedMlDsaPin.isEmpty {
-                store.lastError = "bauta requires either a SHA-256 Leaf Pin or an ML-DSA Leaf Pin."
-                return
-            }
-            if !mlDsaAlgorithm.isEmpty && trimmedMlDsaPin.isEmpty {
-                store.lastError = "ML-DSA Algorithm requires an ML-DSA Leaf Pin."
-                return
-            }
-            if !trimmedUser.isEmpty {
-                parts.append("username=\(formatSurgeValue(trimmedUser))")
-                parts.append("password=\(formatSurgeValue(password))")
-            }
-            if !trimmedSni.isEmpty { parts.append("sni=\(formatSurgeValue(trimmedSni))") }
-            if !trimmedCertPin.isEmpty {
-                parts.append("server-cert-fingerprint-sha256=\(formatSurgeValue(trimmedCertPin))")
-            }
-            if !trimmedMlDsaPin.isEmpty {
-                parts.append("ml-dsa-cert-fingerprint-sha256=\(formatSurgeValue(trimmedMlDsaPin))")
-            }
-            if !mlDsaAlgorithm.isEmpty {
-                parts.append("ml-dsa-algorithm=\(mlDsaAlgorithm)")
-            }
-            if protocolKind == "bauta" {
-                let trimmedEch = echConfig.trimmingCharacters(in: .whitespacesAndNewlines)
-                let trimmedObf = obfuscationKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                if fec && trimmedObf.isEmpty {
-                    store.lastError = "bauta requires an Obfuscation Key when FEC is enabled."
-                    return
-                }
-                if !trimmedEch.isEmpty { parts.append("ech-config=\(formatSurgeValue(trimmedEch))") }
-                if !trimmedObf.isEmpty { parts.append("obfuscation-key=\(formatSurgeValue(trimmedObf))") }
-                if fec {
-                    parts.append("fec=true")
-                    let burst = fecBurstMb.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !burst.isEmpty {
-                        guard let mb = UInt32(burst), (1...16).contains(mb) else {
-                            store.lastError = "FEC Burst MB must be between 1 and 16."
-                            return
-                        }
-                        parts.append("fec-burst-mb=\(mb)")
-                    }
-                    let rate = fecRateMbps.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !rate.isEmpty {
-                        guard let mbps = UInt32(rate), (1...32).contains(mbps) else {
-                            store.lastError = "FEC Rate Mbps must be between 1 and 32."
-                            return
-                        }
-                        parts.append("fec-rate-mbps=\(mbps)")
-                    }
-                }
-            }
-        }
-
-        let trimmedInterface = networkInterface.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedInterface.isEmpty {
-            parts.append("interface=\(formatSurgeValue(trimmedInterface))")
-        }
-
-        let trimmedUnderlying = underlyingProxy.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedUnderlying.isEmpty {
-            parts.append("underlying-proxy=\(formatSurgeValue(trimmedUnderlying))")
-        }
-
-        let spec = parts.joined(separator: ", ")
-        Task {
-            if await store.applyMutations([.upsertProxy(name: trimmedName, specRhs: spec)]) {
-                isPresented = false
-            }
-        }
-    }
-
-    private func buildSpecForTest() -> (String, String)? {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isValidSurgeIdentifier(trimmedName),
-              !trimmedHost.isEmpty,
-              let parsedPort = UInt16(trimmedPort),
-              parsedPort > 0
-        else { return nil }
-
-        var parts = [protocolKind, formatSurgeValue(trimmedHost), String(parsedPort)]
-        if protocolKind == "ss" {
-            guard !password.isEmpty else { return nil }
-            parts.append("encrypt-method=\(ssCipher.surgeMethodName)")
-            parts.append("password=\(formatSurgeValue(password))")
-            parts.append("udp-relay=\(udpRelay ? "true" : "false")")
-        } else {
-            let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedUser.isEmpty != !password.isEmpty { return nil }
-            if !trimmedUser.isEmpty {
-                parts.append("username=\(formatSurgeValue(trimmedUser))")
-                parts.append("password=\(formatSurgeValue(password))")
-            }
-            let trimmedSni = sni.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedSni.isEmpty { parts.append("sni=\(formatSurgeValue(trimmedSni))") }
-            let trimmedCertPin = certPin.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedCertPin.isEmpty {
-                parts.append("server-cert-fingerprint-sha256=\(formatSurgeValue(trimmedCertPin))")
-            }
-            let trimmedMlDsaPin = mlDsaPin.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedMlDsaPin.isEmpty {
-                parts.append("ml-dsa-cert-fingerprint-sha256=\(formatSurgeValue(trimmedMlDsaPin))")
-            }
-            if !mlDsaAlgorithm.isEmpty {
-                parts.append("ml-dsa-algorithm=\(mlDsaAlgorithm)")
-            }
-            if protocolKind == "bauta" {
-                let trimmedEch = echConfig.trimmingCharacters(in: .whitespacesAndNewlines)
-                let trimmedObf = obfuscationKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedEch.isEmpty { parts.append("ech-config=\(formatSurgeValue(trimmedEch))") }
-                if !trimmedObf.isEmpty { parts.append("obfuscation-key=\(formatSurgeValue(trimmedObf))") }
-                if fec { parts.append("fec=true") }
-            }
-        }
-        let trimmedInterface = networkInterface.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedInterface.isEmpty {
-            parts.append("interface=\(formatSurgeValue(trimmedInterface))")
-        }
-        let trimmedUnderlying = underlyingProxy.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedUnderlying.isEmpty {
-            parts.append("underlying-proxy=\(formatSurgeValue(trimmedUnderlying))")
-        }
-        return (trimmedName, parts.joined(separator: ", "))
-    }
-
-    private func testCurrentSettings() {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty else { return }
-        testingLatency = true
-        latencyStatusText = nil
-        latencyIsError = false
-        Task {
-            defer { testingLatency = false }
-            let isExisting = existing?.name == trimmedName
-            if !isExisting {
-                guard let (policyName, spec) = buildSpecForTest() else {
-                    latencyStatusText = "Complete required fields before testing"
-                    latencyIsError = true
-                    return
-                }
-                let saved = await store.applyMutations([
-                    .upsertProxy(name: policyName, specRhs: spec)
-                ])
-                guard saved else {
-                    latencyStatusText = store.lastError ?? "Failed to apply settings"
-                    latencyIsError = true
-                    return
-                }
-            }
-            let results = await store.testPolicyLatency(policy: trimmedName, udp: false)
-            if let first = results.first {
-                if let rtt = first.tcpRttMs {
-                    latencyStatusText = "\(rtt) ms"
-                    latencyIsError = false
-                } else if let err = first.error {
-                    latencyStatusText = err
-                    latencyIsError = true
-                } else {
-                    latencyStatusText = "No response"
-                    latencyIsError = true
-                }
-            } else {
-                latencyStatusText = store.lastError ?? "Probe failed"
-                latencyIsError = true
-            }
-        }
-    }
-
-    private func isIpLiteral(_ host: String) -> Bool {
-        var v4 = in_addr()
-        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 { return true }
-        var v6 = in6_addr()
-        let bare = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        return bare.withCString { inet_pton(AF_INET6, $0, &v6) } == 1
     }
 }
 #endif

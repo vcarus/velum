@@ -549,3 +549,114 @@ async fn control_doctor_reports_healthy_and_degraded_conditions() {
     state.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn select_group_probe_failure_evicts_stale_rtt_and_distinguishes_failed_from_untested() {
+    let (state, root) = make_test_daemon_state("probe-fail").await;
+    let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind probe target");
+    let ok_addr = ok_listener.local_addr().expect("ok addr");
+    let ok_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = ok_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(
+                    &mut s,
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            });
+        }
+    });
+
+    let conf = format!(
+        "[General]\n\
+         proxy-test-url = http://{ok_addr}/generate_204\n\
+         test-timeout = 1\n\
+         [Proxy]\n\
+         DeadNode = reject\n\
+         UntestedNode = direct\n\
+         LiveNode = direct\n\
+         [Proxy Group]\n\
+         Relay = select, DeadNode, UntestedNode, LiveNode\n\
+         [Rule]\n\
+         FINAL,Relay\n"
+    );
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path, conf)
+        .await
+        .expect("apply profile");
+
+    // Seed a stale pre-failure RTT on `DeadNode` to prove failed probes evict stale numbers.
+    state
+        .telemetry
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .proxy_tcp_rtt
+        .insert("DeadNode".to_owned(), 58);
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let fail_resp = handler
+        .handle(ControlRequest::TestPolicyLatency {
+            policy: "DeadNode".to_owned(),
+            udp: false,
+        })
+        .await;
+    let ControlResponse::LatencyResults(fail_items) = fail_resp else {
+        panic!("expected LatencyResults, got {fail_resp:?}");
+    };
+    assert!(fail_items[0].error.is_some());
+
+    let ok_resp = handler
+        .handle(ControlRequest::TestPolicyLatency {
+            policy: "LiveNode".to_owned(),
+            udp: false,
+        })
+        .await;
+    let ControlResponse::LatencyResults(ok_items) = ok_resp else {
+        panic!("expected LatencyResults, got {ok_resp:?}");
+    };
+    assert!(ok_items[0].tcp_rtt_ms.is_some());
+    assert!(ok_items[0].error.is_none());
+
+    let ControlResponse::Policies(snapshot) = handler.handle(ControlRequest::ListPolicies).await
+    else {
+        panic!("expected PoliciesSnapshot");
+    };
+    let relay = snapshot
+        .groups
+        .iter()
+        .find(|g| g.name == "Relay")
+        .expect("Relay group");
+    let dead = relay
+        .members
+        .iter()
+        .find(|m| m.name == "DeadNode")
+        .expect("DeadNode member");
+    assert_eq!(dead.tcp_rtt_ms, None);
+    assert!(dead.last_probe_failed);
+
+    let untested = relay
+        .members
+        .iter()
+        .find(|m| m.name == "UntestedNode")
+        .expect("UntestedNode member");
+    assert_eq!(untested.tcp_rtt_ms, None);
+    assert!(!untested.last_probe_failed);
+
+    let live = relay
+        .members
+        .iter()
+        .find(|m| m.name == "LiveNode")
+        .expect("LiveNode member");
+    assert!(live.tcp_rtt_ms.is_some());
+    assert!(!live.last_probe_failed);
+
+    ok_task.abort();
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

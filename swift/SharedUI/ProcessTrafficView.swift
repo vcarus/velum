@@ -1,14 +1,15 @@
 #if canImport(SwiftUI)
 import SwiftUI
 
-/// Panel 4 (`Process`): aggregates active and recent flows by originating process, showing per-
-/// process upload/download totals, top target hosts, policy usage, and one-click jump into
-/// `Requests` filtered to that process (V001).
+/// High-density `Processes` section (`Cmd+4`) aggregating live per-process throughput (`B/s`),
+/// cumulative upload/download bytes, native app icons, Finder reveal, one-click `PROCESS-NAME`
+/// rule creation, and cross-navigation into `Requests` (`V001`, `V008`).
 public struct ProcessTrafficView: View {
     @Bindable public var store: VelumStore
     public var navigation: VelumNavigationState?
 
     private enum SortOrder: String, CaseIterable, Identifiable {
+        case speed = "Speed"
         case totalBytes = "Traffic"
         case activeFlows = "Active"
         var id: String { rawValue }
@@ -18,6 +19,7 @@ public struct ProcessTrafficView: View {
         let name: String
         let activeCount: Int
         let totalCount: Int
+        let liveBps: UInt64
         let txBytes: UInt64
         let rxBytes: UInt64
         let path: String?
@@ -26,9 +28,11 @@ public struct ProcessTrafficView: View {
         var totalBytes: UInt64 { txBytes &+ rxBytes }
     }
 
-    @State private var sortOrder: SortOrder = .totalBytes
+    @State private var sortOrder: SortOrder = .speed
     @State private var searchText: String = ""
-    @State private var localSelectedProcess: String?
+    @State private var localSelectedProcess: String? = nil
+    @State private var localRuleSeed: RuleCreationSeed? = nil
+    @FocusState private var isSearchFocused: Bool
 
     public init(store: VelumStore, navigation: VelumNavigationState? = nil) {
         self.store = store
@@ -43,6 +47,14 @@ public struct ProcessTrafficView: View {
                 navigation?.selectedProcessName = newValue
             }
         )
+    }
+
+    private func triggerRuleCreator(_ seed: RuleCreationSeed) {
+        if let navigation {
+            navigation.presentRuleCreator(seed)
+        } else {
+            localRuleSeed = seed
+        }
     }
 
     private var summaries: [ProcessSummary] {
@@ -65,10 +77,13 @@ public struct ProcessTrafficView: View {
                 if r.active { active += 1 }
             }
             let path = rows.compactMap(\.processPath).first
+            let rateKey = rows.first?.processName ?? "System"
+            let liveBps = store.processRates[rateKey]?.totalBps ?? 0
             return ProcessSummary(
                 name: name,
                 activeCount: active,
                 totalCount: rows.count,
+                liveBps: liveBps,
                 txBytes: tx,
                 rxBytes: rx,
                 path: path
@@ -77,6 +92,10 @@ public struct ProcessTrafficView: View {
 
         return items.sorted { lhs, rhs in
             switch sortOrder {
+            case .speed:
+                if lhs.liveBps != rhs.liveBps { return lhs.liveBps > rhs.liveBps }
+                if lhs.totalBytes != rhs.totalBytes { return lhs.totalBytes > rhs.totalBytes }
+                return lhs.name < rhs.name
             case .totalBytes:
                 if lhs.totalBytes != rhs.totalBytes { return lhs.totalBytes > rhs.totalBytes }
                 if lhs.activeCount != rhs.activeCount { return lhs.activeCount > rhs.activeCount }
@@ -100,7 +119,7 @@ public struct ProcessTrafficView: View {
     public var body: some View {
         HStack(spacing: 0) {
             leftProcessList
-                .frame(minWidth: 250, idealWidth: 290, maxWidth: 340)
+                .frame(width: 300)
             Divider()
             rightProcessDetail
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -113,13 +132,24 @@ public struct ProcessTrafficView: View {
                 selectedProcessBinding.wrappedValue = summaries.first?.name
             }
         }
+        .onChange(of: navigation?.searchFocusGeneration ?? 0) { _, _ in
+            isSearchFocused = true
+        }
+        .sheet(item: $localRuleSeed) { seed in
+            RuleEditorSheet(store: store, seed: seed) {
+                localRuleSeed = nil
+            }
+        }
     }
 
     private var leftProcessList: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            VStack(spacing: 8) {
                 TextField("Filter process...", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
+                    .velumRoundedTextField()
+                    .controlSize(.small)
+                    .focused($isSearchFocused)
+
                 Picker("Sort", selection: $sortOrder) {
                     ForEach(SortOrder.allCases) { order in
                         Text(order.rawValue).tag(order)
@@ -128,7 +158,6 @@ public struct ProcessTrafficView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .controlSize(.small)
-                .frame(width: 120)
             }
             .padding(10)
 
@@ -139,26 +168,37 @@ public struct ProcessTrafficView: View {
             } else {
                 List(summaries, selection: selectedProcessBinding) { item in
                     HStack(spacing: 8) {
-                        Circle()
-                            .fill(item.activeCount > 0 ? Color.green : Color.secondary.opacity(0.35))
-                            .frame(width: 7, height: 7)
+                        VelumProcessIconView(
+                            processName: item.name,
+                            processPath: item.path,
+                            size: 20
+                        )
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.name)
                                 .font(.subheadline.weight(.medium))
                                 .lineLimit(1)
-                            Text("\(item.activeCount) active · \(item.totalCount) flows")
+                            Text("\(item.activeCount) / \(item.totalCount) flows")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Text(VelumFormatters.bytes(item.totalBytes))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        VStack(alignment: .trailing, spacing: 2) {
+                            if item.liveBps > 0 {
+                                Text(VelumFormatters.compactRate(item.liveBps))
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            Text(VelumFormatters.bytes(item.totalBytes))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(.vertical, 2)
                     .tag(item.name)
                 }
+                #if os(macOS)
                 .listStyle(.inset)
+                #endif
             }
         }
     }
@@ -171,11 +211,16 @@ public struct ProcessTrafficView: View {
             let policyBreakdown = aggregatePolicies(rows)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack(alignment: .center) {
-                        VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .center, spacing: 12) {
+                        VelumProcessIconView(
+                            processName: proc.name,
+                            processPath: proc.path,
+                            size: 32
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(proc.name)
-                                .font(.title2.weight(.semibold))
+                                .font(.title3.weight(.semibold))
                             if let path = proc.path, !path.isEmpty {
                                 Text(path)
                                     .font(.caption.monospaced())
@@ -185,6 +230,33 @@ public struct ProcessTrafficView: View {
                             }
                         }
                         Spacer()
+
+                        Button {
+                            triggerRuleCreator(
+                                RuleCreationSeed(
+                                    kind: .processName,
+                                    pattern: proc.name,
+                                    suggestedPolicy: policyBreakdown.first?.name ?? "DIRECT"
+                                )
+                            )
+                        } label: {
+                            Label("New Process Rule...", systemImage: "plus.circle")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        #if os(macOS)
+                        if let path = proc.path, !path.isEmpty {
+                            Button {
+                                VelumPlatformBridge.revealProcessInFinder?(path)
+                            } label: {
+                                Label("Reveal in Finder", systemImage: "folder")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        #endif
+
                         if let navigation {
                             Button {
                                 navigation.openRequests(client: proc.name)
@@ -198,23 +270,27 @@ public struct ProcessTrafficView: View {
 
                     LazyVGrid(
                         columns: [
-                            GridItem(.flexible(minimum: 130), spacing: 10),
-                            GridItem(.flexible(minimum: 130), spacing: 10),
-                            GridItem(.flexible(minimum: 130), spacing: 10),
+                            GridItem(.flexible(minimum: 115), spacing: 10),
+                            GridItem(.flexible(minimum: 115), spacing: 10),
+                            GridItem(.flexible(minimum: 115), spacing: 10),
+                            GridItem(.flexible(minimum: 115), spacing: 10),
                         ],
                         spacing: 10
                     ) {
-                        metricTile(title: "Upload", value: VelumFormatters.bytes(proc.txBytes))
-                        metricTile(title: "Download", value: VelumFormatters.bytes(proc.rxBytes))
-                        metricTile(title: "Flows", value: "\(proc.activeCount) / \(proc.totalCount)")
+                        kpiWell(
+                            title: "Live Rate",
+                            value: proc.liveBps > 0 ? VelumFormatters.compactRate(proc.liveBps) : "0 B/s",
+                            accent: proc.liveBps > 0
+                        )
+                        kpiWell(title: "Upload", value: VelumFormatters.bytes(proc.txBytes))
+                        kpiWell(title: "Download", value: VelumFormatters.bytes(proc.rxBytes))
+                        kpiWell(title: "Active / Total Flows", value: "\(proc.activeCount) / \(proc.totalCount)")
                     }
 
                     HStack(alignment: .top, spacing: 12) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Top Target Hosts")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            ForEach(topHosts.prefix(12), id: \.name) { item in
+                            VelumSectionEyebrow("Top Target Hosts")
+                            ForEach(topHosts.prefix(14), id: \.name) { item in
                                 HStack {
                                     Text(item.name)
                                         .font(.caption.monospaced())
@@ -228,13 +304,11 @@ public struct ProcessTrafficView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .topLeading)
-                        .velumCard()
+                        .velumPane()
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Policies Used")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            ForEach(policyBreakdown.prefix(12), id: \.name) { item in
+                            VelumSectionEyebrow("Policies Used")
+                            ForEach(policyBreakdown.prefix(14), id: \.name) { item in
                                 HStack {
                                     Text(item.name)
                                         .font(.caption.weight(.medium))
@@ -246,27 +320,28 @@ public struct ProcessTrafficView: View {
                                 }
                             }
                         }
-                        .frame(maxWidth: 240, alignment: .topLeading)
-                        .velumCard()
+                        .frame(maxWidth: 250, alignment: .topLeading)
+                        .velumPane()
                     }
                 }
-                .padding(20)
+                .padding(16)
             }
         } else {
             ContentUnavailableView("Select a Process", systemImage: "terminal")
         }
     }
 
-    private func metricTile(title: String, value: String) -> some View {
+    private func kpiWell(title: String, value: String, accent: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
-                .font(.caption)
+                .font(.caption2)
                 .foregroundStyle(.secondary)
             Text(value)
-                .font(.title3.weight(.semibold).monospacedDigit())
+                .font(.headline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(accent ? Color.accentColor : Color.primary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .velumCard(cornerRadius: 8, padding: 12)
+        .velumWell(padding: 10)
     }
 
     private struct BucketStat {

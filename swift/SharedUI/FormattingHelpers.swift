@@ -318,44 +318,45 @@ public struct SingleSeriesSparklineCanvas: View {
     }
 }
 
-/// Shared clean card surface modifier replacing heavy nested gray-box soup across macOS views.
+/// Shared clean card surface modifier delegating to `VelumPaneModifier` (`V008`).
 public struct VelumCardModifier: ViewModifier {
     public let cornerRadius: CGFloat
     public let padding: CGFloat
 
-    public init(cornerRadius: CGFloat = 10, padding: CGFloat = 14) {
+    public init(cornerRadius: CGFloat = 9, padding: CGFloat = 12) {
         self.cornerRadius = cornerRadius
         self.padding = padding
     }
 
     public func body(content: Content) -> some View {
-        content
-            .padding(padding)
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color.primary.opacity(0.035))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
-            )
+        content.velumPane(cornerRadius: cornerRadius, padding: padding)
     }
 }
 
 extension View {
-    public func velumCard(cornerRadius: CGFloat = 10, padding: CGFloat = 14) -> some View {
+    public func velumCard(cornerRadius: CGFloat = 9, padding: CGFloat = 12) -> some View {
         modifier(VelumCardModifier(cornerRadius: cornerRadius, padding: padding))
     }
 }
 
-/// Compact RTT color helper consistent across menu bar, Policy tiles, and Activity metrics.
+/// Compact RTT color helper aligned with `VelumLatencyClassifier` two-domain thresholds (`V008`).
 public enum VelumLatencyStyle {
-    public static func color(for rttMs: UInt64?, inCooldown: Bool = false) -> Color {
-        if inCooldown { return .red }
-        guard let rttMs else { return .secondary }
-        if rttMs < 120 { return .green }
-        if rttMs < 280 { return .orange }
-        return .orange
+    public static func color(
+        for rttMs: UInt64?,
+        failed: Bool = false,
+        inCooldown: Bool = false,
+        domain: VelumLatencyClassifier.Domain = .defaultProxy
+    ) -> Color {
+        let state = VelumLatencyClassifier.classify(
+            rttMs: rttMs,
+            failed: failed,
+            inCooldown: inCooldown,
+            domain: domain
+        )
+        guard let fill = VelumLatencyClassifier.fill(for: state) else {
+            return .secondary
+        }
+        return fill.swiftUIColor
     }
 }
 

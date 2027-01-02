@@ -75,8 +75,8 @@ The `swift/` package separates multiplatform SwiftUI state and views from macOS 
 
 | Swift target | Platform | Role |
 |---|---|---|
-| `SharedUI` | macOS 15+, iOS 18+, tvOS 18+ | Shared control RPC and emergency helper-admin IPC clients, observable `VelumStore`, seven Dashboard sections (`Activity`, `Overview`, `Requests`, `Process`, `Policy`, `Rule`, `More` with 7 subpages), share-link parser, and iOS/tvOS adaptive views. |
-| `VelumMac` | macOS 15+ | Custom theme-aware archway status bar (`NSStatusItem` + `NSMenu` with live speed, outbound mode, hover proxy submenus, Top Clients, and Shell Export) and 7-panel `NavigationSplitView` desktop shell. |
+| `SharedUI` | macOS 15+, iOS 18+, tvOS 18+ | Shared control RPC and emergency helper-admin IPC clients, adaptive `VelumStore` rate and polling engine, two-domain `VelumLatencyClassifier`, Fritsch-Carlson monotone Hermite waveform canvas, unified CST sheets, flattened dashboard views (`Console`, `Policies`, `Requests`, `Processes`, `Rules`, `Profiles & Modules`, `DNS & Logs`, `Settings`), share-link parser, and iOS/tvOS adaptive views. |
+| `VelumMac` | macOS 15+ | Fixed-width archway status bar (`NSStatusItem` + 1 Hz live-refreshing interactive `NSMenu` with corner mode badge, solid latency pills, and `NSWorkspace` process icons), `NSTableView` data tables, `NSTextView` `.conf` code editor, `Cmd+K` command palette, and unified compact `NavigationSplitView` desktop shell. |
 | `VelumApp` | macOS 15+ | macOS application executable wiring `VelumAppDelegate`, dynamic Dock activation policy, and the `VelumMac` Dashboard window scene. |
 | `VelumPacketTunnel` | macOS 15+, iOS 18+, tvOS 18+ | Reserved Milestone 4 `NEPacketTunnelProvider` network settings builder and extension scaffold. |
 

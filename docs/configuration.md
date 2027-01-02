@@ -6,7 +6,7 @@ Velum uses Surge-grammar INI profiles parsed into a lossless Concrete Syntax Tre
 
 `ProfileDocument` preserves blank lines, full-line comments (`#`, `;`, `//`), inline comments, section ordering, and key ordering across edits made by `velumctl` or `Velum.app`. Programmatic updates rewrite only the targeted key or rule line so hand-maintained profiles remain diff-friendly.
 
-On cold start when the configured profile directory contains no `.conf` files, `velumd` materializes the minimal tracked template from `docs/Default.conf` (`0600`) without injecting any unsolicited `rule-dns-server`. Machine-local workstation preferences live separately in `<state_dir>/daemon-settings.json` (`0600`, atomic rename) so synced `.conf` profiles stay clean; this file stores `custom_profile_dir` (relocated via `velumctl profile set-dir <PATH>` or `More -> Profile`), `active_profile_name`, `auto_reload_profile` (`auto_reload` file-watcher toggle), machine-local `log_level_override` (`velumctl log-level`), and preset or custom GeoIP `Country.mmdb` refresh settings (`geoip_custom_url`, `auto_update_geoip_weekly`).
+On cold start when the configured profile directory contains no `.conf` files, `velumd` materializes the minimal tracked template from `docs/Default.conf` (`0600`) without injecting any unsolicited `rule-dns-server`. Machine-local workstation preferences live separately in `<state_dir>/daemon-settings.json` (`0600`, atomic rename) so synced `.conf` profiles stay clean; this file stores `custom_profile_dir` (relocated via `velumctl profile set-dir <PATH>` or `Profiles & Modules -> Profiles`), `active_profile_name`, `auto_reload_profile` (`auto_reload` file-watcher toggle), machine-local `log_level_override` (`velumctl log-level`), and preset or custom GeoIP `Country.mmdb` refresh settings (`geoip_custom_url`, `auto_update_geoip_weekly`).
 
 Rules can be disabled in place without deletion by prefixing the line with `#!velum-disabled `. The compiler records disabled lines with `enabled = false` while leaving their position and comments intact in the profile file.
 
@@ -212,7 +212,7 @@ mtproto-secret = ee00112233445566778899aabbccddeeff6578616d706c652e636f6d
 
 ## Runtime .sgmodule overlays
 
-Velum applies Surge `.sgmodule` extensions as runtime overlays without mutating base `.conf` CST rule slots. Installed overlays are stored under `<profile_dir>/modules/` and indexed in `<state_dir>/modules.json` (`0600`), managed via `velumctl module <list | add | enable | disable | remove>` or `More -> Module` in `Velum.app`.
+Velum applies Surge `.sgmodule` extensions as runtime overlays without mutating base `.conf` CST rule slots. Installed overlays are stored under `<profile_dir>/modules/` and indexed in `<state_dir>/modules.json` (`0600`), managed via `velumctl module <list | add | enable | disable | remove>` or `Profiles & Modules -> Modules` in `Velum.app`.
 
 Supported `.sgmodule` sections (`[General]`, `[Host]`, `[Rule]`, `[Proxy]`, `[Proxy Group]`) merge deterministically on top of the active profile during compilation and hot-reload via `ArcSwap`, while unsupported sections such as `[MITM]` or `[Script]` are recorded as inert warnings. Use `velumctl config diff` to inspect active `.sgmodule` and ephemeral `rule temp` overlays relative to the base profile.
 

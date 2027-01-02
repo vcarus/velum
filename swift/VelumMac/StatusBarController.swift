@@ -4,13 +4,17 @@ import Observation
 import SharedUI
 import SwiftUI
 
-/// Native AppKit `NSStatusItem` + dynamic `NSMenu` controller modeled after high-density macOS
-/// network tools: Velum archway tray icon, optional stacked throughput rate in the status bar,
-/// hover submenus for Outbound Mode, Policy Groups, Modules, and Profiles, and instant window
-/// routing (V001).
+/// Native AppKit `NSStatusItem` + dynamic `NSMenu` controller implementing Apple HIG 256 pt tray
+/// proportions, fixed-width zero-jitter status canvas, solid semantic pill badges, non-dismissing
+/// interactive rows, and 1 Hz `RunLoop.Mode.common` live refresh while expanded (V001, V008).
 @MainActor
 public final class StatusBarController: NSObject, NSMenuDelegate {
-    private static let rightTabLocation: CGFloat = 268
+    private static let menuMinimumWidth: CGFloat = 252
+    private static let interactiveRowWidth: CGFloat = 256
+    private static let interactiveRowHeight: CGFloat = 24
+    private static let rightTabLocation: CGFloat = 196
+    private static let iconOnlyStatusLength: CGFloat = 26
+    private static let speedStatusLength: CGFloat = 74
 
     public let store: VelumStore
     public let preferences: VelumPreferences
@@ -20,12 +24,34 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private let onOpenRequests: () -> Void
     private let onOpenProcess: (String) -> Void
     private let onOpenModules: () -> Void
+    private let onOpenSettings: () -> Void
+
+    private var isRootMenuOpen = false
+    private var menuRefreshTimer: Timer?
+    private var probingGroups: Set<String> = []
+    private var probingMembers: Set<String> = []
+
+    // Live-updatable references retained while the root menu is open so 1 Hz ticks mutate in place
+    // without calling `menu.removeAllItems()` during AppKit event tracking (V008).
+    private var outboundModeParentItem: NSMenuItem?
+    private var outboundModeRowViews: [OutboundMode: VelumInteractiveMenuRowView] = [:]
+    private var globalTargetRowViews: [String: VelumInteractiveMenuRowView] = [:]
+    private var connectivityItem: NSMenuItem?
+    private var parentGroupItems: [String: NSMenuItem] = [:]
+    private var groupBenchmarkRowViews: [String: VelumInteractiveMenuRowView] = [:]
+    private var groupMemberRowViews: [String: [String: VelumInteractiveMenuRowView]] = [:]
+    private var topClientItems: [NSMenuItem] = []
+    private var moduleRowViews: [String: VelumInteractiveMenuRowView] = [:]
+    private var systemProxyRowView: VelumInteractiveMenuRowView?
+    private var enhancedModeRowView: VelumInteractiveMenuRowView?
+    private var showSpeedRowView: VelumInteractiveMenuRowView?
 
     public var showSpeedInMenuBar: Bool {
         get { preferences.showSpeedInMenuBar }
         set {
             preferences.showSpeedInMenuBar = newValue
             refreshStatusBarButton()
+            showSpeedRowView?.updateAccessory(.togglePill(isOn: newValue, keyHint: nil))
         }
     }
 
@@ -35,7 +61,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         onShowMainWindow: @escaping () -> Void,
         onOpenRequests: @escaping () -> Void = {},
         onOpenProcess: @escaping (String) -> Void = { _ in },
-        onOpenModules: @escaping () -> Void = {}
+        onOpenModules: @escaping () -> Void = {},
+        onOpenSettings: @escaping () -> Void = {}
     ) {
         self.store = store
         self.preferences = preferences
@@ -43,12 +70,14 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         self.onOpenRequests = onOpenRequests
         self.onOpenProcess = onOpenProcess
         self.onOpenModules = onOpenModules
-        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.onOpenSettings = onOpenSettings
+        self.statusItem = NSStatusBar.system.statusItem(withLength: Self.iconOnlyStatusLength)
         self.menu = NSMenu()
         super.init()
 
         menu.delegate = self
         menu.autoenablesItems = false
+        menu.minimumWidth = Self.menuMinimumWidth
         statusItem.menu = menu
 
         refreshStatusBarButton()
@@ -56,7 +85,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     /// Re-registers Observation tracking so live lockdown transitions, throughput rates, outbound
-    /// mode, and Appearance settings update the menu bar button immediately (V001).
+    /// mode, and Appearance settings update the fixed-width menu bar canvas immediately (V001).
     private func startObservingStatusBar() {
         withObservationTracking {
             _ = store.effectiveLockdownState
@@ -77,8 +106,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Updates the menu bar archway tray icon, disabled appearance, optional compact mode badge
-    /// (`R`/`G`/`D`), and optional stacked live throughput readout.
+    /// Updates the fixed-width `NSStatusItem` canvas (`26 pt` icon-only or `74 pt` with stacked
+    /// live throughput), avoiding `NSButton.attributedTitle` baseline jitter (V008).
     public func refreshStatusBarButton() {
         guard let button = statusItem.button else { return }
 
@@ -86,75 +115,103 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             if case .captivePortalBypass = store.effectiveLockdownState { return true }
             return false
         }()
-        button.image = VelumBrandAssets.statusBarImage(
-            appearanceOverride: preferences.themeMode,
-            lockdownHold: store.isInLockdownHold,
-            captiveBypass: isCaptiveBypass
-        )
-        button.imagePosition = .imageLeading
-        button.needsDisplay = true
-
         let activeTraffic =
             (store.overview?.systemProxyEnabled ?? false)
             || (store.overview?.enhancedModeEnabled ?? false)
-        button.appearsDisabled = preferences.grayOutWhenInactive && !activeTraffic
-
-        let modeTag: String? = preferences.showOutboundModeInMenuBar
-            ? compactOutboundModeTag(store.activeOutboundMode)
+        let shouldShowSpeed = showSpeedInMenuBar && activeTraffic
+        let outboundBadge: OutboundMode? = preferences.showOutboundModeInMenuBar
+            ? store.activeOutboundMode
             : nil
 
-        if showSpeedInMenuBar && activeTraffic {
-            let up = VelumFormatters.compactRate(store.overview?.uploadBps ?? 0)
-            let down = VelumFormatters.compactRate(store.overview?.downloadBps ?? 0)
-            let style = NSMutableParagraphStyle()
-            style.alignment = .right
-            style.maximumLineHeight = 9.5
-            style.minimumLineHeight = 9.5
-            style.lineSpacing = 0
-
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .medium)
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .paragraphStyle: style,
-                .baselineOffset: -1.5,
-            ]
-            let prefix = modeTag.map { " \($0)" } ?? ""
-            button.attributedTitle = NSAttributedString(
-                string: "\(prefix) \u{2191} \(up)\n \u{2193} \(down)",
-                attributes: attrs
-            )
-        } else if let modeTag {
-            let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
-            button.attributedTitle = NSAttributedString(
-                string: " \(modeTag)",
-                attributes: [.font: font]
-            )
-        } else {
-            button.attributedTitle = NSAttributedString(string: "")
-            button.title = ""
-        }
-    }
-
-    private func compactOutboundModeTag(_ mode: OutboundMode) -> String {
-        switch mode {
-        case .rule: return "R"
-        case .global: return "G"
-        case .direct: return "D"
-        }
+        statusItem.length = shouldShowSpeed ? Self.speedStatusLength : Self.iconOnlyStatusLength
+        button.imagePosition = .imageOnly
+        button.title = ""
+        button.attributedTitle = NSAttributedString(string: "")
+        button.image = VelumBrandAssets.statusBarCanvasImage(
+            appearanceOverride: preferences.themeMode,
+            lockdownHold: store.isInLockdownHold,
+            captiveBypass: isCaptiveBypass,
+            outboundModeBadge: outboundBadge,
+            showSpeed: shouldShowSpeed,
+            uploadBps: store.overview?.uploadBps ?? 0,
+            downloadBps: store.overview?.downloadBps ?? 0
+        )
+        button.appearsDisabled = preferences.grayOutWhenInactive && !activeTraffic
+        button.needsDisplay = true
     }
 
     // MARK: - NSMenuDelegate
 
     public func menuWillOpen(_ menu: NSMenu) {
+        // Ignore submenu open callbacks so only the root menu owns the 1 Hz live refresh timer.
+        guard menu === self.menu else { return }
+        isRootMenuOpen = true
+        store.isTrayMenuOpen = true
         rebuildMenu()
-        Task {
-            await store.refreshOverview()
-            await store.refreshPolicies()
+        startMenuRefreshTimer()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.store.refreshTrayLiveTelemetry()
+            self.applyLiveMenuUpdatesInPlace()
         }
     }
 
+    public func menuDidClose(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        isRootMenuOpen = false
+        store.isTrayMenuOpen = false
+        stopMenuRefreshTimer()
+    }
+
+    private func startMenuRefreshTimer() {
+        stopMenuRefreshTimer()
+        // Explicitly schedule in `.common` mode so ticks fire during `NSEventTrackingRunLoopMode`.
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            Task { @MainActor [weak self] in
+                await self?.handleMenuLiveRefreshTick()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        menuRefreshTimer = timer
+    }
+
+    private func stopMenuRefreshTimer() {
+        menuRefreshTimer?.invalidate()
+        menuRefreshTimer = nil
+    }
+
+    private func handleMenuLiveRefreshTick() async {
+        guard isRootMenuOpen else { return }
+        await store.refreshTrayLiveTelemetry()
+        applyLiveMenuUpdatesInPlace()
+    }
+
+    private func resetLiveItemReferences() {
+        outboundModeParentItem = nil
+        outboundModeRowViews.removeAll()
+        globalTargetRowViews.removeAll()
+        connectivityItem = nil
+        parentGroupItems.removeAll()
+        groupBenchmarkRowViews.removeAll()
+        groupMemberRowViews.removeAll()
+        topClientItems.removeAll()
+        moduleRowViews.removeAll()
+        systemProxyRowView = nil
+        enhancedModeRowView = nil
+        showSpeedRowView = nil
+    }
+
     private func rebuildMenu() {
+        resetLiveItemReferences()
         menu.removeAllItems()
+
+        // Never set `.state = .on` on any root `NSMenuItem` so AppKit reserves zero left checkmark
+        // gutter across the 256 pt root menu (V008).
 
         // 1. Emergency alert items only when active.
         var addedAlert = false
@@ -186,8 +243,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             addedAlert = true
         }
         if let reloadErr = store.overview?.lastReloadError, !reloadErr.isEmpty {
-            let truncated = reloadErr.count > 44
-                ? String(reloadErr.prefix(44)) + "..."
+            let truncated = reloadErr.count > 36
+                ? String(reloadErr.prefix(36)) + "..."
                 : reloadErr
             let errItem = NSMenuItem(
                 title: "Reload Failed: \(truncated)",
@@ -212,41 +269,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         showMain.target = self
         menu.addItem(showMain)
 
-        if preferences.showConnectivityQualityInMenu, let ov = store.overview {
-            let dnsQuality: String? = {
-                switch (ov.tier1DnsRttMs, ov.tier2DnsRttMs) {
-                case let (t1?, t2?): return "DNS \(t1)/\(t2) ms"
-                case let (t1?, nil): return "DNS \(t1) ms"
-                case let (nil, t2?): return "DNS \(t2) ms"
-                case (nil, nil): return nil
-                }
-            }()
-            if let dnsQuality {
-                let qualityItem = makeDualColumnItem(
-                    left: "Connectivity",
-                    right: dnsQuality,
-                    rightColor: .secondaryLabelColor,
-                    action: nil
-                )
-                qualityItem.isEnabled = false
-                menu.addItem(qualityItem)
-            }
-        }
-
-        // 3. Separator.
         menu.addItem(.separator())
 
-        // 4. Outbound Mode submenu.
-        let modeItem = makeDualColumnItem(
-            left: "Outbound Mode",
-            right: store.activeOutboundMode.shortTag,
-            rightColor: .secondaryLabelColor,
-            action: nil
-        )
+        // 3. Outbound Mode parent item with inline [R]/[G]/[D] pill badge + interactive submenu.
+        let modeItem = makeOutboundModeParentItem(mode: store.activeOutboundMode)
         modeItem.submenu = buildOutboundModeSubmenu()
+        outboundModeParentItem = modeItem
         menu.addItem(modeItem)
 
-        // 5. Visible Policy Groups with hover submenus.
+        // 4. Visible Policy Groups with hover submenus.
         let visibleGroups = store.policies.groups.filter { !$0.hidden }
         for group in visibleGroups {
             let groupItem = makeDualColumnItem(
@@ -256,10 +287,18 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                 action: nil
             )
             groupItem.submenu = buildPolicyGroupSubmenu(group)
+            parentGroupItems[group.name] = groupItem
             menu.addItem(groupItem)
         }
 
-        // 6-7. Top Clients section (only when active/recent connections exist).
+        // 5. Connectivity Quality directly below Policy Groups with solid semantic latency pill.
+        if preferences.showConnectivityQualityInMenu {
+            let qualityItem = makeConnectivityQualityItem()
+            connectivityItem = qualityItem
+            menu.addItem(qualityItem)
+        }
+
+        // 6. Top Clients section sorted by live B/s descending, then cumulative bytes descending.
         let topClients = aggregatedTopClients(limit: 5)
         if !topClients.isEmpty {
             menu.addItem(.separator())
@@ -268,18 +307,13 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             menu.addItem(header)
 
             for client in topClients {
-                let item = makeDualColumnItem(
-                    left: client.name,
-                    right: VelumFormatters.bytes(client.totalBytes),
-                    rightColor: .secondaryLabelColor,
-                    action: #selector(handleSelectTopClient(_:))
-                )
-                item.representedObject = client.name
+                let item = makeTopClientItem(client)
+                topClientItems.append(item)
                 menu.addItem(item)
             }
         }
 
-        // 8-9. Requests Inspector (Cmd+D).
+        // 7. Requests Inspector (Cmd+D).
         menu.addItem(.separator())
         let requestsItem = NSMenuItem(
             title: "Requests Inspector...",
@@ -290,29 +324,30 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         requestsItem.target = self
         menu.addItem(requestsItem)
 
-        // 10-14. System Proxy, Enhanced Mode, Wi-Fi Bypass, Copy Shell Export.
+        // 8. System Proxy, Enhanced Mode (non-dismissing toggles), Wi-Fi Bypass, Copy Shell Export.
         menu.addItem(.separator())
 
-        let sysProxyItem = NSMenuItem(
+        let sysProxyEnabled = store.overview?.systemProxyEnabled ?? false
+        let sysProxyRow = makeInteractiveRowView(
             title: "Set as System Proxy",
-            action: #selector(handleToggleSystemProxy),
-            keyEquivalent: "s"
-        )
-        sysProxyItem.keyEquivalentModifierMask = .command
-        sysProxyItem.target = self
-        sysProxyItem.state = (store.overview?.systemProxyEnabled ?? false) ? .on : .off
-        menu.addItem(sysProxyItem)
+            leading: .none,
+            accessory: .togglePill(isOn: sysProxyEnabled, keyHint: "\u{2318}S")
+        ) { [weak self] in
+            self?.handleInteractiveToggleSystemProxy()
+        }
+        systemProxyRowView = sysProxyRow
+        menu.addItem(wrapInteractiveRow(sysProxyRow))
 
         let enhancedEnabled = store.overview?.enhancedModeEnabled ?? false
-        let enhancedItem = NSMenuItem(
+        let enhancedRow = makeInteractiveRowView(
             title: "Enhanced Mode",
-            action: #selector(handleToggleEnhancedMode),
-            keyEquivalent: "e"
-        )
-        enhancedItem.keyEquivalentModifierMask = .command
-        enhancedItem.target = self
-        enhancedItem.state = enhancedEnabled ? .on : .off
-        menu.addItem(enhancedItem)
+            leading: .none,
+            accessory: .togglePill(isOn: enhancedEnabled, keyHint: "\u{2318}E")
+        ) { [weak self] in
+            self?.handleInteractiveToggleEnhancedMode()
+        }
+        enhancedModeRowView = enhancedRow
+        menu.addItem(wrapInteractiveRow(enhancedRow))
 
         let inCaptiveBypass: Bool = {
             if case .captivePortalBypass = store.effectiveLockdownState { return true }
@@ -337,7 +372,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         copyShellItem.target = self
         menu.addItem(copyShellItem)
 
-        // 15-18. Modules (optional), Profile, Show Speed in Menu Bar.
+        // 9. Modules (optional), Profile, Show Speed in Menu Bar (non-dismissing toggle).
         menu.addItem(.separator())
 
         if preferences.showModulesMenuInMenuBar {
@@ -355,17 +390,27 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         profileItem.submenu = buildProfileSubmenu()
         menu.addItem(profileItem)
 
-        let showSpeedItem = NSMenuItem(
+        let showSpeedRow = makeInteractiveRowView(
             title: "Show Speed in Menu Bar",
-            action: #selector(handleToggleShowSpeed),
-            keyEquivalent: ""
-        )
-        showSpeedItem.target = self
-        showSpeedItem.state = showSpeedInMenuBar ? .on : .off
-        menu.addItem(showSpeedItem)
+            leading: .none,
+            accessory: .togglePill(isOn: showSpeedInMenuBar, keyHint: nil)
+        ) { [weak self] in
+            self?.handleInteractiveToggleShowSpeed()
+        }
+        showSpeedRowView = showSpeedRow
+        menu.addItem(wrapInteractiveRow(showSpeedRow))
 
-        // 19-20. Quit Velum (Cmd+Q).
+        // 10. Settings (Cmd+,) & Quit Velum (Cmd+Q).
         menu.addItem(.separator())
+        let settingsItem = NSMenuItem(
+            title: "Settings...",
+            action: #selector(handleOpenSettings),
+            keyEquivalent: ","
+        )
+        settingsItem.keyEquivalentModifierMask = .command
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
         let quitItem = NSMenuItem(
             title: "Quit Velum",
             action: #selector(handleQuit),
@@ -376,11 +421,113 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(quitItem)
     }
 
+    // MARK: - In-Place Live Updates
+
+    /// Mutates live telemetry items in place while the menu stays open during AppKit event tracking
+    /// without removing or replacing `NSMenuItem` instances (V008).
+    private func applyLiveMenuUpdatesInPlace() {
+        guard isRootMenuOpen else { return }
+
+        let currentMode = store.activeOutboundMode
+        if let modeParent = outboundModeParentItem {
+            modeParent.attributedTitle = makeOutboundModeParentAttributedTitle(mode: currentMode)
+        }
+        for (mode, rowView) in outboundModeRowViews {
+            rowView.updateLeading(.checkmark(mode == currentMode))
+        }
+        let activeGlobal = store.activeGlobalPolicy
+        for (candidate, rowView) in globalTargetRowViews {
+            rowView.updateLeading(.checkmark(candidate == activeGlobal))
+        }
+
+        if let connectivityItem {
+            connectivityItem.attributedTitle = makeConnectivityQualityAttributedTitle()
+        }
+
+        for group in store.policies.groups where !group.hidden {
+            if let parentItem = parentGroupItems[group.name] {
+                parentItem.attributedTitle = makeDualColumnAttributedTitle(
+                    left: group.name,
+                    right: group.selected ?? "--",
+                    rightColor: .secondaryLabelColor
+                )
+            }
+            let groupIsProbing = probingGroups.contains(group.name)
+            if let benchRow = groupBenchmarkRowViews[group.name] {
+                benchRow.updateTitle(groupIsProbing ? "Benchmarking..." : "Benchmark")
+                if groupIsProbing {
+                    benchRow.updateAccessory(
+                        .customPill(text: "Probing", fill: VelumLatencyClassifier.probingFill)
+                    )
+                } else {
+                    benchRow.updateAccessory(.none)
+                }
+            }
+            if let memberViews = groupMemberRowViews[group.name] {
+                for member in group.members {
+                    guard let rowView = memberViews[member.name] else { continue }
+                    let memberKey = Self.memberProbeKey(group: group.name, member: member.name)
+                    let isProbing = groupIsProbing || probingMembers.contains(memberKey)
+                    let badgeState = VelumLatencyClassifier.classify(
+                        rttMs: member.tcpRttMs,
+                        failed: member.lastProbeFailed,
+                        inCooldown: member.inCooldown,
+                        isProbing: isProbing,
+                        domain: .proxyBenchmark(
+                            goodMs: preferences.proxyGoodRttMs,
+                            warnMs: preferences.proxyWarnRttMs
+                        )
+                    )
+                    rowView.updateLeading(.checkmark(group.selected == member.name))
+                    rowView.updateAccessory(.latencyBadge(badgeState))
+                }
+            }
+        }
+
+        if !topClientItems.isEmpty {
+            let latestClients = aggregatedTopClients(limit: topClientItems.count)
+            for (idx, item) in topClientItems.enumerated() {
+                if idx < latestClients.count {
+                    let client = latestClients[idx]
+                    item.isHidden = false
+                    item.representedObject = client.name
+                    item.image = MacAppIconCache.shared.icon(
+                        processName: client.name,
+                        processPath: client.path,
+                        pointSize: 16
+                    )
+                    item.attributedTitle = makeDualColumnAttributedTitle(
+                        left: client.name,
+                        right: VelumFormatters.compactRate(client.liveBps),
+                        rightColor: .secondaryLabelColor
+                    )
+                } else {
+                    item.isHidden = true
+                }
+            }
+        }
+
+        systemProxyRowView?.updateAccessory(
+            .togglePill(isOn: store.overview?.systemProxyEnabled ?? false, keyHint: "\u{2318}S")
+        )
+        enhancedModeRowView?.updateAccessory(
+            .togglePill(isOn: store.overview?.enhancedModeEnabled ?? false, keyHint: "\u{2318}E")
+        )
+        showSpeedRowView?.updateAccessory(
+            .togglePill(isOn: showSpeedInMenuBar, keyHint: nil)
+        )
+
+        for mod in store.modules {
+            moduleRowViews[mod.id]?.updateLeading(.checkmark(mod.enabled))
+        }
+    }
+
     // MARK: - Submenu Builders
 
     private func buildOutboundModeSubmenu() -> NSMenu {
         let sub = NSMenu()
         sub.autoenablesItems = false
+        sub.minimumWidth = Self.menuMinimumWidth
         let current = store.activeOutboundMode
 
         let modes: [(OutboundMode, String)] = [
@@ -389,15 +536,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             (.rule, "Rule-Based Proxy"),
         ]
         for (mode, title) in modes {
-            let item = NSMenuItem(
+            let row = makeInteractiveRowView(
                 title: title,
-                action: #selector(handleSelectOutboundMode(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = mode.rawValue
-            item.state = current == mode ? .on : .off
-            sub.addItem(item)
+                leading: .checkmark(current == mode),
+                accessory: .none
+            ) { [weak self] in
+                self?.handleInteractiveSelectOutboundMode(mode)
+            }
+            outboundModeRowViews[mode] = row
+            sub.addItem(wrapInteractiveRow(row))
         }
 
         let candidates = store.globalPolicyCandidates
@@ -409,15 +556,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
             let activeTarget = store.activeGlobalPolicy
             for candidate in candidates.prefix(20) {
-                let targetItem = NSMenuItem(
+                let row = makeInteractiveRowView(
                     title: candidate,
-                    action: #selector(handleSelectGlobalPolicy(_:)),
-                    keyEquivalent: ""
-                )
-                targetItem.target = self
-                targetItem.representedObject = candidate
-                targetItem.state = activeTarget == candidate ? .on : .off
-                sub.addItem(targetItem)
+                    leading: .checkmark(activeTarget == candidate),
+                    accessory: .none
+                ) { [weak self] in
+                    self?.handleInteractiveSelectGlobalPolicy(candidate)
+                }
+                globalTargetRowViews[candidate] = row
+                sub.addItem(wrapInteractiveRow(row))
             }
         }
         return sub
@@ -426,65 +573,77 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private func buildPolicyGroupSubmenu(_ group: ProxyGroupCard) -> NSMenu {
         let sub = NSMenu()
         sub.autoenablesItems = false
+        sub.minimumWidth = Self.menuMinimumWidth
 
-        let testItem = NSMenuItem(
-            title: "Test Latency",
-            action: #selector(handleTestGroupLatency(_:)),
-            keyEquivalent: ""
-        )
-        testItem.target = self
-        testItem.representedObject = group.name
-        sub.addItem(testItem)
+        let groupName = group.name
+        let isGroupProbing = probingGroups.contains(groupName)
+        let benchmarkRow = makeInteractiveRowView(
+            title: isGroupProbing ? "Benchmarking..." : "Benchmark",
+            leading: .checkmark(false),
+            accessory: isGroupProbing
+                ? .customPill(text: "Probing", fill: VelumLatencyClassifier.probingFill)
+                : .none
+        ) { [weak self] in
+            self?.handleInteractiveBenchmarkGroup(groupName)
+        }
+        groupBenchmarkRowViews[groupName] = benchmarkRow
+        sub.addItem(wrapInteractiveRow(benchmarkRow))
         sub.addItem(.separator())
 
+        var memberMap: [String: VelumInteractiveMenuRowView] = [:]
         for member in group.members {
-            let rightText: String? = {
-                if member.inCooldown { return "Cooldown" }
-                if let rtt = member.tcpRttMs { return "\(rtt) ms" }
-                return nil
-            }()
-            let rightColor: NSColor = {
-                if member.inCooldown { return .systemRed }
-                if let rtt = member.tcpRttMs {
-                    return rtt < 120 ? .systemGreen : .systemOrange
-                }
-                return .secondaryLabelColor
-            }()
-            let item = makeDualColumnItem(
-                left: member.name,
-                right: rightText,
-                rightColor: rightColor,
-                action: #selector(handleSelectGroupMember(_:))
+            let memberName = member.name
+            let memberKey = Self.memberProbeKey(group: groupName, member: memberName)
+            let isProbing = isGroupProbing || probingMembers.contains(memberKey)
+            let badgeState = VelumLatencyClassifier.classify(
+                rttMs: member.tcpRttMs,
+                failed: member.lastProbeFailed,
+                inCooldown: member.inCooldown,
+                isProbing: isProbing,
+                domain: .proxyBenchmark(
+                    goodMs: preferences.proxyGoodRttMs,
+                    warnMs: preferences.proxyWarnRttMs
+                )
             )
-            item.state = group.selected == member.name ? .on : .off
-            item.representedObject = GroupMemberTarget(
-                group: group.name,
-                member: member.name,
-                isSelectGroup: group.kind == .select
-            )
-            sub.addItem(item)
+            let isSelectGroup = group.kind == .select
+            let row = makeInteractiveRowView(
+                title: memberName,
+                leading: .checkmark(group.selected == memberName),
+                accessory: .latencyBadge(badgeState)
+            ) { [weak self] in
+                self?.handleInteractiveGroupMemberClick(
+                    group: groupName,
+                    member: memberName,
+                    isSelectGroup: isSelectGroup
+                )
+            }
+            memberMap[memberName] = row
+            sub.addItem(wrapInteractiveRow(row))
         }
+        groupMemberRowViews[groupName] = memberMap
         return sub
     }
 
     private func buildModulesSubmenu() -> NSMenu {
         let sub = NSMenu()
         sub.autoenablesItems = false
+        sub.minimumWidth = Self.menuMinimumWidth
         if store.modules.isEmpty {
             let empty = NSMenuItem(title: "No Modules Installed", action: nil, keyEquivalent: "")
             empty.isEnabled = false
             sub.addItem(empty)
         } else {
             for mod in store.modules {
-                let item = NSMenuItem(
+                let modId = mod.id
+                let row = makeInteractiveRowView(
                     title: mod.name,
-                    action: #selector(handleToggleModule(_:)),
-                    keyEquivalent: ""
-                )
-                item.target = self
-                item.state = mod.enabled ? .on : .off
-                item.representedObject = ModuleToggleTarget(id: mod.id, nextEnabled: !mod.enabled)
-                sub.addItem(item)
+                    leading: .checkmark(mod.enabled),
+                    accessory: .none
+                ) { [weak self] in
+                    self?.handleInteractiveToggleModule(id: modId)
+                }
+                moduleRowViews[modId] = row
+                sub.addItem(wrapInteractiveRow(row))
             }
         }
         sub.addItem(.separator())
@@ -501,6 +660,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private func buildProfileSubmenu() -> NSMenu {
         let sub = NSMenu()
         sub.autoenablesItems = false
+        sub.minimumWidth = Self.menuMinimumWidth
         for profile in store.profiles {
             let item = NSMenuItem(
                 title: profile.name,
@@ -525,27 +685,272 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         return sub
     }
 
-    // MARK: - Formatting & Aggregation Helpers
+    // MARK: - Interactive Row Construction & In-Place Actions
+
+    private func makeInteractiveRowView(
+        title: String,
+        leading: VelumInteractiveMenuRowView.LeadingStyle,
+        accessory: VelumInteractiveMenuRowView.AccessoryStyle,
+        onClick: @escaping () -> Void
+    ) -> VelumInteractiveMenuRowView {
+        VelumInteractiveMenuRowView(
+            frame: NSRect(
+                x: 0,
+                y: 0,
+                width: Self.interactiveRowWidth,
+                height: Self.interactiveRowHeight
+            ),
+            title: title,
+            leading: leading,
+            accessory: accessory,
+            onClick: onClick
+        )
+    }
+
+    private func wrapInteractiveRow(_ rowView: VelumInteractiveMenuRowView) -> NSMenuItem {
+        let item = NSMenuItem()
+        item.view = rowView
+        return item
+    }
+
+    private func handleInteractiveToggleSystemProxy() {
+        let next = !(store.overview?.systemProxyEnabled ?? false)
+        systemProxyRowView?.updateAccessory(.togglePill(isOn: next, keyHint: "\u{2318}S"))
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.store.setSystemProxy(next)
+            self.refreshStatusBarButton()
+            self.applyLiveMenuUpdatesInPlace()
+        }
+    }
+
+    private func handleInteractiveToggleEnhancedMode() {
+        let next = !(store.overview?.enhancedModeEnabled ?? false)
+        enhancedModeRowView?.updateAccessory(.togglePill(isOn: next, keyHint: "\u{2318}E"))
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.store.setEnhancedMode(next)
+            self.refreshStatusBarButton()
+            self.applyLiveMenuUpdatesInPlace()
+        }
+    }
+
+    private func handleInteractiveToggleShowSpeed() {
+        showSpeedInMenuBar.toggle()
+    }
+
+    private func handleInteractiveSelectOutboundMode(_ mode: OutboundMode) {
+        for (candidateMode, rowView) in outboundModeRowViews {
+            rowView.updateLeading(.checkmark(candidateMode == mode))
+        }
+        outboundModeParentItem?.attributedTitle = makeOutboundModeParentAttributedTitle(mode: mode)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.store.setOutboundMode(mode)
+            self.refreshStatusBarButton()
+            self.applyLiveMenuUpdatesInPlace()
+        }
+    }
+
+    private func handleInteractiveSelectGlobalPolicy(_ policy: String) {
+        for (candidate, rowView) in globalTargetRowViews {
+            rowView.updateLeading(.checkmark(candidate == policy))
+        }
+        for (candidateMode, rowView) in outboundModeRowViews {
+            rowView.updateLeading(.checkmark(candidateMode == .global))
+        }
+        outboundModeParentItem?.attributedTitle = makeOutboundModeParentAttributedTitle(
+            mode: .global
+        )
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.store.setOutboundMode(.global, globalPolicy: policy)
+            self.refreshStatusBarButton()
+            self.applyLiveMenuUpdatesInPlace()
+        }
+    }
+
+    private func handleInteractiveBenchmarkGroup(_ groupName: String) {
+        guard !probingGroups.contains(groupName) else { return }
+        probingGroups.insert(groupName)
+        if let benchRow = groupBenchmarkRowViews[groupName] {
+            benchRow.updateTitle("Benchmarking...")
+            benchRow.updateAccessory(
+                .customPill(text: "Probing", fill: VelumLatencyClassifier.probingFill)
+            )
+        }
+        if let memberViews = groupMemberRowViews[groupName] {
+            for rowView in memberViews.values {
+                rowView.updateAccessory(.latencyBadge(.probing))
+            }
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.store.testGroupLatency(group: groupName, udp: false)
+            self.probingGroups.remove(groupName)
+            self.applyLiveMenuUpdatesInPlace()
+        }
+    }
+
+    private func handleInteractiveGroupMemberClick(
+        group groupName: String,
+        member memberName: String,
+        isSelectGroup: Bool
+    ) {
+        if isSelectGroup {
+            if let memberViews = groupMemberRowViews[groupName] {
+                for (name, rowView) in memberViews {
+                    rowView.updateLeading(.checkmark(name == memberName))
+                }
+            }
+            if let parentItem = parentGroupItems[groupName] {
+                parentItem.attributedTitle = makeDualColumnAttributedTitle(
+                    left: groupName,
+                    right: memberName,
+                    rightColor: .secondaryLabelColor
+                )
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.store.selectGroupMember(group: groupName, member: memberName)
+                self.applyLiveMenuUpdatesInPlace()
+            }
+        } else {
+            let key = Self.memberProbeKey(group: groupName, member: memberName)
+            guard !probingMembers.contains(key) else { return }
+            probingMembers.insert(key)
+            groupMemberRowViews[groupName]?[memberName]?.updateAccessory(.latencyBadge(.probing))
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.store.testPolicyLatency(policy: memberName, udp: false)
+                self.probingMembers.remove(key)
+                self.applyLiveMenuUpdatesInPlace()
+            }
+        }
+    }
+
+    private func handleInteractiveToggleModule(id: String) {
+        let currentEnabled = store.modules.first(where: { $0.id == id })?.enabled ?? false
+        let nextEnabled = !currentEnabled
+        moduleRowViews[id]?.updateLeading(.checkmark(nextEnabled))
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.store.setModuleEnabled(id: id, enabled: nextEnabled)
+            self.applyLiveMenuUpdatesInPlace()
+        }
+    }
+
+    private static func memberProbeKey(group: String, member: String) -> String {
+        "\(group)\u{0}\(member)"
+    }
+
+    // MARK: - Formatting, Pill Badges & Aggregation Helpers
 
     private struct TopClientEntry {
         let name: String
+        let path: String?
+        let liveBps: UInt64
         let totalBytes: UInt64
     }
 
     private func aggregatedTopClients(limit: Int) -> [TopClientEntry] {
         var totals: [String: UInt64] = [:]
+        var paths: [String: String] = [:]
         for conn in store.connections {
             let name = conn.processName ?? "System"
             totals[name, default: 0] &+= (conn.txBytes &+ conn.rxBytes)
+            if paths[name] == nil, let path = conn.processPath, !path.isEmpty {
+                paths[name] = path
+            }
         }
         return totals
-            .map { TopClientEntry(name: $0.key, totalBytes: $0.value) }
+            .map { name, totalBytes in
+                TopClientEntry(
+                    name: name,
+                    path: paths[name],
+                    liveBps: store.processRates[name]?.totalBps ?? 0,
+                    totalBytes: totalBytes
+                )
+            }
             .sorted { lhs, rhs in
+                if lhs.liveBps != rhs.liveBps { return lhs.liveBps > rhs.liveBps }
                 if lhs.totalBytes != rhs.totalBytes { return lhs.totalBytes > rhs.totalBytes }
                 return lhs.name < rhs.name
             }
             .prefix(limit)
             .map { $0 }
+    }
+
+    private func makeTopClientItem(_ client: TopClientEntry) -> NSMenuItem {
+        let item = makeDualColumnItem(
+            left: client.name,
+            right: VelumFormatters.compactRate(client.liveBps),
+            rightColor: .secondaryLabelColor,
+            action: #selector(handleSelectTopClient(_:))
+        )
+        item.representedObject = client.name
+        item.image = MacAppIconCache.shared.icon(
+            processName: client.name,
+            processPath: client.path,
+            pointSize: 16
+        )
+        return item
+    }
+
+    private func makeOutboundModeParentItem(mode: OutboundMode) -> NSMenuItem {
+        let item = NSMenuItem(title: "Outbound Mode", action: nil, keyEquivalent: "")
+        item.attributedTitle = makeOutboundModeParentAttributedTitle(mode: mode)
+        return item
+    }
+
+    private func makeOutboundModeParentAttributedTitle(mode: OutboundMode) -> NSAttributedString {
+        let (letter, fill): (String, VelumLatencyClassifier.SrgbColor) = {
+            switch mode {
+            case .rule:
+                return ("R", VelumLatencyClassifier.SrgbColor(red: 0.04, green: 0.52, blue: 1.0))
+            case .global:
+                return ("G", VelumLatencyClassifier.SrgbColor(red: 0.37, green: 0.36, blue: 0.90))
+            case .direct:
+                return ("D", VelumLatencyClassifier.SrgbColor(red: 0.16, green: 0.76, blue: 0.64))
+            }
+        }()
+        let pill = Self.makeInlinePillImage(text: letter, fill: fill, minWidth: 18, bold: true)
+        return makeDualColumnPillAttributedTitle(left: "Outbound Mode", pillImage: pill)
+    }
+
+    private func makeConnectivityQualityItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Connectivity Quality", action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        item.attributedTitle = makeConnectivityQualityAttributedTitle()
+        return item
+    }
+
+    private func makeConnectivityQualityAttributedTitle() -> NSAttributedString {
+        let bestDnsRtt: UInt64? = {
+            guard let ov = store.overview else { return nil }
+            switch (ov.tier1DnsRttMs, ov.tier2DnsRttMs) {
+            case let (t1?, t2?): return min(t1, t2)
+            case let (t1?, nil): return t1
+            case let (nil, t2?): return t2
+            case (nil, nil): return nil
+            }
+        }()
+        let state = VelumLatencyClassifier.classify(
+            rttMs: bestDnsRtt,
+            failed: false,
+            domain: .connectivityQuality
+        )
+        if let text = VelumLatencyClassifier.formattedText(for: state),
+           let fill = VelumLatencyClassifier.fill(for: state)
+        {
+            let pill = Self.makeInlinePillImage(text: text, fill: fill, minWidth: 34, bold: false)
+            return makeDualColumnPillAttributedTitle(left: "Connectivity Quality", pillImage: pill)
+        }
+        return makeDualColumnAttributedTitle(
+            left: "Connectivity Quality",
+            right: "--",
+            rightColor: .secondaryLabelColor
+        )
     }
 
     private func makeDualColumnItem(
@@ -556,14 +961,26 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     ) -> NSMenuItem {
         let item = NSMenuItem(title: left, action: action, keyEquivalent: "")
         item.target = self
+        item.attributedTitle = makeDualColumnAttributedTitle(
+            left: left,
+            right: right,
+            rightColor: rightColor
+        )
+        return item
+    }
 
+    private func makeDualColumnAttributedTitle(
+        left: String,
+        right: String?,
+        rightColor: NSColor
+    ) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.tabStops = [NSTextTab(textAlignment: .right, location: Self.rightTabLocation)]
         style.lineBreakMode = .byTruncatingTail
 
         let displayLeft: String = {
-            guard right != nil, left.count > 24 else { return left }
-            return String(left.prefix(23)) + "..."
+            guard right != nil, left.count > 20 else { return left }
+            return String(left.prefix(19)) + "..."
         }()
 
         let titleFont = NSFont.menuFont(ofSize: 13)
@@ -587,31 +1004,96 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                 )
             )
         }
-        item.attributedTitle = attr
-        return item
+        return attr
     }
 
-    // MARK: - Menu Action Targets
+    private func makeDualColumnPillAttributedTitle(
+        left: String,
+        pillImage: NSImage
+    ) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.tabStops = [NSTextTab(textAlignment: .right, location: Self.rightTabLocation)]
+        style.lineBreakMode = .byTruncatingTail
 
-    private final class GroupMemberTarget: NSObject {
-        let group: String
-        let member: String
-        let isSelectGroup: Bool
-        init(group: String, member: String, isSelectGroup: Bool) {
-            self.group = group
-            self.member = member
-            self.isSelectGroup = isSelectGroup
+        let titleFont = NSFont.menuFont(ofSize: 13)
+        let attr = NSMutableAttributedString(
+            string: "\(left)\t",
+            attributes: [
+                .font: titleFont,
+                .paragraphStyle: style,
+            ]
+        )
+        let attachment = NSTextAttachment()
+        attachment.image = pillImage
+        attachment.bounds = CGRect(
+            x: 0,
+            y: -3.0,
+            width: pillImage.size.width,
+            height: pillImage.size.height
+        )
+        let attachmentStr = NSMutableAttributedString(attachment: attachment)
+        attachmentStr.addAttribute(
+            .paragraphStyle,
+            value: style,
+            range: NSRange(location: 0, length: attachmentStr.length)
+        )
+        attr.append(attachmentStr)
+        return attr
+    }
+
+    /// Renders a 16 pt tall solid rounded-rect pill badge `NSImage` for inline `NSTextAttachment`
+    /// placement in standard `NSMenuItem` titles (V008).
+    private static func makeInlinePillImage(
+        text: String,
+        fill: VelumLatencyClassifier.SrgbColor,
+        minWidth: CGFloat,
+        bold: Bool
+    ) -> NSImage {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: bold ? .bold : .semibold)
+        let textWidth = NSAttributedString(
+            string: text,
+            attributes: [.font: font]
+        ).size().width
+        let height: CGFloat = 16
+        let width = max(minWidth, ceil(textWidth) + 10)
+        let pillSize = NSSize(width: width, height: height)
+
+        let image = NSImage(size: pillSize, flipped: false) { rect in
+            let bgColor = NSColor(
+                srgbRed: fill.red,
+                green: fill.green,
+                blue: fill.blue,
+                alpha: 1.0
+            )
+            let path = NSBezierPath(roundedRect: rect, xRadius: 3.5, yRadius: 3.5)
+            bgColor.setFill()
+            path.fill()
+
+            let drawFont = NSFont.monospacedDigitSystemFont(
+                ofSize: 11,
+                weight: bold ? .bold : .semibold
+            )
+            let label = NSAttributedString(
+                string: text,
+                attributes: [
+                    .font: drawFont,
+                    .foregroundColor: NSColor.white,
+                ]
+            )
+            let labelSize = label.size()
+            label.draw(
+                at: NSPoint(
+                    x: rect.midX - labelSize.width / 2.0,
+                    y: rect.midY - labelSize.height / 2.0
+                )
+            )
+            return true
         }
+        image.isTemplate = false
+        return image
     }
 
-    private final class ModuleToggleTarget: NSObject {
-        let id: String
-        let nextEnabled: Bool
-        init(id: String, nextEnabled: Bool) {
-            self.id = id
-            self.nextEnabled = nextEnabled
-        }
-    }
+    // MARK: - Standard Menu Action Targets
 
     @objc private func handleEmergencyUnlock() {
         Task { await store.emergencyDisarmViaHelper() }
@@ -629,46 +1111,14 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         onOpenRequests()
     }
 
+    @objc private func handleOpenSettings() {
+        onOpenSettings()
+    }
+
     @objc private func handleSelectTopClient(_ sender: NSMenuItem) {
         if let name = sender.representedObject as? String {
             onOpenProcess(name)
         }
-    }
-
-    @objc private func handleSelectOutboundMode(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let mode = OutboundMode(rawValue: raw)
-        else { return }
-        Task { await store.setOutboundMode(mode) }
-    }
-
-    @objc private func handleSelectGlobalPolicy(_ sender: NSMenuItem) {
-        guard let policy = sender.representedObject as? String else { return }
-        Task { await store.setOutboundMode(.global, globalPolicy: policy) }
-    }
-
-    @objc private func handleTestGroupLatency(_ sender: NSMenuItem) {
-        guard let group = sender.representedObject as? String else { return }
-        Task { _ = await store.testGroupLatency(group: group, udp: false) }
-    }
-
-    @objc private func handleSelectGroupMember(_ sender: NSMenuItem) {
-        guard let target = sender.representedObject as? GroupMemberTarget else { return }
-        if target.isSelectGroup {
-            Task { await store.selectGroupMember(group: target.group, member: target.member) }
-        } else {
-            Task { _ = await store.testPolicyLatency(policy: target.member, udp: false) }
-        }
-    }
-
-    @objc private func handleToggleSystemProxy() {
-        let next = !(store.overview?.systemProxyEnabled ?? false)
-        Task { await store.setSystemProxy(next) }
-    }
-
-    @objc private func handleToggleEnhancedMode() {
-        let next = !(store.overview?.enhancedModeEnabled ?? false)
-        Task { await store.setEnhancedMode(next) }
     }
 
     @objc private func handleTriggerCaptiveBypass() {
@@ -677,11 +1127,6 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func handleCopyShellExport() {
         VelumClipboard.copy(store.shellExportCommand)
-    }
-
-    @objc private func handleToggleModule(_ sender: NSMenuItem) {
-        guard let target = sender.representedObject as? ModuleToggleTarget else { return }
-        Task { await store.setModuleEnabled(id: target.id, enabled: target.nextEnabled) }
     }
 
     @objc private func handleOpenModules() {
@@ -697,12 +1142,294 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         Task { await store.reloadProfile() }
     }
 
-    @objc private func handleToggleShowSpeed() {
-        showSpeedInMenuBar.toggle()
-    }
-
     @objc private func handleQuit() {
         NSApp.terminate(nil)
+    }
+}
+
+// MARK: - Non-Dismissing Interactive Menu Row View (V008)
+
+/// Custom `NSMenuItem.view` subclass that handles hover highlights and clicks in place without
+/// dismissing the surrounding `NSMenu`, enabling live benchmarking, policy selection, and toggle
+/// switches directly inside the tray dropdown (V008).
+@MainActor
+private final class VelumInteractiveMenuRowView: NSView {
+    enum LeadingStyle {
+        case none
+        case checkmark(Bool)
+    }
+
+    enum AccessoryStyle {
+        case none
+        case togglePill(isOn: Bool, keyHint: String?)
+        case latencyBadge(VelumLatencyClassifier.BadgeState)
+        case customPill(text: String, fill: VelumLatencyClassifier.SrgbColor)
+    }
+
+    private var title: String
+    private var leading: LeadingStyle
+    private var accessory: AccessoryStyle
+    private let onClick: () -> Void
+
+    private var isHovered = false
+    private var trackingAreaRef: NSTrackingArea?
+
+    init(
+        frame: NSRect,
+        title: String,
+        leading: LeadingStyle,
+        accessory: AccessoryStyle,
+        onClick: @escaping () -> Void
+    ) {
+        self.title = title
+        self.leading = leading
+        self.accessory = accessory
+        self.onClick = onClick
+        super.init(frame: frame)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func updateTitle(_ newTitle: String) {
+        guard title != newTitle else { return }
+        title = newTitle
+        needsDisplay = true
+    }
+
+    func updateLeading(_ newLeading: LeadingStyle) {
+        leading = newLeading
+        needsDisplay = true
+    }
+
+    func updateAccessory(_ newAccessory: AccessoryStyle) {
+        accessory = newAccessory
+        needsDisplay = true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil && isHovered {
+            isHovered = false
+            needsDisplay = true
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        // Consume mouseDown without forwarding to `super` so AppKit keeps the menu open on click.
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let localPoint = convert(event.locationInWindow, from: nil)
+        if bounds.contains(localPoint) {
+            onClick()
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+
+        let textColor: NSColor = isHovered ? .selectedMenuItemTextColor : .labelColor
+        if isHovered {
+            let highlightRect = bounds.insetBy(dx: 5.0, dy: 1.0)
+            let highlightPath = NSBezierPath(roundedRect: highlightRect, xRadius: 5.0, yRadius: 5.0)
+            NSColor.selectedContentBackgroundColor.setFill()
+            highlightPath.fill()
+        }
+
+        // Reserve a fixed 20 pt leading slot for checkmark rows so all flag emojis and node names
+        // align along x = 32.0 pt; non-checkmark root rows start at x = 14.0 pt (V008).
+        let titleStartX: CGFloat
+        switch leading {
+        case .none:
+            titleStartX = 14.0
+        case let .checkmark(checked):
+            titleStartX = 32.0
+            if checked {
+                let checkFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+                let checkStr = NSAttributedString(
+                    string: "\u{2713}",
+                    attributes: [.font: checkFont, .foregroundColor: textColor]
+                )
+                let checkSize = checkStr.size()
+                checkStr.draw(
+                    at: NSPoint(x: 14.0, y: bounds.midY - checkSize.height / 2.0)
+                )
+            }
+        }
+
+        let trailingPadding: CGFloat = 15.0
+        var titleMaxX = bounds.width - trailingPadding
+
+        switch accessory {
+        case .none:
+            break
+
+        case let .togglePill(isOn, keyHint):
+            let capsuleWidth: CGFloat = 26.0
+            let capsuleHeight: CGFloat = 15.0
+            let capsuleX = bounds.width - trailingPadding - capsuleWidth
+            let capsuleY = bounds.midY - capsuleHeight / 2.0
+            let capsuleRect = NSRect(
+                x: capsuleX,
+                y: capsuleY,
+                width: capsuleWidth,
+                height: capsuleHeight
+            )
+            let capsulePath = NSBezierPath(
+                roundedRect: capsuleRect,
+                xRadius: capsuleHeight / 2.0,
+                yRadius: capsuleHeight / 2.0
+            )
+            let trackColor: NSColor
+            if isOn {
+                trackColor = isHovered
+                    ? NSColor.white.withAlphaComponent(0.38)
+                    : NSColor(srgbRed: 0.04, green: 0.52, blue: 1.0, alpha: 1.0)
+            } else {
+                trackColor = isHovered
+                    ? NSColor.white.withAlphaComponent(0.24)
+                    : NSColor.labelColor.withAlphaComponent(0.18)
+            }
+            trackColor.setFill()
+            capsulePath.fill()
+
+            let knobDiameter: CGFloat = 11.0
+            let knobInset: CGFloat = 2.0
+            let knobX = isOn
+                ? (capsuleRect.maxX - knobInset - knobDiameter)
+                : (capsuleRect.minX + knobInset)
+            let knobRect = NSRect(
+                x: knobX,
+                y: capsuleRect.midY - knobDiameter / 2.0,
+                width: knobDiameter,
+                height: knobDiameter
+            )
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: knobRect).fill()
+
+            titleMaxX = capsuleX - 8.0
+
+            if let keyHint, !keyHint.isEmpty {
+                let hintColor: NSColor = isHovered
+                    ? NSColor.selectedMenuItemTextColor.withAlphaComponent(0.8)
+                    : .tertiaryLabelColor
+                let hintFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+                let hintStr = NSAttributedString(
+                    string: keyHint,
+                    attributes: [.font: hintFont, .foregroundColor: hintColor]
+                )
+                let hintSize = hintStr.size()
+                let hintX = capsuleX - 8.0 - hintSize.width
+                hintStr.draw(at: NSPoint(x: hintX, y: bounds.midY - hintSize.height / 2.0))
+                titleMaxX = hintX - 8.0
+            }
+
+        case let .latencyBadge(badgeState):
+            if let text = VelumLatencyClassifier.formattedText(for: badgeState),
+               let fill = VelumLatencyClassifier.fill(for: badgeState)
+            {
+                let pillRect = drawSolidPill(
+                    text: text,
+                    fill: fill,
+                    trailingPadding: trailingPadding
+                )
+                titleMaxX = pillRect.minX - 8.0
+            }
+
+        case let .customPill(text, fill):
+            let pillRect = drawSolidPill(
+                text: text,
+                fill: fill,
+                trailingPadding: trailingPadding
+            )
+            titleMaxX = pillRect.minX - 8.0
+        }
+
+        let titleWidth = max(titleMaxX - titleStartX, 20.0)
+        let titleFont = NSFont.menuFont(ofSize: 13)
+        let titleStyle = NSMutableParagraphStyle()
+        titleStyle.lineBreakMode = .byTruncatingTail
+        let titleAttr = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: titleFont,
+                .foregroundColor: textColor,
+                .paragraphStyle: titleStyle,
+            ]
+        )
+        let titleHeight = titleAttr.size().height
+        let titleRect = NSRect(
+            x: titleStartX,
+            y: bounds.midY - titleHeight / 2.0,
+            width: titleWidth,
+            height: titleHeight
+        )
+        titleAttr.draw(with: titleRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+
+    @discardableResult
+    private func drawSolidPill(
+        text: String,
+        fill: VelumLatencyClassifier.SrgbColor,
+        trailingPadding: CGFloat
+    ) -> NSRect {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        let label = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: font,
+                .foregroundColor: NSColor.white,
+            ]
+        )
+        let labelSize = label.size()
+        let pillHeight: CGFloat = 16.0
+        let pillWidth = max(28.0, ceil(labelSize.width) + 10.0)
+        let pillRect = NSRect(
+            x: bounds.width - trailingPadding - pillWidth,
+            y: bounds.midY - pillHeight / 2.0,
+            width: pillWidth,
+            height: pillHeight
+        )
+        let bgColor = NSColor(srgbRed: fill.red, green: fill.green, blue: fill.blue, alpha: 1.0)
+        let path = NSBezierPath(roundedRect: pillRect, xRadius: 3.0, yRadius: 3.0)
+        bgColor.setFill()
+        path.fill()
+
+        label.draw(
+            at: NSPoint(
+                x: pillRect.midX - labelSize.width / 2.0,
+                y: pillRect.midY - labelSize.height / 2.0
+            )
+        )
+        return pillRect
     }
 }
 #endif

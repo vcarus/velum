@@ -1840,5 +1840,281 @@ final class VelumBrandAssetsTests: XCTestCase {
         XCTAssertGreaterThan(appIcon.size.width, 0)
         XCTAssertGreaterThan(appIcon.size.height, 0)
     }
+
+    func testCornerModeBadgeAndFixedWidthStatusBarCanvasMetrics() throws {
+        let darkAppearance = try XCTUnwrap(NSAppearance(named: .darkAqua))
+        let lightAppearance = try XCTUnwrap(NSAppearance(named: .aqua))
+
+        // Corner mode badge leaves outer 18x18 icon geometry intact while drawing high-contrast ink.
+        let plain = VelumBrandAssets.statusBarImage(
+            appearanceOverride: .auto,
+            lockdownHold: false,
+            captiveBypass: false,
+            outboundModeBadge: nil
+        )
+        let badged = VelumBrandAssets.statusBarImage(
+            appearanceOverride: .auto,
+            lockdownHold: false,
+            captiveBypass: false,
+            outboundModeBadge: .rule
+        )
+        XCTAssertEqual(badged.size, NSSize(width: 18, height: 18))
+
+        let plainRep = try renderImageToBitmap(plain, appearance: darkAppearance)
+        let badgedRep = try renderImageToBitmap(badged, appearance: darkAppearance)
+        var changedCornerPixels = 0
+        for y in 18..<36 {
+            for x in 18..<36 {
+                let c1 = plainRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
+                let c2 = badgedRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
+                if c1 != c2 {
+                    changedCornerPixels += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(changedCornerPixels, 20)
+
+        // Fixed-width canvas stays 20x22 (icon-only) or 68x22 (speed enabled) across 0 B/s..999 MB/s
+        // and with or without outboundModeBadge so neighboring menu bar icons never shift.
+        for badge in [nil, OutboundMode.rule, OutboundMode.global, OutboundMode.direct] {
+            let iconOnly = VelumBrandAssets.statusBarCanvasImage(
+                appearanceOverride: .auto,
+                lockdownHold: false,
+                captiveBypass: false,
+                outboundModeBadge: badge,
+                showSpeed: false,
+                uploadBps: 0,
+                downloadBps: 0
+            )
+            XCTAssertEqual(iconOnly.size, NSSize(width: 20, height: 22))
+
+            let lowSpeed = VelumBrandAssets.statusBarCanvasImage(
+                appearanceOverride: .auto,
+                lockdownHold: false,
+                captiveBypass: false,
+                outboundModeBadge: badge,
+                showSpeed: true,
+                uploadBps: 0,
+                downloadBps: 7_168
+            )
+            let highSpeed = VelumBrandAssets.statusBarCanvasImage(
+                appearanceOverride: .auto,
+                lockdownHold: false,
+                captiveBypass: false,
+                outboundModeBadge: badge,
+                showSpeed: true,
+                uploadBps: 158_334_976,
+                downloadBps: 942_669_824
+            )
+            XCTAssertEqual(lowSpeed.size, NSSize(width: 68, height: 22))
+            XCTAssertEqual(highSpeed.size, NSSize(width: 68, height: 22))
+
+            let rendered = try renderImageToBitmap(highSpeed, appearance: lightAppearance)
+            XCTAssertGreaterThan(opaqueInkLuminance(of: rendered).count, 80)
+        }
+
+        // Enclosing .app bundle extraction resolves outer bundles cleanly.
+        XCTAssertEqual(
+            MacAppIconCache.enclosingAppBundlePath(
+                for: "/Applications/Brave Browser.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper"
+            ),
+            "/Applications/Brave Browser.app"
+        )
+        XCTAssertNil(MacAppIconCache.enclosingAppBundlePath(for: "/usr/local/bin/bauta"))
+    }
 }
 #endif
+
+final class V008DesignSystemAndAdaptiveStoreTests: XCTestCase {
+    func testTwoDomainLatencyClassifierAndLegacyProbeFailureDecoding() throws {
+        // 1. Proxy Benchmark domain (< 200 ms good, 200..499 ms warn, >= 500 ms critical).
+        XCTAssertEqual(
+            VelumLatencyClassifier.classify(rttMs: nil, failed: false, domain: .defaultProxy),
+            .untested
+        )
+        XCTAssertNil(VelumLatencyClassifier.formattedText(for: .untested))
+        XCTAssertEqual(
+            VelumLatencyClassifier.classify(rttMs: 42, isProbing: true, domain: .defaultProxy),
+            .probing
+        )
+        XCTAssertEqual(
+            VelumLatencyClassifier.classify(rttMs: nil, failed: true, domain: .defaultProxy),
+            .failed
+        )
+        XCTAssertEqual(
+            VelumLatencyClassifier.classify(rttMs: 65, inCooldown: true, domain: .defaultProxy),
+            .failed
+        )
+        XCTAssertEqual(VelumLatencyClassifier.formattedText(for: .failed), "Failed")
+
+        XCTAssertEqual(
+            VelumLatencyClassifier.classify(rttMs: 62, domain: .defaultProxy),
+            .measured(ms: 62, tier: .good)
+        )
+        XCTAssertEqual(
+            VelumLatencyClassifier.classify(rttMs: 208, domain: .defaultProxy),
+            .measured(ms: 208, tier: .warn)
+        )
+        XCTAssertEqual(
+            VelumLatencyClassifier.classify(rttMs: 540, domain: .defaultProxy),
+            .measured(ms: 540, tier: .critical)
+        )
+        XCTAssertEqual(
+            VelumLatencyClassifier.formattedText(for: .measured(ms: 12_400, tier: .critical)),
+            "12 s"
+        )
+
+        // 2. Underlay Connectivity Quality domain (< 30 ms good, 30..99 ms warn, >= 100 ms critical).
+        XCTAssertEqual(
+            VelumLatencyClassifier.classify(rttMs: 14, domain: .connectivityQuality),
+            .measured(ms: 14, tier: .good)
+        )
+        XCTAssertEqual(
+            VelumLatencyClassifier.classify(rttMs: 41, domain: .connectivityQuality),
+            .measured(ms: 41, tier: .warn)
+        )
+        XCTAssertEqual(
+            VelumLatencyClassifier.classify(rttMs: 125, domain: .connectivityQuality),
+            .measured(ms: 125, tier: .critical)
+        )
+
+        // 3. Backward-compatible JSON decoding for GroupMemberStatus / PolicyCard without last_probe_failed.
+        let legacyJson = Data(
+            #"{"name":"HK01","protocol_chips":["bauta"],"tcp_rtt_ms":48,"in_cooldown":false}"#.utf8
+        )
+        let decodedMember = try JSONDecoder().decode(GroupMemberStatus.self, from: legacyJson)
+        XCTAssertFalse(decodedMember.lastProbeFailed)
+        XCTAssertEqual(decodedMember.tcpRttMs, 48)
+
+        let failedCard = PolicyCard(name: "xmHinet", kind: "bauta", lastProbeFailed: true)
+        let roundTripped = try JSONDecoder().decode(
+            PolicyCard.self,
+            from: try JSONEncoder().encode(failedCard)
+        )
+        XCTAssertTrue(roundTripped.lastProbeFailed)
+    }
+
+    func testMonotoneCubicHermiteSplineNeverOvershootsZeroOrPeak() {
+        // Sharp step impulse `[100, 100, 4, 100, 100]` in screen Y coordinates (`100` = 0 B/s bottom,
+        // `4` = peak top) would overshoot `y > 100` (negative throughput!) under Catmull-Rom.
+        let points: [CGPoint] = [
+            CGPoint(x: 0, y: 100),
+            CGPoint(x: 25, y: 100),
+            CGPoint(x: 50, y: 4),
+            CGPoint(x: 75, y: 100),
+            CGPoint(x: 100, y: 100),
+        ]
+        let segments = MonotoneWaveformMath.segments(for: points)
+        XCTAssertEqual(segments.count, 4)
+
+        for seg in segments {
+            let minEndpointY = min(seg.p0.y, seg.p1.y)
+            let maxEndpointY = max(seg.p0.y, seg.p1.y)
+            for step in 0...40 {
+                let t = CGFloat(step) / 40.0
+                let mt = 1.0 - t
+                let y =
+                    mt * mt * mt * seg.p0.y
+                    + 3 * mt * mt * t * seg.c1.y
+                    + 3 * mt * t * t * seg.c2.y
+                    + t * t * t * seg.p1.y
+                XCTAssertGreaterThanOrEqual(y, minEndpointY - 1e-5)
+                XCTAssertLessThanOrEqual(y, maxEndpointY + 1e-5)
+            }
+        }
+    }
+
+    @MainActor
+    func testPerFlowAndProcessLiveRateDeltasPauseBufferingAndNavigationShortcuts() {
+        let mockControl = MockControlTransport(failWithOffline: false)
+        let mockHelper = MockHelperAdminTransport(initialMode: .disarmed)
+        let store = VelumStore(controlTransport: mockControl, helperTransport: mockHelper)
+
+        let t0 = ContinuousClock.now
+        let rowT0 = ConnectionSnapshot(
+            flowId: 1,
+            active: true,
+            protocolKind: .tcp,
+            inbound: .tun,
+            processName: "bauta",
+            processPath: "/usr/local/bin/bauta",
+            targetHost: "edge.example.com",
+            targetPort: 443,
+            ruleAction: "Relay",
+            ruleSummary: "FINAL,Relay",
+            ruleIndex: 0,
+            ruleLine: 1,
+            evalMicros: 4,
+            outboundChain: ["Relay"],
+            txBytes: 1_000,
+            rxBytes: 5_000
+        )
+        store.ingestConnectionRows([rowT0], forceApplyToTable: true, now: t0)
+        XCTAssertEqual(store.flowRates[1]?.totalBps, 0)
+
+        // Pause Requests table: live rates still update at t0 + 1s while `store.connections` stays frozen.
+        store.isRequestsPaused = true
+        var rowT1 = rowT0
+        rowT1.txBytes = 5_096
+        rowT1.rxBytes = 13_192
+        let row2T1 = ConnectionSnapshot(
+            flowId: 2,
+            active: true,
+            protocolKind: .udp,
+            inbound: .tun,
+            processName: "Brave Browser",
+            processPath: "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            targetHost: "quic.example.com",
+            targetPort: 443,
+            ruleAction: "Proxy",
+            ruleSummary: "FINAL,Proxy",
+            ruleIndex: 0,
+            ruleLine: 1,
+            evalMicros: 3,
+            outboundChain: ["Proxy"],
+            txBytes: 2_048,
+            rxBytes: 4_096
+        )
+        store.ingestConnectionRows([rowT1, row2T1], forceApplyToTable: false, now: t0.advanced(by: .seconds(1)))
+        XCTAssertEqual(store.connections.count, 1, "Paused table must freeze visible rows")
+        XCTAssertEqual(store.flowRates[1]?.txBps, 4_096)
+        XCTAssertEqual(store.flowRates[1]?.rxBps, 8_192)
+        XCTAssertEqual(store.processRates["bauta"]?.totalBps, 12_288)
+
+        // Sub-200ms burst poll (e.g. menuWillOpen right after background tick) must preserve live rates.
+        store.ingestConnectionRows(
+            [rowT1, row2T1],
+            forceApplyToTable: false,
+            now: t0.advanced(by: .milliseconds(1_050))
+        )
+        XCTAssertEqual(store.flowRates[1]?.txBps, 4_096)
+        XCTAssertEqual(store.processRates["bauta"]?.totalBps, 12_288)
+
+        // Unpausing flushes the buffered snapshot immediately.
+        store.isRequestsPaused = false
+        XCTAssertEqual(store.connections.count, 2)
+
+        // Flattened navigation & preferences threshold clamping.
+        XCTAssertEqual(DashboardSection.primarySidebarSections.count, 7)
+        let nav = VelumNavigationState()
+        XCTAssertEqual(nav.selectedSection, .console)
+        nav.openModules()
+        XCTAssertEqual(nav.selectedSection, .profilesAndModules)
+        XCTAssertEqual(nav.profilesModulesTab, .modules)
+        nav.openLogs()
+        XCTAssertEqual(nav.selectedSection, .dnsAndLogs)
+        XCTAssertEqual(nav.dnsLogsTab, .logbook)
+
+        let suiteName = "com.velum.tests.v008.\(UUID().uuidString)"
+        let customDefaults = UserDefaults(suiteName: suiteName)!
+        defer { customDefaults.removePersistentDomain(forName: suiteName) }
+        let prefs = VelumPreferences(defaults: customDefaults)
+        XCTAssertEqual(prefs.proxyGoodRttMs, 200)
+        XCTAssertEqual(prefs.proxyWarnRttMs, 500)
+        prefs.proxyGoodRttMs = 480
+        XCTAssertGreaterThanOrEqual(prefs.proxyWarnRttMs, 530)
+        prefs.resetLatencyThresholdsToDefaults()
+        XCTAssertEqual(prefs.proxyGoodRttMs, 200)
+        XCTAssertEqual(prefs.proxyWarnRttMs, 500)
+    }
+}

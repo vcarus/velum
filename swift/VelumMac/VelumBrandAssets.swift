@@ -112,47 +112,219 @@ public enum VelumBrandAssets {
         return preference == .dark
     }
 
+    private static let trayCanvasHeight: CGFloat = 22
+    private static let iconOnlyCanvasWidth: CGFloat = 20
+    private static let speedCanvasWidth: CGFloat = 68
+
     /// Builds a dynamic non-template 18x18 pt status bar image that preserves distinct dark-vs-
-    /// light archway shading at render time and overlays a crisp high-contrast dot during
-    /// `LockdownHold` (red) or captive-portal bypass (orange).
+    /// light archway shading at render time, overlays a crisp high-contrast dot during
+    /// `LockdownHold` (red) or captive-portal bypass (orange), and optionally renders a bottom-
+    /// right Surge-style `R`/`G`/`D` micro-badge when no emergency state is active (V008).
     public static func statusBarImage(
         appearanceOverride: VelumThemeMode,
         lockdownHold: Bool,
-        captiveBypass: Bool
+        captiveBypass: Bool,
+        outboundModeBadge: OutboundMode? = nil
     ) -> NSImage {
         let image = NSImage(size: trayPointSize, flipped: false) { rect in
-            let useDark = resolveUseDarkTrayIcon(
-                drawingAppearance: NSAppearance.currentDrawing(),
-                preference: appearanceOverride
+            drawTrayIcon(
+                in: rect,
+                appearanceOverride: appearanceOverride,
+                lockdownHold: lockdownHold,
+                captiveBypass: captiveBypass,
+                outboundModeBadge: outboundModeBadge
             )
-            let baseIcon = useDark ? trayDarkImage : trayLightImage
-            baseIcon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
-
-            if lockdownHold || captiveBypass {
-                let badgeColor: NSColor = lockdownHold ? .systemRed : .systemOrange
-                let strokeColor: NSColor = useDark
-                    ? NSColor(white: 0.08, alpha: 0.9)
-                    : NSColor(white: 1.0, alpha: 0.95)
-                let scaleX = rect.width / trayPointSize.width
-                let scaleY = rect.height / trayPointSize.height
-                let dotRect = CGRect(
-                    x: rect.minX + 12.0 * scaleX,
-                    y: rect.minY + 0.5 * scaleY,
-                    width: 5.5 * scaleX,
-                    height: 5.5 * scaleY
-                )
-                let dotPath = NSBezierPath(ovalIn: dotRect)
-                badgeColor.setFill()
-                dotPath.fill()
-                strokeColor.setStroke()
-                dotPath.lineWidth = 1.0 * min(scaleX, scaleY)
-                dotPath.stroke()
-            }
             return true
         }
         image.isTemplate = false
         image.accessibilityDescription = "Velum"
         return image
+    }
+
+    /// Builds a fixed-width, optically centered menu bar canvas (`20x22` icon-only or `68x22` with
+    /// stacked upload/download rates) so live traffic updates never cause horizontal status-item
+    /// jitter or AppKit baseline drift (`V008`).
+    public static func statusBarCanvasImage(
+        appearanceOverride: VelumThemeMode,
+        lockdownHold: Bool,
+        captiveBypass: Bool,
+        outboundModeBadge: OutboundMode?,
+        showSpeed: Bool,
+        uploadBps: UInt64,
+        downloadBps: UInt64
+    ) -> NSImage {
+        if !showSpeed {
+            let canvasSize = NSSize(width: iconOnlyCanvasWidth, height: trayCanvasHeight)
+            let image = NSImage(size: canvasSize, flipped: false) { _ in
+                drawTrayIcon(
+                    in: CGRect(x: 1.0, y: 2.0, width: 18.0, height: 18.0),
+                    appearanceOverride: appearanceOverride,
+                    lockdownHold: lockdownHold,
+                    captiveBypass: captiveBypass,
+                    outboundModeBadge: outboundModeBadge
+                )
+                return true
+            }
+            image.isTemplate = false
+            image.accessibilityDescription = "Velum"
+            return image
+        }
+
+        let upRateText = VelumFormatters.compactRate(uploadBps)
+        let downRateText = VelumFormatters.compactRate(downloadBps)
+        let canvasSize = NSSize(width: speedCanvasWidth, height: trayCanvasHeight)
+        let image = NSImage(size: canvasSize, flipped: false) { _ in
+            let useDark = resolveUseDarkTrayIcon(
+                drawingAppearance: NSAppearance.currentDrawing(),
+                preference: appearanceOverride
+            )
+            // Keep icon centered at midY = 11.0 so the two-line speed block shares its optical axis.
+            drawTrayIcon(
+                in: CGRect(x: 0.0, y: 2.0, width: 18.0, height: 18.0),
+                appearanceOverride: appearanceOverride,
+                lockdownHold: lockdownHold,
+                captiveBypass: captiveBypass,
+                outboundModeBadge: outboundModeBadge
+            )
+
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .medium)
+            let lineHeight = NSAttributedString(
+                string: "0 B/s",
+                attributes: [.font: font]
+            ).size().height
+            let halfGap: CGFloat = 0.5
+            let midY: CGFloat = trayCanvasHeight / 2.0
+            let topRowY = midY + halfGap
+            let bottomRowY = midY - halfGap - lineHeight
+
+            let upArrowColor = NSColor(srgbRed: 0.96, green: 0.26, blue: 0.21, alpha: 1.0)
+            let downArrowColor = NSColor(srgbRed: 0.04, green: 0.52, blue: 1.0, alpha: 1.0)
+            let inkColor: NSColor = useDark
+                ? NSColor(white: 0.98, alpha: 0.96)
+                : NSColor(white: 0.06, alpha: 0.94)
+
+            let upArrow = NSAttributedString(
+                string: "\u{2191}",
+                attributes: [.font: font, .foregroundColor: upArrowColor]
+            )
+            let downArrow = NSAttributedString(
+                string: "\u{2193}",
+                attributes: [.font: font, .foregroundColor: downArrowColor]
+            )
+            upArrow.draw(at: NSPoint(x: 21.0, y: topRowY))
+            downArrow.draw(at: NSPoint(x: 21.0, y: bottomRowY))
+
+            let upRate = NSAttributedString(
+                string: upRateText,
+                attributes: [.font: font, .foregroundColor: inkColor]
+            )
+            let downRate = NSAttributedString(
+                string: downRateText,
+                attributes: [.font: font, .foregroundColor: inkColor]
+            )
+            let rateMinX: CGFloat = 27.0
+            let rateMaxX: CGFloat = 67.5
+            upRate.draw(at: NSPoint(x: max(rateMinX, rateMaxX - upRate.size().width), y: topRowY))
+            downRate.draw(
+                at: NSPoint(x: max(rateMinX, rateMaxX - downRate.size().width), y: bottomRowY)
+            )
+            return true
+        }
+        image.isTemplate = false
+        image.accessibilityDescription = "Velum"
+        return image
+    }
+
+    /// Draws the 18x18 pt archway glyph plus either the emergency status dot or the corner
+    /// `R`/`G`/`D` outbound mode micro-badge inside `rect` (V008).
+    private static func drawTrayIcon(
+        in rect: CGRect,
+        appearanceOverride: VelumThemeMode,
+        lockdownHold: Bool,
+        captiveBypass: Bool,
+        outboundModeBadge: OutboundMode?
+    ) {
+        let useDark = resolveUseDarkTrayIcon(
+            drawingAppearance: NSAppearance.currentDrawing(),
+            preference: appearanceOverride
+        )
+        let baseIcon = useDark ? trayDarkImage : trayLightImage
+        baseIcon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
+
+        let scaleX = rect.width / trayPointSize.width
+        let scaleY = rect.height / trayPointSize.height
+        let minScale = min(scaleX, scaleY)
+
+        if lockdownHold || captiveBypass {
+            let badgeColor: NSColor = lockdownHold ? .systemRed : .systemOrange
+            let strokeColor: NSColor = useDark
+                ? NSColor(white: 0.08, alpha: 0.9)
+                : NSColor(white: 1.0, alpha: 0.95)
+            let dotRect = CGRect(
+                x: rect.minX + 12.0 * scaleX,
+                y: rect.minY + 0.5 * scaleY,
+                width: 5.5 * scaleX,
+                height: 5.5 * scaleY
+            )
+            let dotPath = NSBezierPath(ovalIn: dotRect)
+            badgeColor.setFill()
+            dotPath.fill()
+            strokeColor.setStroke()
+            dotPath.lineWidth = 1.0 * minScale
+            dotPath.stroke()
+            return
+        }
+
+        guard let mode = outboundModeBadge else { return }
+
+        let badgeRect = CGRect(
+            x: rect.minX + 9.5 * scaleX,
+            y: rect.minY + 0.0 * scaleY,
+            width: 8.5 * scaleX,
+            height: 8.5 * scaleY
+        )
+        let haloColor: NSColor = useDark
+            ? NSColor(white: 0.06, alpha: 0.92)
+            : NSColor(white: 1.0, alpha: 0.96)
+        let haloRect = badgeRect.insetBy(dx: -1.0 * scaleX, dy: -1.0 * scaleY)
+        let haloPath = NSBezierPath(
+            roundedRect: haloRect,
+            xRadius: 2.5 * scaleX,
+            yRadius: 2.5 * scaleY
+        )
+        haloColor.setFill()
+        haloPath.fill()
+
+        let badgeFill: NSColor = useDark
+            ? NSColor(white: 0.96, alpha: 0.96)
+            : NSColor(white: 0.12, alpha: 0.92)
+        let badgePath = NSBezierPath(
+            roundedRect: badgeRect,
+            xRadius: 2.0 * scaleX,
+            yRadius: 2.0 * scaleY
+        )
+        badgeFill.setFill()
+        badgePath.fill()
+
+        let letter: String
+        switch mode {
+        case .rule: letter = "R"
+        case .global: letter = "G"
+        case .direct: letter = "D"
+        }
+        let letterColor: NSColor = useDark ? NSColor(white: 0.08, alpha: 1.0) : NSColor.white
+        let letterFont = NSFont.systemFont(ofSize: 6.5 * minScale, weight: .heavy)
+        let letterAttr = NSAttributedString(
+            string: letter,
+            attributes: [.font: letterFont, .foregroundColor: letterColor]
+        )
+        let letterSize = letterAttr.size()
+        letterAttr.draw(
+            at: NSPoint(
+                x: badgeRect.midX - letterSize.width / 2.0,
+                y: badgeRect.midY - letterSize.height / 2.0
+            )
+        )
     }
 
     /// Loads the full-color `Velum` Dock icon from the packaged `.app` bundle first, then falls

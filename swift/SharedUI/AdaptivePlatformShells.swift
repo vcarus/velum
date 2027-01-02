@@ -1,10 +1,11 @@
 #if canImport(SwiftUI)
 import SwiftUI
 
-/// Reserved Milestone 4 iOS root shell organizing all Velum controls into a 4-tab layout
-/// (`Home & Groups`, `Activity`, `Configuration`, `Tools & Logs`) backed by `SharedUI` (V001).
+/// Reserved Milestone 4 iOS root shell organizing Velum controls into a 5-tab layout backed by the
+/// unified `SharedUI` views (`V001`, `V008`).
 public struct VelumIOSRootView: View {
     @Bindable public var store: VelumStore
+    @State private var navigation = VelumNavigationState()
 
     public init(store: VelumStore) {
         self.store = store
@@ -14,52 +15,65 @@ public struct VelumIOSRootView: View {
         TabView {
             NavigationStack {
                 ScrollView {
-                    VStack(spacing: 16) {
-                        OverviewDashboardView(store: store)
-                        PoliciesDashboardView(store: store)
+                    VStack(spacing: 12) {
+                        ConsoleDashboardView(store: store, navigation: navigation)
+                        PoliciesDashboardView(store: store, navigation: navigation)
                     }
                 }
                 .navigationTitle("Velum")
             }
             .tabItem {
-                Label("Home & Groups", systemImage: "house.fill")
+                Label("Console", systemImage: "gauge.with.dots.needle.33percent")
             }
 
             NavigationStack {
-                ActivityDashboardView(store: store)
-                    .navigationTitle("Activity")
+                ActivityDashboardView(store: store, navigation: navigation)
+                    .navigationTitle("Requests")
             }
             .tabItem {
-                Label("Activity", systemImage: "list.bullet.rectangle")
+                Label("Requests", systemImage: "list.bullet.rectangle")
             }
 
             NavigationStack {
-                ConfigurationDashboardView(store: store)
-                    .navigationTitle("Configuration")
+                RulesDashboardView(store: store, navigation: navigation)
+                    .navigationTitle("Rules")
             }
             .tabItem {
-                Label("Configuration", systemImage: "slider.horizontal.3")
+                Label("Rules", systemImage: "checklist")
+            }
+
+            NavigationStack {
+                ProfilesModulesDashboardView(store: store, navigation: navigation)
+                    .navigationTitle("Profiles")
+            }
+            .tabItem {
+                Label("Profiles", systemImage: "doc.badge.gearshape")
             }
 
             NavigationStack {
                 VStack(spacing: 0) {
-                    DiagnosticsBenchView(store: store)
-                    Divider()
-                    LogsDashboardView(store: store)
+                    DnsLogsDashboardView(store: store, navigation: navigation)
                 }
-                .navigationTitle("Tools & Logs")
+                .navigationTitle("DNS & Logs")
             }
             .tabItem {
-                Label("Tools & Logs", systemImage: "wrench.and.screwdriver")
+                Label("DNS & Logs", systemImage: "waveform.and.magnifyingglass")
+            }
+        }
+        .sheet(item: $navigation.pendingRuleSeed) { seed in
+            RuleEditorSheet(store: store, seed: seed) {
+                navigation.pendingRuleSeed = nil
             }
         }
     }
 }
 
 /// Reserved Milestone 4 tvOS Siri-Remote focusable card shell (`Connect & Status`,
-/// `Policy Group Cards`, `Live Traffic`, and `Refresh External Resources & Reload`) (V001).
+/// `Policy Group Cards`, `Live Traffic`, and `Refresh External Resources & Reload`) (`V001`,
+/// `V008`).
 public struct VelumTvOSRootView: View {
     @Bindable public var store: VelumStore
+    @State private var preferences = VelumPreferences.shared
     @State private var refreshStatusMessage: String?
 
     public init(store: VelumStore) {
@@ -111,7 +125,12 @@ public struct VelumTvOSRootView: View {
     }
 
     private var policyGroupCardsSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let domain = VelumLatencyClassifier.Domain.proxyBenchmark(
+            goodMs: preferences.proxyGoodRttMs,
+            warnMs: preferences.proxyWarnRttMs
+        )
+
+        return VStack(alignment: .leading, spacing: 14) {
             Text("Policy Groups")
                 .font(.title2.bold())
 
@@ -122,7 +141,13 @@ public struct VelumTvOSRootView: View {
                             HStack {
                                 Text(group.name).font(.headline)
                                 Spacer()
-                                RttPillView(rttMs: group.selectedMemberRttMs)
+                                VelumLatencyPillView(
+                                    state: VelumLatencyClassifier.classify(
+                                        rttMs: group.selectedMemberRttMs,
+                                        domain: domain
+                                    ),
+                                    untestedPlaceholder: "--"
+                                )
                             }
                             Text("Active: \(group.selected ?? "None")")
                                 .font(.subheadline)
@@ -141,7 +166,15 @@ public struct VelumTvOSRootView: View {
                                     HStack {
                                         Text(member.name)
                                         Spacer()
-                                        RttPillView(rttMs: member.tcpRttMs)
+                                        VelumLatencyPillView(
+                                            state: VelumLatencyClassifier.classify(
+                                                rttMs: member.tcpRttMs,
+                                                failed: member.lastProbeFailed,
+                                                inCooldown: member.inCooldown,
+                                                domain: domain
+                                            ),
+                                            untestedPlaceholder: "--"
+                                        )
                                     }
                                     .frame(minWidth: 220)
                                 }
@@ -168,7 +201,7 @@ public struct VelumTvOSRootView: View {
                 )
                 .font(.headline.monospacedDigit())
             }
-            ThroughputSparklineCanvas(
+            MonotoneWaveformCanvas(
                 uploadSamples: ov?.sparklineUpBps ?? [],
                 downloadSamples: ov?.sparklineDownBps ?? []
             )

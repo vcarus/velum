@@ -563,8 +563,15 @@ impl DaemonState {
                 Ok(report) => {
                     let mut tel = self.telemetry.write().unwrap_or_else(|p| p.into_inner());
                     for item in report.results {
-                        if let Some(ms) = item.rtt_ms {
-                            tel.proxy_tcp_rtt.insert(item.member.to_string(), ms);
+                        let name = item.member.to_string();
+                        if let Some(ms) = item.rtt_ms
+                            && item.error.is_none()
+                        {
+                            tel.proxy_tcp_rtt.insert(name.clone(), ms);
+                            tel.proxy_probe_failed.remove(&name);
+                        } else {
+                            tel.proxy_tcp_rtt.remove(&name);
+                            tel.proxy_probe_failed.insert(name);
                         }
                     }
                 }

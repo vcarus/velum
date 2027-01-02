@@ -1,8 +1,9 @@
 #if canImport(SwiftUI)
 import SwiftUI
 
-/// Panel 3 (`Requests`): high-density multi-column request/connection inspector with a left client
-/// process filter sidebar, macOS `Table`, and right collapsible attribution drawer (V001).
+/// High-density `Requests` section (`Cmd+3`) pairing a process icon sidebar, native AppKit
+/// `NSTableView` bridge (`VelumPlatformBridge.requestsTableBuilder`), Pause/Resume stream freeze,
+/// and a right Decision Inspector with one-click rule creation (`V001`, `V008`).
 public struct ActivityDashboardView: View {
     @Bindable public var store: VelumStore
     public var navigation: VelumNavigationState?
@@ -17,6 +18,8 @@ public struct ActivityDashboardView: View {
     @State private var searchText: String = ""
     @State private var policyFilter: String = ""
     @State private var localClientFilter: String? = nil
+    @State private var localRuleSeed: RuleCreationSeed? = nil
+    @FocusState private var isSearchFocused: Bool
 
     public init(store: VelumStore, navigation: VelumNavigationState? = nil) {
         self.store = store
@@ -32,6 +35,14 @@ public struct ActivityDashboardView: View {
         navigation?.requestsClientFilter = value
     }
 
+    private func triggerRuleCreator(_ seed: RuleCreationSeed) {
+        if let navigation {
+            navigation.presentRuleCreator(seed)
+        } else {
+            localRuleSeed = seed
+        }
+    }
+
     private var availablePolicies: [String] {
         var names = Set<String>(["DIRECT", "REJECT"])
         for grp in store.policies.groups { names.insert(grp.name) }
@@ -42,19 +53,29 @@ public struct ActivityDashboardView: View {
 
     private struct ClientBucket: Identifiable {
         let name: String
+        let samplePath: String?
         let count: Int
+        let hasActive: Bool
         var id: String { name }
     }
 
     private var clientBuckets: [ClientBucket] {
-        var counts: [String: Int] = [:]
+        var map: [String: (path: String?, count: Int, active: Bool)] = [:]
         for conn in store.connections {
             if scope == .active && !conn.active { continue }
             let name = conn.processName ?? "System / Unknown"
-            counts[name, default: 0] += 1
+            let cur = map[name] ?? (conn.processPath, 0, false)
+            map[name] = (cur.path ?? conn.processPath, cur.count + 1, cur.active || conn.active)
         }
-        return counts
-            .map { ClientBucket(name: $0.key, count: $0.value) }
+        return map
+            .map { name, info in
+                ClientBucket(
+                    name: name,
+                    samplePath: info.path,
+                    count: info.count,
+                    hasActive: info.active
+                )
+            }
             .sorted { lhs, rhs in
                 if lhs.count != rhs.count { return lhs.count > rhs.count }
                 return lhs.name < rhs.name
@@ -103,6 +124,14 @@ public struct ActivityDashboardView: View {
         .task {
             await store.refreshConnections(filter: ConnectionFilter(activeOnly: false))
         }
+        .onChange(of: navigation?.searchFocusGeneration ?? 0) { _, _ in
+            isSearchFocused = true
+        }
+        .sheet(item: $localRuleSeed) { seed in
+            RuleEditorSheet(store: store, seed: seed) {
+                localRuleSeed = nil
+            }
+        }
     }
 
     private var toolbar: some View {
@@ -124,11 +153,25 @@ public struct ActivityDashboardView: View {
                 }
             }
             .controlSize(.small)
-            .frame(maxWidth: 170)
+            .frame(maxWidth: 165)
 
             TextField("Filter host, process, rule, policy...", text: $searchText)
-                .textFieldStyle(.roundedBorder)
+                .velumRoundedTextField()
                 .controlSize(.small)
+                .focused($isSearchFocused)
+
+            Button {
+                store.isRequestsPaused.toggle()
+            } label: {
+                Label(
+                    store.isRequestsPaused ? "Resume" : "Pause",
+                    systemImage: store.isRequestsPaused ? "play.fill" : "pause.fill"
+                )
+            }
+            .buttonStyle(.bordered)
+            .tint(store.isRequestsPaused ? .orange : nil)
+            .controlSize(.small)
+            .help(store.isRequestsPaused ? "Resume live request updates" : "Freeze live request list")
 
             if !policyFilter.isEmpty {
                 Button("Drain \(policyFilter)") {
@@ -157,7 +200,7 @@ public struct ActivityDashboardView: View {
         HStack(spacing: 0) {
             #if os(macOS)
             clientSidebar
-                .frame(width: 175)
+                .frame(width: 185)
             Divider()
             #endif
 
@@ -168,7 +211,26 @@ public struct ActivityDashboardView: View {
                 Divider()
                 DecisionInspectorView(
                     connection: selected,
+                    liveRate: store.flowRates[selected.flowId],
                     primaryInterface: store.overview?.primaryInterface,
+                    onCreateHostRule: { conn in
+                        triggerRuleCreator(
+                            RuleCreationSeed(
+                                kind: .domainSuffix,
+                                pattern: conn.targetHost,
+                                suggestedPolicy: conn.ruleAction
+                            )
+                        )
+                    },
+                    onCreateProcessRule: { conn in
+                        triggerRuleCreator(
+                            RuleCreationSeed(
+                                kind: .processName,
+                                pattern: conn.processName ?? "",
+                                suggestedPolicy: conn.ruleAction
+                            )
+                        )
+                    },
                     onKill: { flowId in
                         Task { await store.killConnection(flowId: flowId) }
                     },
@@ -179,7 +241,7 @@ public struct ActivityDashboardView: View {
                         store.selectedFlowId = nil
                     }
                 )
-                .frame(width: 280)
+                .frame(width: 290)
             }
         }
     }
@@ -191,13 +253,23 @@ public struct ActivityDashboardView: View {
             : store.connections.count
 
         return List {
-            clientRow(label: "All Clients", count: totalCount, isSelected: activeClientFilter == nil)
-                .onTapGesture { setClientFilter(nil) }
+            clientRow(
+                label: "All Clients",
+                path: nil,
+                count: totalCount,
+                hasActive: false,
+                isAllRow: true,
+                isSelected: activeClientFilter == nil
+            )
+            .onTapGesture { setClientFilter(nil) }
 
             ForEach(clientBuckets) { bucket in
                 clientRow(
                     label: bucket.name,
+                    path: bucket.samplePath,
                     count: bucket.count,
+                    hasActive: bucket.hasActive,
+                    isAllRow: false,
                     isSelected: activeClientFilter == bucket.name
                 )
                 .onTapGesture { setClientFilter(bucket.name) }
@@ -206,14 +278,38 @@ public struct ActivityDashboardView: View {
         .listStyle(.sidebar)
     }
 
-    private func clientRow(label: String, count: Int, isSelected: Bool) -> some View {
+    private func clientRow(
+        label: String,
+        path: String?,
+        count: Int,
+        hasActive: Bool,
+        isAllRow: Bool,
+        isSelected: Bool
+    ) -> some View {
         HStack(spacing: 6) {
+            if isAllRow {
+                Image(systemName: "square.grid.2x2")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 15, height: 15)
+            } else {
+                VelumProcessIconView(processName: label, processPath: path, size: 15)
+            }
+
             Text(label)
                 .font(.caption.weight(isSelected ? .semibold : .regular))
                 .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Spacer()
+
+            Spacer(minLength: 2)
+
+            if hasActive {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 5, height: 5)
+            }
+
             Text("\(count)")
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -231,7 +327,9 @@ public struct ActivityDashboardView: View {
     @ViewBuilder
     private var connectionsTable: some View {
         let rows = filteredConnections
-        if rows.isEmpty {
+        if let builder = VelumPlatformBridge.requestsTableBuilder, let navigation {
+            builder(store, navigation, rows)
+        } else if rows.isEmpty {
             ContentUnavailableView(
                 "No Matching Requests",
                 systemImage: "list.bullet.rectangle"
@@ -252,11 +350,18 @@ public struct ActivityDashboardView: View {
                 .width(min: 52, ideal: 62, max: 80)
 
                 TableColumn("Client") { conn in
-                    Text(conn.processName ?? "System")
-                        .font(.caption)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        VelumProcessIconView(
+                            processName: conn.processName,
+                            processPath: conn.processPath,
+                            size: 14
+                        )
+                        Text(conn.processName ?? "System")
+                            .font(.caption)
+                            .lineLimit(1)
+                    }
                 }
-                .width(min: 80, ideal: 110, max: 160)
+                .width(min: 85, ideal: 115, max: 160)
 
                 TableColumn("Rule") { conn in
                     Text(conn.ruleSummary)
@@ -275,28 +380,22 @@ public struct ActivityDashboardView: View {
                 }
                 .width(min: 68, ideal: 95, max: 140)
 
-                TableColumn("Up") { conn in
-                    Text(VelumFormatters.bytes(conn.txBytes))
+                TableColumn("Speed") { conn in
+                    let bps = store.flowRates[conn.flowId]?.totalBps ?? 0
+                    Text(bps > 0 ? VelumFormatters.compactRate(bps) : "-")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(bps > 0 ? Color.accentColor : Color.secondary)
+                        .lineLimit(1)
+                }
+                .width(min: 58, ideal: 72, max: 88)
+
+                TableColumn("Traffic") { conn in
+                    Text(VelumFormatters.bytes(conn.txBytes &+ conn.rxBytes))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                .width(min: 56, ideal: 68, max: 84)
-
-                TableColumn("Down") { conn in
-                    Text(VelumFormatters.bytes(conn.rxBytes))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .width(min: 56, ideal: 68, max: 84)
-
-                TableColumn("Proto") { conn in
-                    Text(conn.protocolKind.displayName)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-                .width(min: 42, ideal: 48, max: 56)
+                .width(min: 58, ideal: 70, max: 88)
 
                 TableColumn("Target") { conn in
                     Text("\(conn.targetHost):\(conn.targetPort)")
@@ -322,9 +421,17 @@ public struct ActivityDashboardView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text(VelumFormatters.bytes(conn.txBytes &+ conn.rxBytes))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    let bps = store.flowRates[conn.flowId]?.totalBps ?? 0
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if bps > 0 {
+                            Text(VelumFormatters.compactRate(bps))
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Text(VelumFormatters.bytes(conn.txBytes &+ conn.rxBytes))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .tag(conn.flowId)
             }
@@ -339,23 +446,33 @@ public struct ActivityDashboardView: View {
     }
 }
 
-/// Right collapsible Decision Inspector showing concise key-value flow attribution (V001).
+/// Right collapsible Decision Inspector showing flow attribution, live per-flow rates, Finder
+/// reveal, and one-click rule creation (`V001`, `V008`).
 public struct DecisionInspectorView: View {
     public let connection: ConnectionSnapshot?
+    public let liveRate: FlowRateSample?
     public let primaryInterface: String?
+    public let onCreateHostRule: ((ConnectionSnapshot) -> Void)?
+    public let onCreateProcessRule: ((ConnectionSnapshot) -> Void)?
     public let onKill: (UInt64) -> Void
     public let onDrainPolicy: (String) -> Void
     public let onClose: (() -> Void)?
 
     public init(
         connection: ConnectionSnapshot?,
+        liveRate: FlowRateSample? = nil,
         primaryInterface: String?,
+        onCreateHostRule: ((ConnectionSnapshot) -> Void)? = nil,
+        onCreateProcessRule: ((ConnectionSnapshot) -> Void)? = nil,
         onKill: @escaping (UInt64) -> Void,
         onDrainPolicy: @escaping (String) -> Void,
         onClose: (() -> Void)? = nil
     ) {
         self.connection = connection
+        self.liveRate = liveRate
         self.primaryInterface = primaryInterface
+        self.onCreateHostRule = onCreateHostRule
+        self.onCreateProcessRule = onCreateProcessRule
         self.onKill = onKill
         self.onDrainPolicy = onDrainPolicy
         self.onClose = onClose
@@ -364,14 +481,28 @@ public struct DecisionInspectorView: View {
     public var body: some View {
         if let conn = connection {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(conn.active ? Color.green : Color.secondary.opacity(0.4))
-                                .frame(width: 7, height: 7)
-                            Text("Flow #\(conn.flowId)")
-                                .font(.headline.monospacedDigit())
+                VStack(alignment: .leading, spacing: 11) {
+                    HStack(spacing: 8) {
+                        VelumProcessIconView(
+                            processName: conn.processName,
+                            processPath: conn.processPath,
+                            size: 20
+                        )
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(conn.active ? Color.green : Color.secondary.opacity(0.4))
+                                    .frame(width: 6, height: 6)
+                                Text("Flow #\(conn.flowId)")
+                                    .font(.headline.monospacedDigit())
+                            }
+                            if let rate = liveRate, rate.totalBps > 0 {
+                                Text(
+                                    "\u{2191} \(VelumFormatters.compactRate(rate.txBps)) / \u{2193} \(VelumFormatters.compactRate(rate.rxBps))"
+                                )
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Color.accentColor)
+                            }
                         }
                         Spacer()
                         if let onClose {
@@ -388,27 +519,20 @@ public struct DecisionInspectorView: View {
 
                     Divider()
 
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 6) {
                         detailRow("Target", "\(conn.targetHost):\(conn.targetPort)")
-                        detailRow("Protocol", conn.protocolKind.displayName)
                         detailRow(
                             "Process / PID",
                             conn.processPid.map { "\(conn.processName ?? "Unknown") (\($0))" }
                                 ?? (conn.processName ?? "Unknown")
                         )
-                        if let path = conn.processPath, !path.isEmpty {
-                            detailRow("Path", path)
-                        }
                         detailRow("Inbound", conn.inbound.displayLabel)
-                        if let src = conn.srcAddr {
-                            detailRow("Client", src)
-                        }
                         detailRow("Domain Source", conn.domainSource?.displayLabel ?? "Literal IP")
                     }
 
                     Divider()
 
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 6) {
                         detailRow("Policy", conn.ruleAction)
                         detailRow("Matched Rule", conn.ruleSummary)
                         detailRow("Eval Time", "\(conn.evalMicros) us")
@@ -421,30 +545,66 @@ public struct DecisionInspectorView: View {
 
                     Divider()
 
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 6) {
                         detailRow(
                             "Traffic",
                             "Up \(VelumFormatters.bytes(conn.txBytes)) / Down \(VelumFormatters.bytes(conn.rxBytes))"
                         )
-                        detailRow("Handshake", conn.handshakeMs.map { "\($0) ms" } ?? "--")
-                        detailRow("RTT", conn.rttMs.map { "\($0) ms" } ?? "--")
+                        let hs = conn.handshakeMs.map { "\($0) ms" } ?? "--"
+                        let rtt = conn.rttMs.map { "\($0) ms" } ?? "--"
+                        detailRow("Handshake / RTT", "\(hs) / \(rtt)")
                     }
 
                     Divider()
 
-                    HStack(spacing: 8) {
-                        if conn.active {
-                            Button("Terminate Flow", role: .destructive) {
-                                onKill(conn.flowId)
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let onCreateHostRule {
+                            Button {
+                                onCreateHostRule(conn)
+                            } label: {
+                                Label("New Host Rule...", systemImage: "plus.circle")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
-                        Button("Drain Policy") {
-                            onDrainPolicy(conn.ruleAction)
+                        if let onCreateProcessRule, let proc = conn.processName, !proc.isEmpty {
+                            Button {
+                                onCreateProcessRule(conn)
+                            } label: {
+                                Label("New Process Rule...", systemImage: "app.badge.checkmark")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        #if os(macOS)
+                        if let path = conn.processPath, !path.isEmpty {
+                            Button {
+                                VelumPlatformBridge.revealProcessInFinder?(path)
+                            } label: {
+                                Label("Reveal in Finder", systemImage: "folder")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        #endif
+
+                        HStack(spacing: 8) {
+                            if conn.active {
+                                Button("Terminate Flow", role: .destructive) {
+                                    onKill(conn.flowId)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                            Button("Drain Policy") {
+                                onDrainPolicy(conn.ruleAction)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
                     }
                 }
                 .padding(14)
@@ -473,7 +633,9 @@ public struct DecisionInspectorView: View {
                 .foregroundStyle(.secondary)
             Text(value)
                 .font(.caption.monospaced())
+                #if !os(tvOS)
                 .textSelection(.enabled)
+                #endif
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }

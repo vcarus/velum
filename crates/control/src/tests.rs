@@ -81,6 +81,7 @@ impl ControlHandler for MockControlHandler {
                             udp_rtt_ms: Some(45),
                             ewma_score_ms: Some(43),
                             in_cooldown: false,
+                            last_probe_failed: false,
                         }],
                     }],
                     proxies: vec![PolicyCard {
@@ -91,6 +92,7 @@ impl ControlHandler for MockControlHandler {
                         supports_udp: true,
                         tcp_rtt_ms: Some(42),
                         udp_rtt_ms: Some(45),
+                        last_probe_failed: false,
                     }],
                 }),
                 ControlRequest::TestPolicyLatency { policy, udp } => {
@@ -1088,4 +1090,35 @@ fn doctor_request_and_response_serde_round_trip() {
     let resp_parsed: ControlResponse =
         serde_json::from_str(&resp_json).expect("deserialize doctor response");
     assert_eq!(resp_parsed, resp);
+}
+
+#[test]
+fn policy_probe_failure_flag_defaults_to_false_on_legacy_json() {
+    let legacy_member = r#"{
+        "name": "HK01",
+        "protocol_chips": ["bauta"],
+        "underlying_proxy": null,
+        "tcp_rtt_ms": null,
+        "udp_rtt_ms": null,
+        "ewma_score_ms": null,
+        "in_cooldown": false
+    }"#;
+    let parsed_member: GroupMemberStatus =
+        serde_json::from_str(legacy_member).expect("decode legacy GroupMemberStatus");
+    assert!(!parsed_member.last_probe_failed);
+
+    let failed_card = PolicyCard {
+        name: "DeadNode".to_owned(),
+        kind: "ss".to_owned(),
+        protocol_chips: vec!["SS-2022".to_owned()],
+        underlying_proxy: None,
+        supports_udp: true,
+        tcp_rtt_ms: None,
+        udp_rtt_ms: None,
+        last_probe_failed: true,
+    };
+    let encoded = serde_json::to_string(&failed_card).expect("encode failed PolicyCard");
+    let decoded: PolicyCard = serde_json::from_str(&encoded).expect("decode failed PolicyCard");
+    assert!(decoded.last_probe_failed);
+    assert_eq!(decoded, failed_card);
 }

@@ -144,6 +144,10 @@ pub struct PolicyCard {
     pub tcp_rtt_ms: Option<u64>,
     /// Latest measured UDP latency in milliseconds.
     pub udp_rtt_ms: Option<u64>,
+    /// Whether the most recent on-demand or background benchmark failed, separating `Failed` from
+    /// never-tested `None` in `Velum.app` and `velumctl` (`V008`).
+    #[serde(default)]
+    pub last_probe_failed: bool,
 }
 
 /// Live status of one member inside a `[Proxy Group]`.
@@ -163,6 +167,10 @@ pub struct GroupMemberStatus {
     pub ewma_score_ms: Option<u64>,
     /// Whether the member is currently penalized in a `smart` failure cooldown.
     pub in_cooldown: bool,
+    /// Whether the most recent benchmark failed so `Select` and `Smart` UI badges persist `Failed`
+    /// across menu re-opens instead of reverting to untested (`V008`).
+    #[serde(default)]
+    pub last_probe_failed: bool,
 }
 
 /// Visual summary card for one `[Proxy Group]` (`select` or `smart`).

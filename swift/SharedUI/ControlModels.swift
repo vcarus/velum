@@ -1248,6 +1248,7 @@ public struct PolicyCard: Codable, Sendable, Equatable, Identifiable {
     public var supportsUdp: Bool
     public var tcpRttMs: UInt64?
     public var udpRttMs: UInt64?
+    public var lastProbeFailed: Bool
 
     public var id: String { name }
 
@@ -1258,7 +1259,8 @@ public struct PolicyCard: Codable, Sendable, Equatable, Identifiable {
         underlyingProxy: String? = nil,
         supportsUdp: Bool = true,
         tcpRttMs: UInt64? = nil,
-        udpRttMs: UInt64? = nil
+        udpRttMs: UInt64? = nil,
+        lastProbeFailed: Bool = false
     ) {
         self.name = name
         self.kind = kind
@@ -1267,6 +1269,19 @@ public struct PolicyCard: Codable, Sendable, Equatable, Identifiable {
         self.supportsUdp = supportsUdp
         self.tcpRttMs = tcpRttMs
         self.udpRttMs = udpRttMs
+        self.lastProbeFailed = lastProbeFailed
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.kind = try container.decode(String.self, forKey: .kind)
+        self.protocolChips = try container.decodeIfPresent([String].self, forKey: .protocolChips) ?? []
+        self.underlyingProxy = try container.decodeIfPresent(String.self, forKey: .underlyingProxy)
+        self.supportsUdp = try container.decode(Bool.self, forKey: .supportsUdp)
+        self.tcpRttMs = try container.decodeIfPresent(UInt64.self, forKey: .tcpRttMs)
+        self.udpRttMs = try container.decodeIfPresent(UInt64.self, forKey: .udpRttMs)
+        self.lastProbeFailed = try container.decodeIfPresent(Bool.self, forKey: .lastProbeFailed) ?? false
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1277,6 +1292,7 @@ public struct PolicyCard: Codable, Sendable, Equatable, Identifiable {
         case supportsUdp = "supports_udp"
         case tcpRttMs = "tcp_rtt_ms"
         case udpRttMs = "udp_rtt_ms"
+        case lastProbeFailed = "last_probe_failed"
     }
 }
 
@@ -1289,6 +1305,7 @@ public struct GroupMemberStatus: Codable, Sendable, Equatable, Identifiable {
     public var udpRttMs: UInt64?
     public var ewmaScoreMs: UInt64?
     public var inCooldown: Bool
+    public var lastProbeFailed: Bool
 
     public var id: String { name }
 
@@ -1299,7 +1316,8 @@ public struct GroupMemberStatus: Codable, Sendable, Equatable, Identifiable {
         tcpRttMs: UInt64? = nil,
         udpRttMs: UInt64? = nil,
         ewmaScoreMs: UInt64? = nil,
-        inCooldown: Bool = false
+        inCooldown: Bool = false,
+        lastProbeFailed: Bool = false
     ) {
         self.name = name
         self.protocolChips = protocolChips
@@ -1308,6 +1326,19 @@ public struct GroupMemberStatus: Codable, Sendable, Equatable, Identifiable {
         self.udpRttMs = udpRttMs
         self.ewmaScoreMs = ewmaScoreMs
         self.inCooldown = inCooldown
+        self.lastProbeFailed = lastProbeFailed
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.protocolChips = try container.decodeIfPresent([String].self, forKey: .protocolChips) ?? []
+        self.underlyingProxy = try container.decodeIfPresent(String.self, forKey: .underlyingProxy)
+        self.tcpRttMs = try container.decodeIfPresent(UInt64.self, forKey: .tcpRttMs)
+        self.udpRttMs = try container.decodeIfPresent(UInt64.self, forKey: .udpRttMs)
+        self.ewmaScoreMs = try container.decodeIfPresent(UInt64.self, forKey: .ewmaScoreMs)
+        self.inCooldown = try container.decode(Bool.self, forKey: .inCooldown)
+        self.lastProbeFailed = try container.decodeIfPresent(Bool.self, forKey: .lastProbeFailed) ?? false
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1318,6 +1349,7 @@ public struct GroupMemberStatus: Codable, Sendable, Equatable, Identifiable {
         case udpRttMs = "udp_rtt_ms"
         case ewmaScoreMs = "ewma_score_ms"
         case inCooldown = "in_cooldown"
+        case lastProbeFailed = "last_probe_failed"
     }
 }
 

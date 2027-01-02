@@ -1,0 +1,724 @@
+import Foundation
+#if canImport(SwiftUI)
+import SwiftUI
+#endif
+
+// MARK: - 1. Two-Domain Latency Classifier & Solid Pill Palette (V008)
+
+/// Pure latency classifier distinguishing overlay proxy HTTP benchmarks (`< 200 / 500 ms` default)
+/// from first-hop underlay `Connectivity Quality` (`< 30 / 100 ms`), with explicit `Untested`,
+/// `Probing`, `Measured`, and `Failed` states (`V008`).
+public enum VelumLatencyClassifier {
+    public enum Domain: Equatable, Sendable {
+        case proxyBenchmark(goodMs: UInt64, warnMs: UInt64)
+        case connectivityQuality
+
+        public static var defaultProxy: Domain {
+            .proxyBenchmark(
+                goodMs: VelumPreferences.defaultProxyGoodRttMs,
+                warnMs: VelumPreferences.defaultProxyWarnRttMs
+            )
+        }
+    }
+
+    public enum Tier: Equatable, Sendable {
+        case good
+        case warn
+        case critical
+    }
+
+    public enum BadgeState: Equatable, Sendable {
+        case untested
+        case probing
+        case measured(ms: UInt64, tier: Tier)
+        case failed
+    }
+
+    public struct SrgbColor: Equatable, Sendable {
+        public let red: Double
+        public let green: Double
+        public let blue: Double
+
+        public init(red: Double, green: Double, blue: Double) {
+            self.red = red
+            self.green = green
+            self.blue = blue
+        }
+    }
+
+    /// High-contrast white-text pill palette verified for legibility under Light and Dark Aqua.
+    public static let goodFill = SrgbColor(red: 0.35, green: 0.74, blue: 0.14)
+    public static let warnFill = SrgbColor(red: 0.94, green: 0.60, blue: 0.08)
+    public static let criticalFill = SrgbColor(red: 0.84, green: 0.07, blue: 0.12)
+    public static let probingFill = SrgbColor(red: 0.50, green: 0.52, blue: 0.56)
+
+    public static func classify(
+        rttMs: UInt64?,
+        failed: Bool = false,
+        inCooldown: Bool = false,
+        isProbing: Bool = false,
+        domain: Domain = .defaultProxy
+    ) -> BadgeState {
+        if isProbing {
+            return .probing
+        }
+        if failed || inCooldown {
+            return .failed
+        }
+        guard let rttMs else {
+            return .untested
+        }
+        let (goodBound, warnBound): (UInt64, UInt64) = {
+            switch domain {
+            case let .proxyBenchmark(goodMs, warnMs):
+                let g = max(goodMs, 1)
+                let w = max(warnMs, g + 1)
+                return (g, w)
+            case .connectivityQuality:
+                return (
+                    VelumPreferences.connectivityGoodRttMs,
+                    VelumPreferences.connectivityWarnRttMs
+                )
+            }
+        }()
+        let tier: Tier
+        if rttMs < goodBound {
+            tier = .good
+        } else if rttMs < warnBound {
+            tier = .warn
+        } else {
+            tier = .critical
+        }
+        return .measured(ms: rttMs, tier: tier)
+    }
+
+    /// Formats the pill text, returning `nil` for `.untested` so tray submenus remain blank.
+    public static func formattedText(for state: BadgeState) -> String? {
+        switch state {
+        case .untested:
+            return nil
+        case .probing:
+            return "..."
+        case .failed:
+            return "Failed"
+        case let .measured(ms, _):
+            if ms >= 10_000 {
+                return "\(ms / 1_000) s"
+            }
+            return "\(ms) ms"
+        }
+    }
+
+    public static func fill(for state: BadgeState) -> SrgbColor? {
+        switch state {
+        case .untested:
+            return nil
+        case .probing:
+            return probingFill
+        case .failed:
+            return criticalFill
+        case let .measured(_, tier):
+            switch tier {
+            case .good: return goodFill
+            case .warn: return warnFill
+            case .critical: return criticalFill
+            }
+        }
+    }
+}
+
+// MARK: - 2. Fritsch-Carlson Monotone Cubic Hermite Spline Math (V008)
+
+/// Shape-preserving monotone cubic Hermite spline interpolator (`Fritsch-Carlson`, SIAM J. Numer.
+/// Anal. 17(2), 1980) converting discrete throughput samples into cubic Bezier segments that never
+/// overshoot below zero or above local extrema (`V008`).
+public enum MonotoneWaveformMath {
+    public struct CubicBezierSegment: Equatable, Sendable {
+        public let p0: CGPoint
+        public let c1: CGPoint
+        public let c2: CGPoint
+        public let p1: CGPoint
+
+        public init(p0: CGPoint, c1: CGPoint, c2: CGPoint, p1: CGPoint) {
+            self.p0 = p0
+            self.c1 = c1
+            self.c2 = c2
+            self.p1 = p1
+        }
+    }
+
+    public static func segments(for points: [CGPoint]) -> [CubicBezierSegment] {
+        let n = points.count
+        guard n >= 2 else { return [] }
+        if n == 2 {
+            let p0 = points[0]
+            let p1 = points[1]
+            let dx = (p1.x - p0.x) / 3.0
+            let dy = (p1.y - p0.y) / 3.0
+            return [
+                CubicBezierSegment(
+                    p0: p0,
+                    c1: CGPoint(x: p0.x + dx, y: p0.y + dy),
+                    c2: CGPoint(x: p1.x - dx, y: p1.y - dy),
+                    p1: p1
+                )
+            ]
+        }
+
+        var dx = [CGFloat](repeating: 0, count: n - 1)
+        var secants = [CGFloat](repeating: 0, count: n - 1)
+        for k in 0..<(n - 1) {
+            let h = points[k + 1].x - points[k].x
+            dx[k] = h
+            secants[k] = abs(h) > 1e-6 ? (points[k + 1].y - points[k].y) / h : 0
+        }
+
+        var tangents = [CGFloat](repeating: 0, count: n)
+        tangents[0] = secants[0]
+        tangents[n - 1] = secants[n - 2]
+        for k in 1..<(n - 1) {
+            let d0 = secants[k - 1]
+            let d1 = secants[k]
+            if d0 * d1 <= 0 {
+                tangents[k] = 0
+            } else {
+                let h0 = dx[k - 1]
+                let h1 = dx[k]
+                let w1 = 2.0 * h1 + h0
+                let w2 = h1 + 2.0 * h0
+                tangents[k] = (w1 + w2) / ((w1 / d0) + (w2 / d1))
+            }
+        }
+
+        // Enforce Fritsch-Carlson alpha^2 + beta^2 <= 9 monotonicity circle on each sub-interval.
+        for k in 0..<(n - 1) {
+            let d = secants[k]
+            if abs(d) <= 1e-9 {
+                tangents[k] = 0
+                tangents[k + 1] = 0
+            } else {
+                let alpha = tangents[k] / d
+                let beta = tangents[k + 1] / d
+                let normSq = alpha * alpha + beta * beta
+                if normSq > 9.0 {
+                    let tau = 3.0 / sqrt(normSq)
+                    tangents[k] = tau * alpha * d
+                    tangents[k + 1] = tau * beta * d
+                }
+            }
+        }
+
+        var result: [CubicBezierSegment] = []
+        result.reserveCapacity(n - 1)
+        for k in 0..<(n - 1) {
+            let p0 = points[k]
+            let p1 = points[k + 1]
+            let h = dx[k] / 3.0
+            let c1 = CGPoint(x: p0.x + h, y: p0.y + tangents[k] * h)
+            let c2 = CGPoint(x: p1.x - h, y: p1.y - tangents[k + 1] * h)
+            result.append(CubicBezierSegment(p0: p0, c1: c1, c2: c2, p1: p1))
+        }
+        return result
+    }
+
+    /// Rounds raw max throughput up to a clean binary-friendly Y-axis ceiling (`>= 4 KiB/s`).
+    public static func niceAxisPeak(for maxBps: UInt64) -> UInt64 {
+        let floorPeak: UInt64 = 4_096
+        guard maxBps > floorPeak else { return floorPeak }
+        let units: [UInt64] = [
+            1_024,
+            1_048_576,
+            1_073_741_824,
+        ]
+        var baseUnit: UInt64 = 1_024
+        for u in units where maxBps >= u {
+            baseUnit = u
+        }
+        let scaled = Double(maxBps) / Double(baseUnit)
+        let steps: [Double] = [1, 2, 4, 5, 8, 10, 16, 20, 25, 32, 50, 64, 100, 128, 200, 250, 500, 1024]
+        for s in steps where s >= scaled {
+            return UInt64(s * Double(baseUnit))
+        }
+        return maxBps
+    }
+}
+
+// MARK: - 3. Shared Compiled Rule Row Model for Cross-Platform & AppKit Tables
+
+/// Flattened rule row shared between `RulesDashboardView` and `MacRulesTableView` (`V008`).
+public struct CompiledRuleTableRow: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let compiledIndex: Int
+    public let orderNumber: Int
+    public let typeLabel: String
+    public let matchLabel: String
+    public let policy: String
+    public let optionsLabel: String
+    public let hits: UInt64
+    public let enabled: Bool
+    public let isModuleRule: Bool
+    public let sourceLabel: String
+    public let parsed: ParsedRuleLine
+
+    public init(
+        id: String,
+        compiledIndex: Int,
+        orderNumber: Int,
+        typeLabel: String,
+        matchLabel: String,
+        policy: String,
+        optionsLabel: String,
+        hits: UInt64,
+        enabled: Bool,
+        isModuleRule: Bool,
+        sourceLabel: String,
+        parsed: ParsedRuleLine
+    ) {
+        self.id = id
+        self.compiledIndex = compiledIndex
+        self.orderNumber = orderNumber
+        self.typeLabel = typeLabel
+        self.matchLabel = matchLabel
+        self.policy = policy
+        self.optionsLabel = optionsLabel
+        self.hits = hits
+        self.enabled = enabled
+        self.isModuleRule = isModuleRule
+        self.sourceLabel = sourceLabel
+        self.parsed = parsed
+    }
+}
+
+#if canImport(SwiftUI)
+
+// MARK: - 4. Platform Bridge Hooks (AppKit Icons, NSTableView, NSTextView)
+
+/// Runtime injection registry allowing `VelumMac` to supply native AppKit `NSWorkspace` icons,
+/// `NSTableView` high-density tables, and `NSTextView` `.conf` editing without linking AppKit into
+/// portable `SharedUI` (`V008`).
+@MainActor
+public enum VelumPlatformBridge {
+    public static var processIconViewBuilder: ((String?, String?, CGFloat) -> AnyView)?
+    public static var revealProcessInFinder: ((String) -> Void)?
+    public static var requestsTableBuilder:
+        ((VelumStore, VelumNavigationState, [ConnectionSnapshot]) -> AnyView)?
+    public static var rulesTableBuilder:
+        ((VelumStore, VelumNavigationState, [CompiledRuleTableRow]) -> AnyView)?
+    public static var logsTableBuilder: ((VelumStore, [LogEntry]) -> AnyView)?
+    public static var rawConfEditorBuilder: ((VelumStore, VelumNavigationState) -> AnyView)?
+}
+
+/// Renders the native macOS `.app` or `>_` Unix executable icon when `VelumMac` has registered
+/// `MacAppIconCache`, falling back cleanly to SF Symbols on iOS, tvOS, and headless tests (`V008`).
+public struct VelumProcessIconView: View {
+    public let processName: String?
+    public let processPath: String?
+    public let size: CGFloat
+
+    public init(processName: String?, processPath: String?, size: CGFloat = 16) {
+        self.processName = processName
+        self.processPath = processPath
+        self.size = size
+    }
+
+    public var body: some View {
+        if let builder = VelumPlatformBridge.processIconViewBuilder {
+            builder(processName, processPath, size)
+        } else {
+            let isAppBundle = (processPath ?? "").contains(".app/")
+            Image(systemName: isAppBundle ? "app.fill" : "terminal.fill")
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - 5. Tonal Surface System & Solid Latency Pill View
+
+extension VelumLatencyClassifier.SrgbColor {
+    public var swiftUIColor: Color {
+        Color(.sRGB, red: red, green: green, blue: blue, opacity: 1.0)
+    }
+}
+
+/// Solid white-on-color semantic pill badge (`62 ms`, `208 ms`, `Failed`) matching `StatusBarController`
+/// across `Console` and `Policies` (`V008`).
+public struct VelumLatencyPillView: View {
+    public let state: VelumLatencyClassifier.BadgeState
+    public let untestedPlaceholder: String?
+
+    public init(
+        state: VelumLatencyClassifier.BadgeState,
+        untestedPlaceholder: String? = nil
+    ) {
+        self.state = state
+        self.untestedPlaceholder = untestedPlaceholder
+    }
+
+    public var body: some View {
+        if let text = VelumLatencyClassifier.formattedText(for: state),
+           let fill = VelumLatencyClassifier.fill(for: state)
+        {
+            Text(text)
+                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 6)
+                .frame(height: 16)
+                .background(
+                    fill.swiftUIColor,
+                    in: RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                )
+        } else if let untestedPlaceholder {
+            Text(untestedPlaceholder)
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.tertiary)
+        }
+    }
+}
+
+/// Elevated tonal pane with crisp `1px` hairline border and subtle Dark-mode top specular edge.
+public struct VelumPaneModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    public let cornerRadius: CGFloat
+    public let padding: CGFloat
+
+    public init(cornerRadius: CGFloat = 9, padding: CGFloat = 12) {
+        self.cornerRadius = cornerRadius
+        self.padding = padding
+    }
+
+    public func body(content: Content) -> some View {
+        let fillOpacity = colorScheme == .dark ? 0.048 : 0.028
+        let borderOpacity = colorScheme == .dark ? 0.11 : 0.085
+        return content
+            .padding(padding)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color.primary.opacity(fillOpacity))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(borderOpacity), lineWidth: 0.75)
+            )
+    }
+}
+
+/// Recessed inset well surface for waveform canvases, code snippets, and KPI strips (`V008`).
+public struct VelumWellModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    public let cornerRadius: CGFloat
+    public let padding: CGFloat
+
+    public init(cornerRadius: CGFloat = 7, padding: CGFloat = 10) {
+        self.cornerRadius = cornerRadius
+        self.padding = padding
+    }
+
+    public func body(content: Content) -> some View {
+        let fillOpacity = colorScheme == .dark ? 0.22 : 0.042
+        let borderOpacity = colorScheme == .dark ? 0.10 : 0.07
+        return content
+            .padding(padding)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color.black.opacity(fillOpacity))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(borderOpacity), lineWidth: 0.75)
+            )
+    }
+}
+
+extension View {
+    public func velumPane(cornerRadius: CGFloat = 9, padding: CGFloat = 12) -> some View {
+        modifier(VelumPaneModifier(cornerRadius: cornerRadius, padding: padding))
+    }
+
+    public func velumWell(cornerRadius: CGFloat = 7, padding: CGFloat = 10) -> some View {
+        modifier(VelumWellModifier(cornerRadius: cornerRadius, padding: padding))
+    }
+
+    /// Applies `.textFieldStyle(.roundedBorder)` on macOS and iOS while compiling cleanly on tvOS.
+    @ViewBuilder
+    public func velumRoundedTextField() -> some View {
+        #if os(tvOS)
+        self
+        #else
+        self.textFieldStyle(.roundedBorder)
+        #endif
+    }
+}
+
+/// Uppercase eyebrow label used for dense section headers across `Velum.app`.
+public struct VelumSectionEyebrow: View {
+    public let title: String
+
+    public init(_ title: String) {
+        self.title = title
+    }
+
+    public var body: some View {
+        Text(title.uppercased())
+            .font(.system(size: 10, weight: .semibold))
+            .tracking(0.5)
+            .foregroundStyle(.secondary)
+    }
+}
+
+// MARK: - 6. Dual-Series Interactive Monotone Hermite Waveform Canvas
+
+/// Dual-series 60-second throughput waveform using Fritsch-Carlson monotone cubic Hermite splines,
+/// adaptive Y-axis rate ticks, vertical gradient fills, and interactive hover scrubbing (`V008`).
+public struct MonotoneWaveformCanvas: View {
+    public let uploadSamples: [UInt64]
+    public let downloadSamples: [UInt64]
+    public let uploadColor: Color
+    public let downloadColor: Color
+
+    @State private var hoverLocationX: CGFloat? = nil
+
+    public init(
+        uploadSamples: [UInt64],
+        downloadSamples: [UInt64],
+        uploadColor: Color = Color(.sRGB, red: 0.96, green: 0.36, blue: 0.24, opacity: 1.0),
+        downloadColor: Color = .blue
+    ) {
+        self.uploadSamples = uploadSamples
+        self.downloadSamples = downloadSamples
+        self.uploadColor = uploadColor
+        self.downloadColor = downloadColor
+    }
+
+    private var sampleCount: Int {
+        max(uploadSamples.count, downloadSamples.count)
+    }
+
+    private var axisPeak: UInt64 {
+        let rawMax = max(uploadSamples.max() ?? 0, downloadSamples.max() ?? 0)
+        return MonotoneWaveformMath.niceAxisPeak(for: rawMax)
+    }
+
+    public var body: some View {
+        GeometryReader { geo in
+            let labelColumnWidth: CGFloat = 56
+            let plotWidth = max(geo.size.width - labelColumnWidth - 6, 12)
+            let plotHeight = max(geo.size.height, 12)
+            let peak = axisPeak
+
+            ZStack(alignment: .topLeading) {
+                HStack(spacing: 6) {
+                    Canvas { context, size in
+                        drawGrid(in: &context, size: size)
+                        drawSeries(
+                            samples: downloadSamples,
+                            peak: peak,
+                            color: downloadColor,
+                            topFillOpacity: 0.24,
+                            in: &context,
+                            size: size
+                        )
+                        drawSeries(
+                            samples: uploadSamples,
+                            peak: peak,
+                            color: uploadColor,
+                            topFillOpacity: 0.16,
+                            in: &context,
+                            size: size
+                        )
+                        if let hx = hoverLocationX, sampleCount > 0 {
+                            drawHoverCursor(
+                                x: min(max(hx, 0), size.width),
+                                peak: peak,
+                                in: &context,
+                                size: size
+                            )
+                        }
+                    }
+                    .frame(width: plotWidth, height: plotHeight)
+                    .contentShape(Rectangle())
+                    #if !os(tvOS)
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case let .active(pt):
+                            hoverLocationX = pt.x
+                        case .ended:
+                            hoverLocationX = nil
+                        }
+                    }
+                    #endif
+
+                    VStack(alignment: .trailing, spacing: 0) {
+                        Text(VelumFormatters.compactRate(peak))
+                        Spacer()
+                        Text(VelumFormatters.compactRate(peak / 2))
+                        Spacer()
+                        Text("0 B/s")
+                    }
+                    .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: labelColumnWidth, height: plotHeight, alignment: .trailing)
+                }
+
+                if let hx = hoverLocationX,
+                   let readout = hoveredSample(at: hx, plotWidth: plotWidth)
+                {
+                    hoverTooltip(readout)
+                        .padding(.top, 4)
+                        .padding(.leading, min(max(hx - 54, 4), max(plotWidth - 138, 4)))
+                }
+            }
+        }
+    }
+
+    private struct HoveredReadout {
+        let secondsAgo: Int
+        let upBps: UInt64
+        let downBps: UInt64
+    }
+
+    private func hoveredSample(at x: CGFloat, plotWidth: CGFloat) -> HoveredReadout? {
+        let count = sampleCount
+        guard count > 0, plotWidth > 1 else { return nil }
+        let clampedRatio = min(max(x / plotWidth, 0), 1)
+        let idx = count > 1 ? Int(round(clampedRatio * CGFloat(count - 1))) : 0
+        let upIdx = idx - (count - uploadSamples.count)
+        let downIdx = idx - (count - downloadSamples.count)
+        let upVal = uploadSamples.indices.contains(upIdx) ? uploadSamples[upIdx] : 0
+        let downVal = downloadSamples.indices.contains(downIdx) ? downloadSamples[downIdx] : 0
+        let secsAgo = max(count - 1 - idx, 0)
+        return HoveredReadout(secondsAgo: secsAgo, upBps: upVal, downBps: downVal)
+    }
+
+    private func hoverTooltip(_ readout: HoveredReadout) -> some View {
+        HStack(spacing: 8) {
+            Text(readout.secondsAgo == 0 ? "Now" : "-\(readout.secondsAgo)s")
+                .foregroundStyle(.secondary)
+            HStack(spacing: 3) {
+                Text("\u{2193}")
+                    .foregroundStyle(downloadColor)
+                Text(VelumFormatters.compactRate(readout.downBps))
+            }
+            HStack(spacing: 3) {
+                Text("\u{2191}")
+                    .foregroundStyle(uploadColor)
+                Text(VelumFormatters.compactRate(readout.upBps))
+            }
+        }
+        .font(.system(size: 10, weight: .medium).monospacedDigit())
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+        )
+    }
+
+    private func drawGrid(in context: inout GraphicsContext, size: CGSize) {
+        for fraction in [0.0, 0.5, 1.0] {
+            let y = min(max(size.height * fraction, 0.5), size.height - 0.5)
+            var path = Path()
+            path.move(to: CGPoint(x: 0, y: y))
+            path.addLine(to: CGPoint(x: size.width, y: y))
+            context.stroke(
+                path,
+                with: .color(.primary.opacity(0.08)),
+                style: StrokeStyle(lineWidth: 0.6, dash: fraction == 0.5 ? [3, 3] : [])
+            )
+        }
+    }
+
+    private func drawSeries(
+        samples: [UInt64],
+        peak: UInt64,
+        color: Color,
+        topFillOpacity: Double,
+        in context: inout GraphicsContext,
+        size: CGSize
+    ) {
+        guard !samples.isEmpty, size.width > 4, size.height > 4 else { return }
+        let topPad: CGFloat = 3
+        let bottomY = size.height - 1
+        let usableHeight = max(bottomY - topPad, 1)
+        let denom = Double(max(peak, 1))
+
+        let points: [CGPoint] = samples.enumerated().map { idx, val in
+            let x = samples.count > 1
+                ? CGFloat(idx) * (size.width / CGFloat(samples.count - 1))
+                : size.width
+            let ratio = min(max(CGFloat(Double(val) / denom), 0), 1)
+            let y = bottomY - ratio * usableHeight
+            return CGPoint(x: x, y: y)
+        }
+
+        var strokePath = Path()
+        var fillPath = Path()
+        if points.count == 1 {
+            let y = points[0].y
+            strokePath.move(to: CGPoint(x: 0, y: y))
+            strokePath.addLine(to: CGPoint(x: size.width, y: y))
+            fillPath.move(to: CGPoint(x: 0, y: bottomY))
+            fillPath.addLine(to: CGPoint(x: 0, y: y))
+            fillPath.addLine(to: CGPoint(x: size.width, y: y))
+            fillPath.addLine(to: CGPoint(x: size.width, y: bottomY))
+            fillPath.closeSubpath()
+        } else {
+            let segs = MonotoneWaveformMath.segments(for: points)
+            strokePath.move(to: points[0])
+            fillPath.move(to: CGPoint(x: points[0].x, y: bottomY))
+            fillPath.addLine(to: points[0])
+            for seg in segs {
+                strokePath.addCurve(to: seg.p1, control1: seg.c1, control2: seg.c2)
+                fillPath.addCurve(to: seg.p1, control1: seg.c1, control2: seg.c2)
+            }
+            if let last = points.last {
+                fillPath.addLine(to: CGPoint(x: last.x, y: bottomY))
+            }
+            fillPath.closeSubpath()
+        }
+
+        context.fill(
+            fillPath,
+            with: .linearGradient(
+                Gradient(colors: [color.opacity(topFillOpacity), color.opacity(0.01)]),
+                startPoint: CGPoint(x: 0, y: 0),
+                endPoint: CGPoint(x: 0, y: size.height)
+            )
+        )
+        context.stroke(strokePath, with: .color(color), lineWidth: 1.5)
+    }
+
+    private func drawHoverCursor(
+        x: CGFloat,
+        peak: UInt64,
+        in context: inout GraphicsContext,
+        size: CGSize
+    ) {
+        guard let readout = hoveredSample(at: x, plotWidth: size.width) else { return }
+        let count = sampleCount
+        let idx = max(count - 1 - readout.secondsAgo, 0)
+        let snapX = count > 1 ? CGFloat(idx) * (size.width / CGFloat(count - 1)) : x
+
+        var cursor = Path()
+        cursor.move(to: CGPoint(x: snapX, y: 0))
+        cursor.addLine(to: CGPoint(x: snapX, y: size.height))
+        context.stroke(cursor, with: .color(.primary.opacity(0.28)), lineWidth: 0.8)
+
+        let topPad: CGFloat = 3
+        let bottomY = size.height - 1
+        let usableHeight = max(bottomY - topPad, 1)
+        let denom = Double(max(peak, 1))
+
+        for (val, col) in [(readout.downBps, downloadColor), (readout.upBps, uploadColor)] {
+            let ratio = min(max(CGFloat(Double(val) / denom), 0), 1)
+            let y = bottomY - ratio * usableHeight
+            let dotRect = CGRect(x: snapX - 3, y: y - 3, width: 6, height: 6)
+            context.fill(Path(ellipseIn: dotRect), with: .color(col))
+            context.stroke(Path(ellipseIn: dotRect), with: .color(.white), lineWidth: 1.0)
+        }
+    }
+}
+#endif

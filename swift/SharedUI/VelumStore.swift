@@ -2,8 +2,21 @@ import Darwin
 import Foundation
 import Observation
 
-/// Central `@MainActor @Observable` view-model driving the Menu Bar Popover, 6-page macOS
-/// Dashboard, and iOS/tvOS adaptive shells (V001).
+/// Live per-flow or per-process throughput delta in bytes per second (`V008`).
+public struct FlowRateSample: Sendable, Equatable {
+    public let txBps: UInt64
+    public let rxBps: UInt64
+
+    public var totalBps: UInt64 { txBps &+ rxBps }
+
+    public init(txBps: UInt64 = 0, rxBps: UInt64 = 0) {
+        self.txBps = txBps
+        self.rxBps = rxBps
+    }
+}
+
+/// Central `@MainActor @Observable` view-model driving the AppKit Menu Bar, 7-section macOS
+/// Dashboard, and iOS/tvOS adaptive shells (`V001`, `V008`).
 ///
 /// Automatically falls back to `velum-helper`'s `/var/run/velum/helper-admin.sock` whenever
 /// `velumd` is unreachable so `LockdownHold`, emergency lockdown disarm, and captive-portal bypass
@@ -45,12 +58,38 @@ public final class VelumStore {
     public var logSubsystemFilter: String = ""
     public var showHiddenGroups: Bool = false
 
+    /// Client-side derived live per-flow `B/s` rates keyed by `flowId` (`V008`).
+    public private(set) var flowRates: [UInt64: FlowRateSample] = [:]
+    /// Client-side derived live per-process `B/s` rates keyed by display process name (`V008`).
+    public private(set) var processRates: [String: FlowRateSample] = [:]
+    /// Freezes the `Requests` table array during live inspection while continuing rate sampling.
+    public var isRequestsPaused: Bool = false {
+        didSet {
+            if !isRequestsPaused, let buffered = pausedConnectionsBuffer {
+                connections = buffered
+                pausedConnectionsBuffer = nil
+            }
+        }
+    }
+    /// Window and tray visibility flags driving adaptive zero-waste background polling (`V008`).
+    public var isMainWindowVisible: Bool = false
+    public var isTrayMenuOpen: Bool = false
+    public var activeDashboardSection: DashboardSection = .console
+
+    private struct PreviousFlowCounters {
+        let txBytes: UInt64
+        let rxBytes: UInt64
+    }
+
     private let controlTransport: any VelumControlTransport
     private let helperTransport: any VelumHelperAdminTransport
     private var pollingTask: Task<Void, Never>?
     private var logCursorSeq: UInt64?
     private var overviewGeneration: UInt64 = 0
     private var logGeneration: UInt64 = 0
+    private var previousFlowCounters: [UInt64: PreviousFlowCounters] = [:]
+    private var previousFlowSampleInstant: ContinuousClock.Instant?
+    private var pausedConnectionsBuffer: [ConnectionSnapshot]?
     private static let maxRetainedLogs = 2048
 
     public init(
@@ -163,22 +202,64 @@ public final class VelumStore {
             var tick: UInt64 = 0
             while !Task.isCancelled {
                 guard let self else { return }
-                await self.refreshOverview()
-                if tick % 3 == 0 {
+                let windowOpen = self.isMainWindowVisible
+                let menuOpen = self.isTrayMenuOpen
+                let section = self.activeDashboardSection
+
+                if tick == 0 {
+                    await self.refreshOverview()
                     await self.refreshPolicies()
                     await self.pollConnectionsSilently()
-                }
-                if tick == 0 || tick % 10 == 0 {
                     await self.pollModulesSilently()
-                }
-                if tick == 0 {
                     await self.refreshProfiles()
                     await self.refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
+                } else if !windowOpen && !menuOpen {
+                    // Headless menu-bar residency: poll `get_overview` only (every 1s when live
+                    // speed is shown in the tray, or every 5s as a lightweight lockdown heartbeat).
+                    let showSpeed = VelumPreferences.shared.showSpeedInMenuBar
+                    if showSpeed || !self.daemonReachable || tick % 5 == 0 {
+                        await self.refreshOverview()
+                    }
+                } else if windowOpen {
+                    await self.refreshOverview()
+                    switch section {
+                    case .console:
+                        await self.pollConnectionsSilently()
+                        if tick % 2 == 0 {
+                            await self.refreshPolicies()
+                        }
+                    case .policies:
+                        if tick % 2 == 0 {
+                            await self.refreshPolicies()
+                        }
+                    case .requests, .processes:
+                        await self.pollConnectionsSilently()
+                    case .rules:
+                        if tick % 2 == 0 {
+                            await self.refreshRuleStats(reset: false)
+                        }
+                    case .profilesAndModules:
+                        if tick % 5 == 0 {
+                            await self.pollModulesSilently()
+                        }
+                    case .dnsAndLogs:
+                        await self.refreshLogs(reset: false)
+                    case .settings:
+                        break
+                    }
                 }
                 tick &+= 1
                 try? await Task.sleep(for: interval)
             }
         }
+    }
+
+    /// Refreshes tray-visible telemetry (`overview`, `connections` live rates, and `policies`) in
+    /// one non-throwing step for `StatusBarController`'s `RunLoop.Mode.common` 1 Hz timer (`V008`).
+    public func refreshTrayLiveTelemetry() async {
+        await refreshOverview()
+        await pollConnectionsSilently()
+        await refreshPolicies()
     }
 
     public func stopPolling() {
@@ -480,12 +561,7 @@ public final class VelumStore {
             )
             switch response {
             case let .connections(rows):
-                connections = rows
-                if let selectedFlowId, !rows.contains(where: { $0.flowId == selectedFlowId }) {
-                    self.selectedFlowId = rows.first?.flowId
-                } else if selectedFlowId == nil {
-                    self.selectedFlowId = rows.first?.flowId
-                }
+                ingestConnectionRows(rows, forceApplyToTable: true)
                 lastError = nil
             case let .error(code, message):
                 lastError = "Failed to load connections (\(code.rawValue)): \(message)"
@@ -1416,10 +1492,7 @@ public final class VelumStore {
                 .listConnections(filter: ConnectionFilter(activeOnly: false))
             )
             if case let .connections(rows) = response {
-                connections = rows
-                if let selectedFlowId, !rows.contains(where: { $0.flowId == selectedFlowId }) {
-                    self.selectedFlowId = nil
-                }
+                ingestConnectionRows(rows, forceApplyToTable: false)
             }
         } catch {
             if isDisconnectError(error) {
@@ -1455,6 +1528,73 @@ public final class VelumStore {
             return code == EPIPE || code == ECONNRESET
         default:
             return false
+        }
+    }
+
+    /// Updates live per-flow and per-process `B/s` deltas from `rows` using a monotonic clock and
+    /// preserves `connections` unchanged while `isRequestsPaused` is active (`V008`).
+    public func ingestConnectionRows(
+        _ rows: [ConnectionSnapshot],
+        forceApplyToTable: Bool = false,
+        now: ContinuousClock.Instant = ContinuousClock.now
+    ) {
+        let elapsedSecs: Double = {
+            guard let prev = previousFlowSampleInstant else { return 0 }
+            let dur = prev.duration(to: now)
+            let raw = Double(dur.components.seconds) + Double(dur.components.attoseconds) * 1e-18
+            return raw
+        }()
+
+        let isFirstSample = previousFlowSampleInstant == nil
+        let canComputeRates = !isFirstSample && elapsedSecs >= 0.2
+
+        if isFirstSample || canComputeRates {
+            var nextCounters: [UInt64: PreviousFlowCounters] = [:]
+            nextCounters.reserveCapacity(rows.count)
+            var nextFlowRates: [UInt64: FlowRateSample] = [:]
+            var nextProcessRates: [String: (tx: UInt64, rx: UInt64)] = [:]
+
+            for row in rows {
+                nextCounters[row.flowId] = PreviousFlowCounters(
+                    txBytes: row.txBytes,
+                    rxBytes: row.rxBytes
+                )
+                let sample: FlowRateSample
+                if canComputeRates,
+                   row.active,
+                   let prev = previousFlowCounters[row.flowId]
+                {
+                    let dTx = row.txBytes >= prev.txBytes ? row.txBytes - prev.txBytes : 0
+                    let dRx = row.rxBytes >= prev.rxBytes ? row.rxBytes - prev.rxBytes : 0
+                    let txRate = UInt64(Double(dTx) / elapsedSecs)
+                    let rxRate = UInt64(Double(dRx) / elapsedSecs)
+                    sample = FlowRateSample(txBps: txRate, rxBps: rxRate)
+                } else {
+                    sample = FlowRateSample()
+                }
+                nextFlowRates[row.flowId] = sample
+
+                let procKey = row.processName ?? "System"
+                let cur = nextProcessRates[procKey] ?? (0, 0)
+                nextProcessRates[procKey] = (cur.tx &+ sample.txBps, cur.rx &+ sample.rxBps)
+            }
+
+            previousFlowCounters = nextCounters
+            previousFlowSampleInstant = now
+            flowRates = nextFlowRates
+            processRates = nextProcessRates.mapValues { FlowRateSample(txBps: $0.tx, rxBps: $0.rx) }
+        }
+
+        if isRequestsPaused && !forceApplyToTable {
+            pausedConnectionsBuffer = rows
+        } else {
+            connections = rows
+            pausedConnectionsBuffer = nil
+            if let selectedFlowId, !rows.contains(where: { $0.flowId == selectedFlowId }) {
+                self.selectedFlowId = forceApplyToTable ? rows.first?.flowId : nil
+            } else if forceApplyToTable && selectedFlowId == nil {
+                self.selectedFlowId = rows.first?.flowId
+            }
         }
     }
 

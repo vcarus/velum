@@ -456,12 +456,14 @@ impl DaemonControlHandler {
                     || m.udp_rtt_ms.is_some()
                     || m.ewma_score_ms.is_some()
                     || m.in_cooldown
+                    || m.last_probe_failed
             });
             let alive_count = if any_probed {
                 grp.members
                     .iter()
                     .filter(|m| {
                         !m.in_cooldown
+                            && !m.last_probe_failed
                             && (m.tcp_rtt_ms.is_some()
                                 || m.udp_rtt_ms.is_some()
                                 || m.ewma_score_ms.is_some()
@@ -469,7 +471,10 @@ impl DaemonControlHandler {
                     })
                     .count()
             } else {
-                grp.members.iter().filter(|m| !m.in_cooldown).count()
+                grp.members
+                    .iter()
+                    .filter(|m| !m.in_cooldown && !m.last_probe_failed)
+                    .count()
             };
             if any_probed && alive_count == 0 && !grp.members.is_empty() {
                 dead_tested_groups.push(grp.name.clone());
@@ -840,10 +845,20 @@ impl DaemonControlHandler {
                             .get(&name)
                             .cloned()
                             .unwrap_or_else(|| (Vec::new(), None));
-                        let tcp_rtt = m
-                            .last_rtt_ms
-                            .or_else(|| tel.proxy_tcp_rtt.get(&name).copied());
-                        let udp_rtt = tel.proxy_udp_rtt.get(&name).copied();
+                        let failed = tel.proxy_probe_failed.contains(&name);
+                        // Evict stale pre-failure RTTs from snapshot projection so failed members
+                        // render `Failed` badges consistently across menu re-opens (V008).
+                        let tcp_rtt = if failed || m.in_cooldown {
+                            None
+                        } else {
+                            m.last_rtt_ms
+                                .or_else(|| tel.proxy_tcp_rtt.get(&name).copied())
+                        };
+                        let udp_rtt = if failed || m.in_cooldown {
+                            None
+                        } else {
+                            tel.proxy_udp_rtt.get(&name).copied()
+                        };
                         let ewma = m.ewma_rtt_ms.and_then(f64_ms_to_u64);
                         GroupMemberStatus {
                             name,
@@ -853,6 +868,7 @@ impl DaemonControlHandler {
                             udp_rtt_ms: udp_rtt,
                             ewma_score_ms: ewma,
                             in_cooldown: m.in_cooldown,
+                            last_probe_failed: failed,
                         }
                     })
                     .collect();
@@ -884,14 +900,24 @@ impl DaemonControlHandler {
                     .unwrap_or_else(|| {
                         !matches!(p.config, ProxyConfig::BuiltIn(BuiltInPolicy::Reject))
                     });
+                let failed = tel.proxy_probe_failed.contains(&p.name);
                 PolicyCard {
                     name: p.name.clone(),
                     kind: proxy_kind_str(&p.config).to_owned(),
                     protocol_chips: proxy_chips(&p.config),
                     underlying_proxy: proxy_underlying(&p.config).map(str::to_owned),
                     supports_udp,
-                    tcp_rtt_ms: tel.proxy_tcp_rtt.get(&p.name).copied(),
-                    udp_rtt_ms: tel.proxy_udp_rtt.get(&p.name).copied(),
+                    tcp_rtt_ms: if failed {
+                        None
+                    } else {
+                        tel.proxy_tcp_rtt.get(&p.name).copied()
+                    },
+                    udp_rtt_ms: if failed {
+                        None
+                    } else {
+                        tel.proxy_udp_rtt.get(&p.name).copied()
+                    },
+                    last_probe_failed: failed,
                 }
             })
             .collect();
@@ -956,12 +982,15 @@ impl DaemonControlHandler {
             {
                 Ok(dur) => {
                     let ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
-                    self.state
-                        .telemetry
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .proxy_udp_rtt
-                        .insert(policy.to_owned(), ms);
+                    {
+                        let mut tel = self
+                            .state
+                            .telemetry
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner());
+                        tel.proxy_udp_rtt.insert(policy.to_owned(), ms);
+                        tel.proxy_probe_failed.remove(policy);
+                    }
                     LatencyProbeResult {
                         policy: policy.to_owned(),
                         tcp_rtt_ms: None,
@@ -969,23 +998,37 @@ impl DaemonControlHandler {
                         error: None,
                     }
                 }
-                Err(err) => LatencyProbeResult {
-                    policy: policy.to_owned(),
-                    tcp_rtt_ms: None,
-                    udp_rtt_ms: None,
-                    error: Some(err.to_string()),
-                },
+                Err(err) => {
+                    {
+                        let mut tel = self
+                            .state
+                            .telemetry
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner());
+                        tel.proxy_udp_rtt.remove(policy);
+                        tel.proxy_probe_failed.insert(policy.to_owned());
+                    }
+                    LatencyProbeResult {
+                        policy: policy.to_owned(),
+                        tcp_rtt_ms: None,
+                        udp_rtt_ms: None,
+                        error: Some(err.to_string()),
+                    }
+                }
             }
         } else {
             match probe_tcp_http(dialer.as_ref(), &http_url, timeout).await {
                 Ok(dur) => {
                     let ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX);
-                    self.state
-                        .telemetry
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .proxy_tcp_rtt
-                        .insert(policy.to_owned(), ms);
+                    {
+                        let mut tel = self
+                            .state
+                            .telemetry
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner());
+                        tel.proxy_tcp_rtt.insert(policy.to_owned(), ms);
+                        tel.proxy_probe_failed.remove(policy);
+                    }
                     LatencyProbeResult {
                         policy: policy.to_owned(),
                         tcp_rtt_ms: Some(ms),
@@ -993,12 +1036,23 @@ impl DaemonControlHandler {
                         error: None,
                     }
                 }
-                Err(err) => LatencyProbeResult {
-                    policy: policy.to_owned(),
-                    tcp_rtt_ms: None,
-                    udp_rtt_ms: None,
-                    error: Some(err.to_string()),
-                },
+                Err(err) => {
+                    {
+                        let mut tel = self
+                            .state
+                            .telemetry
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner());
+                        tel.proxy_tcp_rtt.remove(policy);
+                        tel.proxy_probe_failed.insert(policy.to_owned());
+                    }
+                    LatencyProbeResult {
+                        policy: policy.to_owned(),
+                        tcp_rtt_ms: None,
+                        udp_rtt_ms: None,
+                        error: Some(err.to_string()),
+                    }
+                }
             }
         };
         ControlResponse::LatencyResults(vec![outcome])
@@ -1029,12 +1083,22 @@ impl DaemonControlHandler {
                     .into_iter()
                     .map(|item| {
                         let name = item.member.to_string();
-                        if let Some(ms) = item.rtt_ms {
+                        if let Some(ms) = item.rtt_ms
+                            && item.error.is_none()
+                        {
                             if udp {
                                 tel.proxy_udp_rtt.insert(name.clone(), ms);
                             } else {
                                 tel.proxy_tcp_rtt.insert(name.clone(), ms);
                             }
+                            tel.proxy_probe_failed.remove(&name);
+                        } else {
+                            if udp {
+                                tel.proxy_udp_rtt.remove(&name);
+                            } else {
+                                tel.proxy_tcp_rtt.remove(&name);
+                            }
+                            tel.proxy_probe_failed.insert(name.clone());
                         }
                         LatencyProbeResult {
                             policy: name,
@@ -1200,6 +1264,16 @@ impl DaemonControlHandler {
             .await
         {
             Ok(compiled) => {
+                {
+                    let mut tel = self
+                        .state
+                        .telemetry
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    tel.proxy_tcp_rtt.clear();
+                    tel.proxy_udp_rtt.clear();
+                    tel.proxy_probe_failed.clear();
+                }
                 self.persist_active_profile_name(name);
                 ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled))
             }

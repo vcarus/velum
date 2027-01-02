@@ -1,10 +1,12 @@
 #if canImport(SwiftUI)
 import SwiftUI
 
-/// Panel 6 (`Rule`): high-density rules table with live hit counters and inline Rule Simulator,
-/// cached External Resources manager, and ephemeral Temporary Rules console (V001).
+/// High-density `Rules` section (`Cmd+5`) unifying compiled `[Rule]` editing with live hit
+/// counters, an upgraded 1-bar Rule Simulator (with optional process and inbound port), cached
+/// External Resources, and ephemeral Temporary Rules (`V001`, `V008`).
 public struct RulesDashboardView: View {
     @Bindable public var store: VelumStore
+    public var navigation: VelumNavigationState?
 
     private enum RuleSubTab: String, CaseIterable, Identifiable {
         case rules = "Rules"
@@ -13,36 +15,36 @@ public struct RulesDashboardView: View {
         var id: String { rawValue }
     }
 
-    private struct CompiledRuleRow: Identifiable {
-        let id: String
-        let orderNumber: Int
-        let typeLabel: String
-        let matchLabel: String
-        let policy: String
-        let optionsLabel: String
-        let hits: UInt64
-        let enabled: Bool
-        let sourceLabel: String
-        let parsed: ParsedRuleLine
-    }
-
     @State private var selectedTab: RuleSubTab = .rules
     @State private var searchText: String = ""
+    @State private var localRuleSeed: RuleCreationSeed? = nil
+    @FocusState private var isSearchFocused: Bool
 
-    // Inline 1-row Rule Simulator state.
+    // Upgraded 1-row Rule Simulator state.
     @State private var simHost: String = "example.com"
     @State private var simPort: String = "443"
     @State private var simProto: TransportProtocol = .tcp
+    @State private var simProcess: String = ""
+    @State private var simInPort: String = ""
     @State private var showSimulatorResult: Bool = false
 
     // Temporary Rules state.
     @State private var newTempRuleText: String = ""
 
-    public init(store: VelumStore) {
+    public init(store: VelumStore, navigation: VelumNavigationState? = nil) {
         self.store = store
+        self.navigation = navigation
     }
 
-    private var compiledRows: [CompiledRuleRow] {
+    private func triggerRuleCreator(_ seed: RuleCreationSeed) {
+        if let navigation {
+            navigation.presentRuleCreator(seed)
+        } else {
+            localRuleSeed = seed
+        }
+    }
+
+    private var compiledRows: [CompiledRuleTableRow] {
         let rules = store.compiledProfile?.rules ?? []
         let statsBySummary: [String: UInt64] = {
             var map: [String: UInt64] = [:]
@@ -75,8 +77,9 @@ public struct RulesDashboardView: View {
                 ?? statsBySummary[summary]
                 ?? 0
 
-            return CompiledRuleRow(
+            return CompiledRuleTableRow(
                 id: rule.id,
+                compiledIndex: idx,
                 orderNumber: idx + 1,
                 typeLabel: typeLabel,
                 matchLabel: matchLabel,
@@ -84,6 +87,7 @@ public struct RulesDashboardView: View {
                 optionsLabel: optionsLabel,
                 hits: hits,
                 enabled: rule.enabled,
+                isModuleRule: rule.isModuleRule,
                 sourceLabel: rule.sourceModule.map { "module:\($0)" } ?? "profile",
                 parsed: rule
             )
@@ -129,10 +133,18 @@ public struct RulesDashboardView: View {
             await store.refreshExternalResources(name: nil, fetchRemote: false)
             await store.refreshTempRules()
         }
+        .onChange(of: navigation?.searchFocusGeneration ?? 0) { _, _ in
+            isSearchFocused = true
+        }
+        .sheet(item: $localRuleSeed) { seed in
+            RuleEditorSheet(store: store, seed: seed) {
+                localRuleSeed = nil
+            }
+        }
     }
 
     private var topBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Picker("Section", selection: $selectedTab) {
                 ForEach(RuleSubTab.allCases) { tab in
                     Text(tab.rawValue).tag(tab)
@@ -141,14 +153,28 @@ public struct RulesDashboardView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.small)
-            .frame(maxWidth: 380)
+            .frame(maxWidth: 360)
 
             TextField("Filter...", text: $searchText)
-                .textFieldStyle(.roundedBorder)
+                .velumRoundedTextField()
                 .controlSize(.small)
-                .frame(maxWidth: 260)
+                .focused($isSearchFocused)
+                .frame(maxWidth: 220)
 
             Spacer()
+
+            Button("+ Add Rule...") {
+                triggerRuleCreator(
+                    RuleCreationSeed(
+                        kind: .domainSuffix,
+                        pattern: "",
+                        suggestedPolicy: "DIRECT",
+                        temporary: selectedTab == .tempRules
+                    )
+                )
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
 
             switch selectedTab {
             case .rules:
@@ -161,7 +187,7 @@ public struct RulesDashboardView: View {
                 Button("Update All") {
                     Task { await store.refreshExternalResources(name: nil, fetchRemote: true) }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
             case .tempRules:
                 Button("Clear All", role: .destructive) {
@@ -176,7 +202,7 @@ public struct RulesDashboardView: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: - Subtab 1: Compiled Rules + Live Hit Counts + 1-Row Simulator
+    // MARK: - Subtab 1: Compiled Rules + Live Hit Counts + Upgraded 1-Bar Simulator
 
     private var rulesTab: some View {
         VStack(spacing: 0) {
@@ -193,14 +219,14 @@ public struct RulesDashboardView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 TextField("Host or IP", text: $simHost)
-                    .textFieldStyle(.roundedBorder)
+                    .velumRoundedTextField()
                     .controlSize(.small)
-                    .frame(maxWidth: 260)
+                    .frame(maxWidth: 220)
                     .onSubmit { runSimulation() }
                 TextField("Port", text: $simPort)
-                    .textFieldStyle(.roundedBorder)
+                    .velumRoundedTextField()
                     .controlSize(.small)
-                    .frame(width: 68)
+                    .frame(width: 60)
                     .onSubmit { runSimulation() }
                 Picker("Protocol", selection: $simProto) {
                     Text("TCP").tag(TransportProtocol.tcp)
@@ -209,7 +235,19 @@ public struct RulesDashboardView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .controlSize(.small)
-                .frame(width: 100)
+                .frame(width: 96)
+
+                TextField("Process", text: $simProcess)
+                    .velumRoundedTextField()
+                    .controlSize(.small)
+                    .frame(width: 120)
+                    .onSubmit { runSimulation() }
+
+                TextField("In-Port", text: $simInPort)
+                    .velumRoundedTextField()
+                    .controlSize(.small)
+                    .frame(width: 72)
+                    .onSubmit { runSimulation() }
 
                 Button("Simulate") {
                     runSimulation()
@@ -226,15 +264,17 @@ public struct RulesDashboardView: View {
 
             if showSimulatorResult, let res = store.dryRunResult {
                 HStack(spacing: 8) {
-                    Text(res.action)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                    Text("->")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("\(res.ruleSummary) (\(res.evalMicros) us)")
+                    CapabilityChip(res.action, tint: .accentColor)
+                    Text("\(res.ruleSummary) (#\(res.ruleIndex), line \(res.ruleLine))")
                         .font(.caption.monospaced())
                         .lineLimit(1)
+                    if let setName = res.ruleSetName {
+                        let suffix = res.ruleSetLine.map { ":\($0)" } ?? ""
+                        CapabilityChip("\(setName)\(suffix)", tint: .indigo)
+                    }
+                    if let resolvedIp = res.resolvedIp, !resolvedIp.isEmpty {
+                        CapabilityChip("IP \(resolvedIp)", tint: .teal)
+                    }
                     if !res.outboundChain.isEmpty {
                         Text("-> \(res.outboundChain.joined(separator: " -> "))")
                             .font(.caption.monospaced())
@@ -242,6 +282,9 @@ public struct RulesDashboardView: View {
                             .lineLimit(1)
                     }
                     Spacer()
+                    Text("\(res.evalMicros) us")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
                     Button {
                         showSimulatorResult = false
                     } label: {
@@ -261,13 +304,14 @@ public struct RulesDashboardView: View {
 
     private func runSimulation() {
         let port = UInt16(simPort.trimmingCharacters(in: .whitespaces)) ?? 443
+        let inPort = UInt16(simInPort.trimmingCharacters(in: .whitespaces))
         Task {
             await store.runDryRunRule(
                 host: simHost,
                 port: port,
                 protocolKind: simProto,
-                processName: nil,
-                inboundPort: nil
+                processName: simProcess,
+                inboundPort: inPort
             )
             showSimulatorResult = store.dryRunResult != nil
         }
@@ -276,7 +320,9 @@ public struct RulesDashboardView: View {
     @ViewBuilder
     private var rulesTable: some View {
         let rows = compiledRows
-        if rows.isEmpty {
+        if let builder = VelumPlatformBridge.rulesTableBuilder, let navigation {
+            builder(store, navigation, rows)
+        } else if rows.isEmpty {
             ContentUnavailableView("No Matching Rules", systemImage: "checklist")
         } else {
             #if os(macOS)
@@ -286,7 +332,29 @@ public struct RulesDashboardView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                .width(min: 36, ideal: 44, max: 56)
+                .width(min: 34, ideal: 42, max: 52)
+
+                TableColumn("On") { row in
+                    if row.isModuleRule {
+                        Image(systemName: "puzzlepiece.extension")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { row.enabled },
+                                set: { next in
+                                    Task { await store.setRuleEnabled(row.parsed, enabled: next) }
+                                }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.checkbox)
+                        .controlSize(.mini)
+                    }
+                }
+                .width(min: 28, ideal: 32, max: 36)
 
                 TableColumn("Type") { row in
                     Text(row.typeLabel)
@@ -294,7 +362,7 @@ public struct RulesDashboardView: View {
                         .foregroundStyle(row.enabled ? .primary : .secondary)
                         .lineLimit(1)
                 }
-                .width(min: 100, ideal: 125, max: 160)
+                .width(min: 96, ideal: 120, max: 150)
 
                 TableColumn("Match") { row in
                     Text(row.matchLabel)
@@ -303,7 +371,7 @@ public struct RulesDashboardView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                .width(min: 160, ideal: 260)
+                .width(min: 150, ideal: 240)
 
                 TableColumn("Policy") { row in
                     Text(row.policy)
@@ -311,22 +379,46 @@ public struct RulesDashboardView: View {
                         .foregroundStyle(policyTint(row.policy, enabled: row.enabled))
                         .lineLimit(1)
                 }
-                .width(min: 80, ideal: 115, max: 160)
-
-                TableColumn("Options") { row in
-                    Text(row.optionsLabel.isEmpty ? "-" : row.optionsLabel)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .width(min: 72, ideal: 115, max: 180)
+                .width(min: 76, ideal: 110, max: 150)
 
                 TableColumn("Hits") { row in
-                    Text(row.hits > 0 ? "\(row.hits)" : "0")
+                    Text("\(row.hits)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(row.hits > 0 ? .primary : .secondary)
                 }
-                .width(min: 52, ideal: 68, max: 84)
+                .width(min: 46, ideal: 60, max: 76)
+
+                TableColumn("Actions") { row in
+                    if !row.isModuleRule {
+                        HStack(spacing: 4) {
+                            Button {
+                                Task { await store.reorderCompiledRule(at: row.compiledIndex, delta: -1) }
+                            } label: {
+                                Image(systemName: "arrow.up")
+                            }
+                            .buttonStyle(.borderless)
+
+                            Button {
+                                Task { await store.reorderCompiledRule(at: row.compiledIndex, delta: 1) }
+                            } label: {
+                                Image(systemName: "arrow.down")
+                            }
+                            .buttonStyle(.borderless)
+
+                            Button(role: .destructive) {
+                                Task { await store.removeRule(row.parsed) }
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    } else {
+                        Text(row.sourceLabel)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .width(min: 74, ideal: 86, max: 110)
             }
             .tableStyle(.inset(alternatesRowBackgrounds: true))
             #else
@@ -413,9 +505,11 @@ public struct RulesDashboardView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(res.name).font(.subheadline.weight(.medium))
-                        Text("\(res.kind.displayLabel) · \(res.entryCount) entries · \(VelumFormatters.unixSeconds(res.fetchedUnixSecs))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text(
+                            "\(res.kind.displayLabel) · \(res.entryCount) entries · \(VelumFormatters.unixSeconds(res.fetchedUnixSecs))"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button("Update") {
@@ -436,7 +530,7 @@ public struct RulesDashboardView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 TextField("DOMAIN,example.com,DIRECT", text: $newTempRuleText)
-                    .textFieldStyle(.roundedBorder)
+                    .velumRoundedTextField()
                     .controlSize(.small)
                     .onSubmit { prependTempRule() }
                 Button("Prepend") {
@@ -468,7 +562,9 @@ public struct RulesDashboardView: View {
                             Text(line)
                                 .font(.caption.monospaced())
                                 .lineLimit(1)
+                                #if !os(tvOS)
                                 .textSelection(.enabled)
+                                #endif
                             Spacer()
                             Button("Remove", role: .destructive) {
                                 Task { await store.removeTempRule(String(idx)) }
@@ -478,7 +574,9 @@ public struct RulesDashboardView: View {
                         }
                     }
                 }
+                #if os(macOS)
                 .listStyle(.inset)
+                #endif
             }
         }
     }

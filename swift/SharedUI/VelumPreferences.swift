@@ -53,12 +53,17 @@ public enum VelumDockIconPolicy: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Machine-local UI preferences shared by `More -> Appearance`, `More -> Module`,
-/// `StatusBarController`, and `VelumAppDelegate` (V001).
+/// Machine-local UI preferences shared across `Settings`, `StatusBarController`, `Policies`,
+/// `Console`, and `VelumAppDelegate` (`V001`, `V008`).
 @MainActor
 @Observable
 public final class VelumPreferences {
     public static let shared = VelumPreferences()
+
+    nonisolated public static let defaultProxyGoodRttMs: UInt64 = 200
+    nonisolated public static let defaultProxyWarnRttMs: UInt64 = 500
+    nonisolated public static let connectivityGoodRttMs: UInt64 = 30
+    nonisolated public static let connectivityWarnRttMs: UInt64 = 100
 
     private static let themeKey = "velum.appearance.theme"
     private static let showSpeedKey = "velum.menubar.showSpeed"
@@ -68,17 +73,21 @@ public final class VelumPreferences {
     private static let showModulesMenuKey = "velum.menubar.showModulesMenu"
     private static let dockPolicyKey = "velum.window.dockPolicy"
     private static let showMainWindowOnLaunchKey = "velum.window.showOnLaunch"
+    private static let proxyGoodRttKey = "velum.latency.proxyGoodMs"
+    private static let proxyWarnRttKey = "velum.latency.proxyWarnMs"
+
+    private let defaults: UserDefaults
 
     public var themeMode: VelumThemeMode {
         didSet {
-            UserDefaults.standard.set(themeMode.rawValue, forKey: Self.themeKey)
+            defaults.set(themeMode.rawValue, forKey: Self.themeKey)
             applyAppearance()
         }
     }
 
     public var showSpeedInMenuBar: Bool {
         didSet {
-            UserDefaults.standard.set(showSpeedInMenuBar, forKey: Self.showSpeedKey)
+            defaults.set(showSpeedInMenuBar, forKey: Self.showSpeedKey)
         }
     }
 
@@ -89,19 +98,19 @@ public final class VelumPreferences {
 
     public var showOutboundModeInMenuBar: Bool {
         didSet {
-            UserDefaults.standard.set(showOutboundModeInMenuBar, forKey: Self.showOutboundModeKey)
+            defaults.set(showOutboundModeInMenuBar, forKey: Self.showOutboundModeKey)
         }
     }
 
     public var grayOutWhenInactive: Bool {
         didSet {
-            UserDefaults.standard.set(grayOutWhenInactive, forKey: Self.grayOutInactiveKey)
+            defaults.set(grayOutWhenInactive, forKey: Self.grayOutInactiveKey)
         }
     }
 
     public var showConnectivityQualityInMenu: Bool {
         didSet {
-            UserDefaults.standard.set(
+            defaults.set(
                 showConnectivityQualityInMenu,
                 forKey: Self.showConnectivityQualityKey
             )
@@ -110,23 +119,51 @@ public final class VelumPreferences {
 
     public var showModulesMenuInMenuBar: Bool {
         didSet {
-            UserDefaults.standard.set(showModulesMenuInMenuBar, forKey: Self.showModulesMenuKey)
+            defaults.set(showModulesMenuInMenuBar, forKey: Self.showModulesMenuKey)
         }
     }
 
     public var dockIconPolicy: VelumDockIconPolicy {
         didSet {
-            UserDefaults.standard.set(dockIconPolicy.rawValue, forKey: Self.dockPolicyKey)
+            defaults.set(dockIconPolicy.rawValue, forKey: Self.dockPolicyKey)
             onDockPolicyChanged?(dockIconPolicy)
         }
     }
 
     public var showMainWindowOnLaunch: Bool {
         didSet {
-            UserDefaults.standard.set(
+            defaults.set(
                 showMainWindowOnLaunch,
                 forKey: Self.showMainWindowOnLaunchKey
             )
+        }
+    }
+
+    /// Upper exclusive bound in milliseconds for Green proxy benchmark badges (`< proxyGoodRttMs`).
+    public var proxyGoodRttMs: UInt64 {
+        didSet {
+            let clamped = min(max(proxyGoodRttMs, 50), 1_500)
+            if proxyGoodRttMs != clamped {
+                proxyGoodRttMs = clamped
+                return
+            }
+            defaults.set(Int(proxyGoodRttMs), forKey: Self.proxyGoodRttKey)
+            if proxyWarnRttMs < proxyGoodRttMs + 50 {
+                proxyWarnRttMs = proxyGoodRttMs + 50
+            }
+        }
+    }
+
+    /// Upper exclusive bound in milliseconds for Amber proxy benchmark badges (`< proxyWarnRttMs`).
+    public var proxyWarnRttMs: UInt64 {
+        didSet {
+            let floorValue = max(proxyGoodRttMs + 50, 100)
+            let clamped = min(max(proxyWarnRttMs, floorValue), 5_000)
+            if proxyWarnRttMs != clamped {
+                proxyWarnRttMs = clamped
+                return
+            }
+            defaults.set(Int(proxyWarnRttMs), forKey: Self.proxyWarnRttKey)
         }
     }
 
@@ -135,6 +172,7 @@ public final class VelumPreferences {
     public var onDockPolicyChanged: ((VelumDockIconPolicy) -> Void)?
 
     public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         let rawTheme = defaults.string(forKey: Self.themeKey) ?? VelumThemeMode.auto.rawValue
         self.themeMode = VelumThemeMode(rawValue: rawTheme) ?? .auto
 
@@ -166,6 +204,24 @@ public final class VelumPreferences {
         self.dockIconPolicy = VelumDockIconPolicy(rawValue: rawDock) ?? .whenMainWindowOpen
 
         self.showMainWindowOnLaunch = defaults.bool(forKey: Self.showMainWindowOnLaunchKey)
+
+        let storedGood = defaults.integer(forKey: Self.proxyGoodRttKey)
+        let goodValue: UInt64 = storedGood > 0
+            ? min(max(UInt64(storedGood), 50), 1_500)
+            : Self.defaultProxyGoodRttMs
+        self.proxyGoodRttMs = goodValue
+
+        let storedWarn = defaults.integer(forKey: Self.proxyWarnRttKey)
+        let warnFloor = max(goodValue + 50, 100)
+        let warnValue: UInt64 = storedWarn > 0
+            ? min(max(UInt64(storedWarn), warnFloor), 5_000)
+            : max(Self.defaultProxyWarnRttMs, warnFloor)
+        self.proxyWarnRttMs = warnValue
+    }
+
+    public func resetLatencyThresholdsToDefaults() {
+        proxyGoodRttMs = Self.defaultProxyGoodRttMs
+        proxyWarnRttMs = Self.defaultProxyWarnRttMs
     }
 
     /// Applies the persisted light, dark, or system theme directly to `NSApp.appearance`.
