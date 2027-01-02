@@ -558,9 +558,119 @@ pub fn render_scutil_unpublish_script() -> String {
         "remove {key}/DNS\n\
          remove {key}/IPv4\n\
          remove {key}/IPv6\n\
+         remove {key}/Proxies\n\
          quit\n",
         key = VELUM_DNS_SERVICE_KEY
     )
+}
+
+/// Renders the `/usr/sbin/scutil` stdin script publishing `State:/Network/Service/com.velum.dns/Proxies`
+/// so `configd` populates top-level `State:/Network/Global/Proxies` (and `scutil --proxy` /
+/// `CFNetworkCopySystemProxySettings()`) whenever Enhanced Mode owns `PrimaryService` (V007).
+#[must_use]
+pub fn render_scutil_proxy_publish_script(spec: &SystemProxySpec) -> String {
+    let mut lines = vec!["d.init".to_owned()];
+    if let Some(port) = spec.http_port {
+        lines.push("d.add HTTPEnable # 1".to_owned());
+        lines.push(format!("d.add HTTPProxy {}", spec.bind_host));
+        lines.push(format!("d.add HTTPPort # {port}"));
+        lines.push("d.add HTTPSEnable # 1".to_owned());
+        lines.push(format!("d.add HTTPSProxy {}", spec.bind_host));
+        lines.push(format!("d.add HTTPSPort # {port}"));
+    }
+    if let Some(port) = spec.socks_port {
+        lines.push("d.add SOCKSEnable # 1".to_owned());
+        lines.push(format!("d.add SOCKSProxy {}", spec.bind_host));
+        lines.push(format!("d.add SOCKSPort # {port}"));
+    }
+    let safe_exceptions: Vec<&str> = spec
+        .skip_hosts
+        .iter()
+        .map(String::as_str)
+        .filter(|h| !h.contains('"') && !h.contains('\'') && !h.contains('\\'))
+        .collect();
+    if !safe_exceptions.is_empty() {
+        lines.push(format!(
+            "d.add ExceptionsList * {}",
+            safe_exceptions.join(" ")
+        ));
+    }
+    let exclude_simple = spec
+        .skip_hosts
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case("<local>") || h.eq_ignore_ascii_case("localhost"));
+    lines.push(format!(
+        "d.add ExcludeSimpleHostnames # {}",
+        if exclude_simple { 1 } else { 0 }
+    ));
+    lines.push(format!("set {VELUM_DNS_SERVICE_KEY}/Proxies"));
+    lines.push("quit".to_owned());
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// Renders the `/usr/sbin/scutil` stdin script removing Velum's synthetic `Proxies` key.
+#[must_use]
+pub fn render_scutil_proxy_unpublish_script() -> String {
+    format!("remove {VELUM_DNS_SERVICE_KEY}/Proxies\nquit\n")
+}
+
+/// Parses `/usr/sbin/networksetup -listnetworkserviceorder` output and selects the active physical
+/// network service(s) for system proxy updates, skipping disabled entries (`*`) and virtual VPN
+/// services with an empty `Device: ` field so `set_system_proxy` does not spawn dozens of redundant
+/// `networksetup` subprocesses across disconnected adapters (V007).
+#[must_use]
+pub fn parse_macos_active_network_services(
+    order_output: &str,
+    primary_iface: Option<&str>,
+) -> Vec<String> {
+    let mut all_physical: Vec<(String, String)> = Vec::new();
+    let mut pending_service: Option<String> = None;
+
+    for raw_line in order_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("An asterisk") {
+            pending_service = None;
+            continue;
+        }
+        if let Some(svc) = pending_service.take() {
+            if let Some(rest) = line.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+                && let Some((_, dev_part)) = rest.split_once("Device:")
+            {
+                let dev = dev_part.trim();
+                if !dev.is_empty() {
+                    all_physical.push((svc, dev.to_owned()));
+                }
+            }
+            continue;
+        }
+        if line.starts_with("(*)") || line.starts_with('*') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('(')
+            && let Some((num, name)) = rest.split_once(')')
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            let svc = name.trim();
+            if !svc.is_empty() {
+                pending_service = Some(svc.to_owned());
+            }
+        }
+    }
+
+    if let Some(primary) = primary_iface {
+        let matched: Vec<String> = all_physical
+            .iter()
+            .filter(|(_, dev)| dev == primary)
+            .map(|(svc, _)| svc.clone())
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+
+    all_physical.into_iter().map(|(svc, _)| svc).collect()
 }
 
 /// Validated macOS system proxy configuration payload (V001).
@@ -1050,6 +1160,17 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
         // returning to `velumd`.
         std::thread::sleep(std::time::Duration::from_millis(60));
         self.ensure_physical_scoped_default_route();
+        // If System Proxy is already enabled when Enhanced Mode starts, publish `Proxies` under
+        // `com.velum.dns` so `configd` populates top-level `State:/Network/Global/Proxies` (V007).
+        let owned_proxy = self
+            .owned_system_proxy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(proxy_spec) = owned_proxy {
+            let proxy_script = render_scutil_proxy_publish_script(&proxy_spec);
+            let _ = run_checked("/usr/sbin/scutil", &[], Some(proxy_script.as_bytes()));
+        }
         Ok(())
     }
 
@@ -1168,54 +1289,72 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
 
     fn set_system_proxy(&self, spec: &SystemProxySpec) -> Result<()> {
         spec.validate()?;
-        let services = list_macos_network_services()?;
-        for svc in &services {
-            if let Some(port) = spec.http_port {
-                let port_str = port.to_string();
-                let _ = run_checked(
-                    "/usr/sbin/networksetup",
-                    &["-setwebproxy", svc, &spec.bind_host, &port_str],
-                    None,
-                )?;
-                let _ = run_checked(
-                    "/usr/sbin/networksetup",
-                    &["-setwebproxystate", svc, "on"],
-                    None,
-                )?;
-                let _ = run_checked(
-                    "/usr/sbin/networksetup",
-                    &["-setsecurewebproxy", svc, &spec.bind_host, &port_str],
-                    None,
-                )?;
-                let _ = run_checked(
-                    "/usr/sbin/networksetup",
-                    &["-setsecurewebproxystate", svc, "on"],
-                    None,
-                )?;
-            }
-            if let Some(port) = spec.socks_port {
-                let port_str = port.to_string();
-                let _ = run_checked(
-                    "/usr/sbin/networksetup",
-                    &["-setsocksfirewallproxy", svc, &spec.bind_host, &port_str],
-                    None,
-                )?;
-                let _ = run_checked(
-                    "/usr/sbin/networksetup",
-                    &["-setsocksfirewallproxystate", svc, "on"],
-                    None,
-                )?;
-            }
-            if !spec.skip_hosts.is_empty() {
-                let mut args: Vec<&str> = Vec::with_capacity(2 + spec.skip_hosts.len());
-                args.push("-setproxybypassdomains");
-                args.push(svc);
-                for host in &spec.skip_hosts {
-                    args.push(host.as_str());
+        let services = list_macos_target_proxy_services()?;
+        let already_applied = {
+            let owned = self
+                .owned_system_proxy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let tracked = self
+                .proxy_services
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            owned.as_ref() == Some(spec) && *tracked == services && macos_any_system_proxy_enabled()
+        };
+        if !already_applied {
+            for svc in &services {
+                if let Some(port) = spec.http_port {
+                    let port_str = port.to_string();
+                    let _ = run_checked(
+                        "/usr/sbin/networksetup",
+                        &["-setwebproxy", svc, &spec.bind_host, &port_str],
+                        None,
+                    )?;
+                    let _ = run_checked(
+                        "/usr/sbin/networksetup",
+                        &["-setwebproxystate", svc, "on"],
+                        None,
+                    )?;
+                    let _ = run_checked(
+                        "/usr/sbin/networksetup",
+                        &["-setsecurewebproxy", svc, &spec.bind_host, &port_str],
+                        None,
+                    )?;
+                    let _ = run_checked(
+                        "/usr/sbin/networksetup",
+                        &["-setsecurewebproxystate", svc, "on"],
+                        None,
+                    )?;
                 }
-                let _ = run_checked("/usr/sbin/networksetup", &args, None)?;
+                if let Some(port) = spec.socks_port {
+                    let port_str = port.to_string();
+                    let _ = run_checked(
+                        "/usr/sbin/networksetup",
+                        &["-setsocksfirewallproxy", svc, &spec.bind_host, &port_str],
+                        None,
+                    )?;
+                    let _ = run_checked(
+                        "/usr/sbin/networksetup",
+                        &["-setsocksfirewallproxystate", svc, "on"],
+                        None,
+                    )?;
+                }
+                if !spec.skip_hosts.is_empty() {
+                    let mut args: Vec<&str> = Vec::with_capacity(2 + spec.skip_hosts.len());
+                    args.push("-setproxybypassdomains");
+                    args.push(svc);
+                    for host in &spec.skip_hosts {
+                        args.push(host.as_str());
+                    }
+                    let _ = run_checked("/usr/sbin/networksetup", &args, None)?;
+                }
             }
         }
+        // Publish `Proxies` on `State:/Network/Service/com.velum.dns/Proxies` so macOS `configd`
+        // exposes the active proxy at top-level `State:/Network/Global/Proxies` (`scutil --proxy`
+        // and `CFNetworkCopySystemProxySettings()`) while Enhanced Mode owns `PrimaryService`.
+        let proxy_script = render_scutil_proxy_publish_script(spec);
+        let _ = run_checked("/usr/sbin/scutil", &[], Some(proxy_script.as_bytes()))?;
         {
             let mut guard = self
                 .proxy_services
@@ -1265,6 +1404,8 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
         let Some(spec) = owned else {
             return Ok(());
         };
+        let unpub_proxy = render_scutil_proxy_unpublish_script();
+        let _ = run_checked("/usr/sbin/scutil", &[], Some(unpub_proxy.as_bytes()));
 
         for svc in services {
             if let Some(http_port) = spec.http_port {
@@ -1477,6 +1618,21 @@ fn discover_macos_physical_ipv4_gateway(phys_if: &str) -> Option<Ipv4Addr> {
         }
     }
     None
+}
+
+fn list_macos_target_proxy_services() -> Result<Vec<String>> {
+    let primary_iface = detect_primary_physical_interface().map(|iface| iface.name);
+    if let Ok(order_out) = run_checked(
+        "/usr/sbin/networksetup",
+        &["-listnetworkserviceorder"],
+        None,
+    ) {
+        let filtered = parse_macos_active_network_services(&order_out, primary_iface.as_deref());
+        if !filtered.is_empty() {
+            return Ok(filtered);
+        }
+    }
+    list_macos_network_services()
 }
 
 fn list_macos_network_services() -> Result<Vec<String>> {

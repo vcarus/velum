@@ -38,8 +38,9 @@ pub use system::{
     LOCAL_IPV6_BYPASS_CIDRS, MacOsSystemBackend, MockBackendLog, MockSystemBackend, PlannedRoute,
     PrivilegedSystemBackend, RoutePlan, SPLIT_DEFAULT_ROUTES, SystemProxySpec, UTUN_IPV4_ADDR,
     UTUN_IPV4_NETMASK, UTUN_IPV6_ADDR, UTUN_IPV6_PREFIX_LEN, VELUM_DNS_SERVICE_KEY,
-    build_planned_routes, networksetup_proxy_matches_endpoint, render_scutil_publish_script,
-    render_scutil_unpublish_script,
+    build_planned_routes, networksetup_proxy_matches_endpoint, parse_macos_active_network_services,
+    render_scutil_proxy_publish_script, render_scutil_proxy_unpublish_script,
+    render_scutil_publish_script, render_scutil_unpublish_script,
 };
 
 /// Default installed path of the hardened `velumd` engine binary (V001).

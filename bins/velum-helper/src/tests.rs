@@ -31,8 +31,9 @@ use crate::system::{
     DnsPublishSpec, IPV4_LOCKDOWN_LO0_REJECT_ROUTES, IPV4_LOCKDOWN_UTUN_SHADOW_ROUTES,
     IPV6_LOCKDOWN_UTUN_SHADOW_ROUTES, IPV6_ROUTABLE_LO0_REJECT_ROUTES, MockSystemBackend,
     PlannedRoute, RoutePlan, SystemProxySpec, VELUM_DNS_SERVICE_KEY, build_planned_routes,
-    networksetup_proxy_matches_endpoint, render_scutil_publish_script,
-    render_scutil_unpublish_script,
+    networksetup_proxy_matches_endpoint, parse_macos_active_network_services,
+    render_scutil_proxy_publish_script, render_scutil_proxy_unpublish_script,
+    render_scutil_publish_script, render_scutil_unpublish_script,
 };
 use crate::{HelperCli, parse_cdhash_hex};
 
@@ -707,6 +708,52 @@ fn route_and_scutil_generators_cover_ipv4_ipv6_and_override_primary() {
     assert!(unpub.contains(&format!("remove {VELUM_DNS_SERVICE_KEY}/DNS")));
     assert!(unpub.contains(&format!("remove {VELUM_DNS_SERVICE_KEY}/IPv4")));
     assert!(unpub.contains(&format!("remove {VELUM_DNS_SERVICE_KEY}/IPv6")));
+    assert!(unpub.contains(&format!("remove {VELUM_DNS_SERVICE_KEY}/Proxies")));
+
+    let proxy_spec = SystemProxySpec {
+        bind_host: "127.0.0.1".to_owned(),
+        http_port: Some(23333),
+        socks_port: Some(1080),
+        skip_hosts: vec![
+            "127.0.0.0/8".to_owned(),
+            "*.local".to_owned(),
+            "<local>".to_owned(),
+        ],
+    };
+    let proxy_pub = render_scutil_proxy_publish_script(&proxy_spec);
+    assert!(proxy_pub.contains("d.add HTTPEnable # 1"));
+    assert!(proxy_pub.contains("d.add HTTPPort # 23333"));
+    assert!(proxy_pub.contains("d.add SOCKSEnable # 1"));
+    assert!(proxy_pub.contains("d.add SOCKSPort # 1080"));
+    assert!(proxy_pub.contains("d.add ExceptionsList * 127.0.0.0/8 *.local <local>"));
+    assert!(proxy_pub.contains("d.add ExcludeSimpleHostnames # 1"));
+    assert!(proxy_pub.contains(&format!("set {VELUM_DNS_SERVICE_KEY}/Proxies")));
+
+    let proxy_unpub = render_scutil_proxy_unpublish_script();
+    assert!(proxy_unpub.contains(&format!("remove {VELUM_DNS_SERVICE_KEY}/Proxies")));
+
+    let service_order = "\
+An asterisk (*) denotes that a network service is disabled.
+(1) Wi-Fi
+(Hardware Port: Wi-Fi, Device: en0)
+
+(2) USB 10/100/1000 LAN
+(Hardware Port: USB 10/100/1000 LAN, Device: en16)
+
+(*) Disabled Ethernet
+(Hardware Port: Ethernet, Device: en9)
+
+(10) Surge
+(Hardware Port: com.nssurge.surge-mac, Device: )
+";
+    assert_eq!(
+        parse_macos_active_network_services(service_order, Some("en0")),
+        vec!["Wi-Fi".to_owned()]
+    );
+    assert_eq!(
+        parse_macos_active_network_services(service_order, None),
+        vec!["Wi-Fi".to_owned(), "USB 10/100/1000 LAN".to_owned()]
+    );
 
     let bad_proxy = SystemProxySpec {
         bind_host: "127.0.0.1".to_owned(),
