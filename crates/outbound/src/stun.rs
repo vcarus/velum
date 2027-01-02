@@ -245,17 +245,22 @@ pub fn parse_stun_binding_response(
 }
 
 fn tx_id_eq(lhs: &[u8], rhs: &[u8; 12]) -> bool {
-    if lhs.len() != 12 {
+    let &[a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11] = lhs else {
         return false;
-    }
-    let mut i = 0usize;
-    while i < 12 {
-        if lhs[i] != rhs[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    };
+    ((a0 ^ rhs[0])
+        | (a1 ^ rhs[1])
+        | (a2 ^ rhs[2])
+        | (a3 ^ rhs[3])
+        | (a4 ^ rhs[4])
+        | (a5 ^ rhs[5])
+        | (a6 ^ rhs[6])
+        | (a7 ^ rhs[7])
+        | (a8 ^ rhs[8])
+        | (a9 ^ rhs[9])
+        | (a10 ^ rhs[10])
+        | (a11 ^ rhs[11]))
+        == 0
 }
 
 fn parse_plain_socket_addr(val: &[u8]) -> Result<SocketAddr, StunParseError> {
@@ -276,8 +281,10 @@ fn parse_plain_socket_addr(val: &[u8]) -> Result<SocketAddr, StunParseError> {
             if val.len() != 20 {
                 return Err(StunParseError::MalformedAttribute);
             }
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&val[4..20]);
+            let octets = [
+                val[4], val[5], val[6], val[7], val[8], val[9], val[10], val[11], val[12], val[13],
+                val[14], val[15], val[16], val[17], val[18], val[19],
+            ];
             Ok(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
         }
         _ => Err(StunParseError::MalformedAttribute),
@@ -308,16 +315,24 @@ fn parse_xor_socket_addr(val: &[u8], tx_id: &[u8; 12]) -> Result<SocketAddr, Stu
             if val.len() != 20 {
                 return Err(StunParseError::MalformedAttribute);
             }
-            let mut octets = [0u8; 16];
-            octets[0] = val[4] ^ cookie[0];
-            octets[1] = val[5] ^ cookie[1];
-            octets[2] = val[6] ^ cookie[2];
-            octets[3] = val[7] ^ cookie[3];
-            let mut idx = 0usize;
-            while idx < 12 {
-                octets[4 + idx] = val[8 + idx] ^ tx_id[idx];
-                idx += 1;
-            }
+            let octets = [
+                val[4] ^ cookie[0],
+                val[5] ^ cookie[1],
+                val[6] ^ cookie[2],
+                val[7] ^ cookie[3],
+                val[8] ^ tx_id[0],
+                val[9] ^ tx_id[1],
+                val[10] ^ tx_id[2],
+                val[11] ^ tx_id[3],
+                val[12] ^ tx_id[4],
+                val[13] ^ tx_id[5],
+                val[14] ^ tx_id[6],
+                val[15] ^ tx_id[7],
+                val[16] ^ tx_id[8],
+                val[17] ^ tx_id[9],
+                val[18] ^ tx_id[10],
+                val[19] ^ tx_id[11],
+            ];
             Ok(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
         }
         _ => Err(StunParseError::MalformedAttribute),
@@ -550,8 +565,11 @@ mod kani_proofs {
 
     // Proves parser totality over arbitrary 0..=40-byte packets and exact IPv4 XOR-MAPPED-ADDRESS
     // round-trip decoding over all symbolic IPv4 addresses, ports, and transaction IDs (V009).
+    // Because the 20-byte STUN header leaves at most 20 attribute payload bytes and each TLV
+    // advances `offset` by at least 4 bytes, the TLV loop executes at most 5 iterations (`unwind(6)`
+    // passes CBMC's unwinding-completeness assertion with zero loop-truncation).
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(6)]
     fn proof_stun_parse_response_totality_and_xor_roundtrip() {
         let raw: [u8; 40] = kani::any();
         let len: usize = kani::any();
@@ -564,35 +582,43 @@ mod kani_proofs {
         let tx_rt: [u8; 12] = kani::any();
         let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
         let port_be = port.to_be_bytes();
-
-        let mut pkt = [0u8; 32];
         let ty = STUN_BINDING_SUCCESS_RESPONSE.to_be_bytes();
-        pkt[0] = ty[0];
-        pkt[1] = ty[1];
-        pkt[2] = 0x00;
-        pkt[3] = 12; // 4-byte TLV header + 8-byte IPv4 XOR-MAPPED-ADDRESS value.
-        pkt[4] = cookie[0];
-        pkt[5] = cookie[1];
-        pkt[6] = cookie[2];
-        pkt[7] = cookie[3];
-        let mut i = 0usize;
-        while i < 12 {
-            pkt[8 + i] = tx_rt[i];
-            i += 1;
-        }
         let attr_ty = ATTR_XOR_MAPPED_ADDRESS.to_be_bytes();
-        pkt[20] = attr_ty[0];
-        pkt[21] = attr_ty[1];
-        pkt[22] = 0x00;
-        pkt[23] = 8;
-        pkt[24] = 0x00;
-        pkt[25] = FAMILY_IPV4;
-        pkt[26] = port_be[0] ^ cookie[0];
-        pkt[27] = port_be[1] ^ cookie[1];
-        pkt[28] = ip_octets[0] ^ cookie[0];
-        pkt[29] = ip_octets[1] ^ cookie[1];
-        pkt[30] = ip_octets[2] ^ cookie[2];
-        pkt[31] = ip_octets[3] ^ cookie[3];
+
+        let pkt: [u8; 32] = [
+            ty[0],
+            ty[1],
+            0x00,
+            12, // 4-byte TLV header + 8-byte IPv4 XOR-MAPPED-ADDRESS value.
+            cookie[0],
+            cookie[1],
+            cookie[2],
+            cookie[3],
+            tx_rt[0],
+            tx_rt[1],
+            tx_rt[2],
+            tx_rt[3],
+            tx_rt[4],
+            tx_rt[5],
+            tx_rt[6],
+            tx_rt[7],
+            tx_rt[8],
+            tx_rt[9],
+            tx_rt[10],
+            tx_rt[11],
+            attr_ty[0],
+            attr_ty[1],
+            0x00,
+            8,
+            0x00,
+            FAMILY_IPV4,
+            port_be[0] ^ cookie[0],
+            port_be[1] ^ cookie[1],
+            ip_octets[0] ^ cookie[0],
+            ip_octets[1] ^ cookie[1],
+            ip_octets[2] ^ cookie[2],
+            ip_octets[3] ^ cookie[3],
+        ];
 
         let parsed = parse_stun_binding_response(&pkt, &tx_rt);
         assert!(parsed.is_ok());
