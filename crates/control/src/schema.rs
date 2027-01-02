@@ -1105,13 +1105,25 @@ pub struct ConfigDiffReport {
     pub overlays: Vec<ConfigDiffOverlayItem>,
 }
 
-/// Single Fake-IP pool mapping returned by [`ControlRequest::QueryFakeIp`].
+/// Single DNS cache, Fake-IP pool, or static `[Host]` entry returned by [`ControlRequest::QueryFakeIp`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FakeIpEntry {
-    /// Allocated Fake-IPv4 address (`198.18.x.y`).
+    /// Resolved IP list, allocated Fake-IPv4 (`198.18.x.y`), or `[Host]` target description.
     pub ip: String,
-    /// Normalized domain name mapped to `ip`.
+    /// Normalized domain name or `[Host]` pattern mapped to `ip`.
     pub domain: String,
+    /// Entry category (`"Real-IP Cache"`, `"Fake-IP"`, or `"Static [Host]"`).
+    #[serde(default)]
+    pub kind: String,
+    /// DNS record type label (`"A"`, `"AAAA"`, or `"HOST"`).
+    #[serde(default)]
+    pub record_type: String,
+    /// Human-readable resolver source (`"Encrypted DNS (Direct)"`, `"Remote Rule DNS"`, etc.).
+    #[serde(default)]
+    pub source: String,
+    /// Remaining positive TTL in seconds for upstream cache entries (`None` for pool/static rows).
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
 }
 
 /// Phase-timed diagnostic HTTP probe report returned by [`ControlRequest::HttpProbe`].

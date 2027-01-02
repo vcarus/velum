@@ -192,13 +192,53 @@ impl UpstreamDnsCache {
         );
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self) -> usize {
+        let count = self.entries.len();
         self.entries.clear();
+        count
     }
 
     fn prune_expired(&mut self, now: Instant) {
         self.entries.retain(|_, entry| entry.expires_at > now);
     }
+
+    fn snapshot(&mut self, now: Instant) -> Vec<CachedUpstreamRecord> {
+        self.prune_expired(now);
+        let mut items: Vec<(u64, CachedUpstreamRecord)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| {
+                let ttl_secs = v.expires_at.saturating_duration_since(now).as_secs();
+                (
+                    v.last_used_seq,
+                    CachedUpstreamRecord {
+                        tier: k.tier,
+                        domain: k.domain.clone(),
+                        qtype: k.qtype,
+                        ips: v.ips.clone(),
+                        ttl_secs,
+                    },
+                )
+            })
+            .collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.0));
+        items.into_iter().map(|(_, rec)| rec).collect()
+    }
+}
+
+/// Snapshot of a live upstream DNS TTL cache entry for Dashboard inspection (V011).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedUpstreamRecord {
+    /// Resolver tier (`DirectTier1` vs `RuleTier2`).
+    pub tier: DnsTier,
+    /// Normalized domain name.
+    pub domain: String,
+    /// DNS record type (`A` or `AAAA`).
+    pub qtype: RecordType,
+    /// Cached resolved IP addresses.
+    pub ips: Vec<IpAddr>,
+    /// Remaining positive TTL in whole seconds.
+    pub ttl_secs: u64,
 }
 
 /// DNS meta-QTYPE codes intercepted locally to prevent Fake-IP or suppression bypasses.
@@ -461,14 +501,23 @@ impl DnsEngine {
     }
 
     /// Clears ephemeral DNS state (all Fake-IP pool mappings and cached upstream IP responses),
-    /// returning the number of cleared Fake-IP pool entries.
+    /// returning the total number of cleared Fake-IP and upstream TTL cache entries.
     pub fn flush_ephemeral_state(&self) -> usize {
         let pool_cleared = self.pool.clear();
-        self.upstream_cache
+        let cache_cleared = self
+            .upstream_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        pool_cleared
+        pool_cleared.saturating_add(cache_cleared)
+    }
+
+    /// Returns a most-recently-used snapshot of unexpired upstream DNS cache records (V011).
+    pub fn snapshot_upstream_cache(&self) -> Vec<CachedUpstreamRecord> {
+        self.upstream_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot(Instant::now())
     }
 
     /// Notifies every configured upstream DNS transport (Tier-1, Tier-2, and per-`[Host]` custom

@@ -3434,18 +3434,107 @@ impl DaemonControlHandler {
 
     fn handle_query_fake_ip(&self, query: Option<&str>, limit: usize) -> ControlResponse {
         let cap = if limit == 0 { 100 } else { limit.min(1000) };
-        let entries = self
-            .state
-            .dns_resolver
-            .load()
-            .pool()
-            .search_entries(query, cap)
-            .into_iter()
-            .map(|(ip, domain)| FakeIpEntry {
-                ip: ip.to_string(),
-                domain,
-            })
-            .collect();
+        let q_lower = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let matches_query = |domain: &str, ip: &str, source: &str| -> bool {
+            let Some(ref needle) = q_lower else {
+                return true;
+            };
+            domain.to_ascii_lowercase().contains(needle)
+                || ip.to_ascii_lowercase().contains(needle)
+                || source.to_ascii_lowercase().contains(needle)
+        };
+
+        let resolver = self.state.dns_resolver.load();
+        let mut entries = Vec::new();
+
+        for cached in resolver.snapshot_upstream_cache() {
+            if entries.len() >= cap {
+                break;
+            }
+            let ip_joined = cached
+                .ips
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let source = match cached.tier {
+                DnsTier::DirectTier1 => "Encrypted DNS (Direct)",
+                DnsTier::RuleTier2 => "Remote Rule DNS",
+            };
+            let record_type = match cached.qtype {
+                velum_dns_fakeip::RecordType::A => "A",
+                velum_dns_fakeip::RecordType::Aaaa => "AAAA",
+                _ => "DNS",
+            };
+            if matches_query(&cached.domain, &ip_joined, source) {
+                entries.push(FakeIpEntry {
+                    ip: ip_joined,
+                    domain: cached.domain,
+                    kind: "Real-IP Cache".to_owned(),
+                    record_type: record_type.to_owned(),
+                    source: source.to_owned(),
+                    ttl_secs: Some(cached.ttl_secs),
+                });
+            }
+        }
+
+        if entries.len() < cap {
+            let remaining = cap - entries.len();
+            for (ip, domain) in resolver.pool().search_entries(query, remaining) {
+                let ip_str = ip.to_string();
+                entries.push(FakeIpEntry {
+                    ip: ip_str,
+                    domain,
+                    kind: "Fake-IP".to_owned(),
+                    record_type: "A".to_owned(),
+                    source: "Fake-IP Pool".to_owned(),
+                    ttl_secs: None,
+                });
+                if entries.len() >= cap {
+                    break;
+                }
+            }
+        }
+
+        if entries.len() < cap {
+            let hosts = self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .profile
+                .hosts
+                .clone();
+            for host_entry in hosts {
+                if entries.len() >= cap {
+                    break;
+                }
+                let target_desc = match host_entry.value {
+                    velum_config_surge::HostValue::Ips(ips) => ips
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    velum_config_surge::HostValue::DnsServer(srv) => format!("server:{srv}"),
+                    velum_config_surge::HostValue::System => "server:system".to_owned(),
+                    velum_config_surge::HostValue::Alias(alias) => alias,
+                };
+                if matches_query(&host_entry.host, &target_desc, "Local [Host]") {
+                    entries.push(FakeIpEntry {
+                        ip: target_desc,
+                        domain: host_entry.host,
+                        kind: "Static [Host]".to_owned(),
+                        record_type: "HOST".to_owned(),
+                        source: "Local [Host]".to_owned(),
+                        ttl_secs: None,
+                    });
+                }
+            }
+        }
+
         ControlResponse::FakeIpEntries { entries }
     }
 

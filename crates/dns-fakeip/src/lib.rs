@@ -20,8 +20,8 @@ pub use doq::{
     PlainDnsUpstream, TcpSocketBinder, UdpSocketBinder, default_doq_tls_config,
 };
 pub use engine::{
-    DnsEngine, DnsEngineConfig, HostRuleTarget, MAX_CONCURRENT_DNS_SERVE, PreMatchRejectFn,
-    is_canary_domain, serve_tcp_listener, serve_udp_socket,
+    CachedUpstreamRecord, DnsEngine, DnsEngineConfig, HostRuleTarget, MAX_CONCURRENT_DNS_SERVE,
+    PreMatchRejectFn, is_canary_domain, serve_tcp_listener, serve_udp_socket,
 };
 pub use pool::{
     DEFAULT_FAKE_IP_CAPACITY, FAKE_IP_SLOT_MAX, FAKE_IP_SLOT_MIN, FAKE_IP_TTL, FakeIpPair,
