@@ -1765,6 +1765,15 @@ fn dynamic_coprocessor_and_vm_bridge_validators_reject_bridge0_and_injection() {
 
 #[test]
 fn current_process_memory_stats_reports_nonzero_rss_and_macos_phys_footprint() {
+    assert_eq!(
+        crate::process::parse_proc_status_vm_rss_bytes("Name:\tvelumd\nVmRSS:\t   21840 kB\n"),
+        Some(21_840 * 1024)
+    );
+    assert_eq!(
+        crate::process::parse_proc_status_vm_rss_bytes("Name:\tvelumd\n"),
+        None
+    );
+
     let stats = crate::current_process_memory_stats();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {

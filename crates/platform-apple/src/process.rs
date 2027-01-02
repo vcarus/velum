@@ -42,13 +42,26 @@ pub struct ProcessInfo {
 }
 
 /// Calling process memory footprint snapshot (`ri_phys_footprint` and `ri_resident_size` on macOS
-/// via `proc_pid_rusage(RUSAGE_INFO_V2)`; `/proc/self/statm` resident pages on Linux, V009).
+/// via `proc_pid_rusage(RUSAGE_INFO_V2)`; `/proc/self/status` `VmRSS` on Linux, V009).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProcessMemoryStats {
     /// Kernel physical memory footprint in bytes (`ri_phys_footprint` on Darwin; `None` on Linux).
     pub phys_footprint_bytes: Option<u64>,
     /// Resident set size (RSS) in bytes (`ri_resident_size` on Darwin; VmRSS on Linux).
     pub resident_size_bytes: Option<u64>,
+}
+
+/// Parses Linux `/proc/self/status` `VmRSS: <KiB> kB` into bytes without page-size syscalls
+/// (`V009`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_status_vm_rss_bytes(status_text: &str) -> Option<u64> {
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kib.checked_mul(1024);
+        }
+    }
+    None
 }
 
 /// Queries the calling process's physical memory footprint and resident set size (`V009`).
@@ -66,13 +79,9 @@ pub fn current_process_memory_stats() -> ProcessMemoryStats {
     }
     #[cfg(target_os = "linux")]
     {
-        let rss = std::fs::read_to_string("/proc/self/statm")
+        let rss = std::fs::read_to_string("/proc/self/status")
             .ok()
-            .and_then(|text| {
-                let resident_pages: u64 = text.split_whitespace().nth(1)?.parse().ok()?;
-                let page_bytes = u64::try_from(rustix::param::page_size()).ok()?;
-                resident_pages.checked_mul(page_bytes)
-            });
+            .and_then(|text| parse_proc_status_vm_rss_bytes(&text));
         ProcessMemoryStats {
             phys_footprint_bytes: None,
             resident_size_bytes: rss,
