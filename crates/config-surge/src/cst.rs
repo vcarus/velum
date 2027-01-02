@@ -386,18 +386,43 @@ impl ProfileDocument {
     /// Embedded CR/LF characters are sanitized to spaces so a single CST line cannot inject extra
     /// profile lines on serialization.
     pub fn insert_rule_line(&mut self, index: usize, rule_line: &str) {
-        let clean = sanitize_single_line(rule_line);
+        self.insert_rule_lines(index, &[rule_line]);
+    }
+
+    /// Inserts `rule_lines` in order at 0-based rule index `index` in `[Rule]` using a single slot
+    /// scan and slice splice (`O(N + K)` instead of `O(K * N)`).
+    pub fn insert_rule_lines<S: AsRef<str>>(&mut self, index: usize, rule_lines: &[S]) {
+        if rule_lines.is_empty() {
+            return;
+        }
+        let ending = self.default_ending.clone();
+        let new_lines: Vec<RawLine> = rule_lines
+            .iter()
+            .map(|r| RawLine::new(sanitize_single_line(r.as_ref()), ending.clone()))
+            .collect();
+
         let slots = self.rule_slots();
         if let Some(&(sec_idx, line_idx)) = slots.get(index) {
-            let ending = self.default_ending.clone();
             self.sections[sec_idx]
                 .lines
-                .insert(line_idx, RawLine::new(clean, ending));
+                .splice(line_idx..line_idx, new_lines);
             return;
         }
 
         let sec_idx = self.ensure_section("Rule", false);
-        self.append_line_to_section(sec_idx, clean);
+        let section = &mut self.sections[sec_idx];
+        let mut insert_at = section.lines.len();
+        while insert_at > 0 && section.lines[insert_at - 1].text.trim().is_empty() {
+            insert_at -= 1;
+        }
+        if insert_at > 0 {
+            if section.lines[insert_at - 1].ending.is_empty() {
+                section.lines[insert_at - 1].ending = ending;
+            }
+        } else if section.header.ending.is_empty() {
+            section.header.ending = ending;
+        }
+        section.lines.splice(insert_at..insert_at, new_lines);
     }
 
     /// Updates the rule line at 0-based rule index `index` in `[Rule]`, preserving any existing

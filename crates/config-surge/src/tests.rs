@@ -2025,7 +2025,7 @@ foo = type=http-response,pattern=^https://example.com
     assert!(!rendered.contains("URL-REGEX"));
     assert!(!rendered.contains("SCRIPT"));
     assert!(rendered.contains("Auto = smart, LiveSS, interval=600, tolerance=50"));
-    assert!(rendered.contains("Fallback = smart, DIRECT, interval=300"));
+    assert!(rendered.contains("Fallback = smart, REJECT, interval=300"));
     assert!(rendered.contains("FINAL,DIRECT,dns-failed"));
     assert!(rendered.contains("#!velum-disabled DOMAIN,disabled-keep.example.com,Main"));
 
@@ -2141,4 +2141,119 @@ DOMAIN,dead.example.com,DeadSnell
     assert_eq!(report.sanitize.pruned_group_members, 1);
     assert_eq!(report.sanitize.removed_rules, 2);
     assert!(report.warnings.is_empty());
+}
+
+#[test]
+fn sgmodule_suppresses_surge_only_general_keys_without_warnings() {
+    let base_conf = "\
+[General]
+ipv6 = false
+
+[Proxy]
+DIRECT = direct
+
+[Rule]
+FINAL,DIRECT
+";
+    let third_party_module = "\
+#!name=Third Party Tweaks
+#!desc=Sets Surge-only General toggles
+
+[General]
+compatibility-mode = 1
+wifi-assist = true
+udp-priority = true
+show-error-page-for-reject = true
+include-apns = true
+dns-follow-outbound-mode = true
+read-etc-hosts = true
+";
+
+    let doc = ProfileDocument::parse(base_conf).expect("parse base");
+    let empty_args = BTreeMap::new();
+    let inputs = vec![crate::SgModuleInput {
+        id: "third-party-tweaks",
+        content: third_party_module,
+        arguments: &empty_args,
+    }];
+
+    let (profile, reports) = doc
+        .compile_with_modules(&inputs)
+        .expect("compile_with_modules");
+    assert!(
+        profile.warnings.is_empty(),
+        "Surge-only [General] keys in .sgmodule must not emit profile warnings: {:?}",
+        profile.warnings
+    );
+    assert!(profile.general.read_etc_hosts);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].general_keys_applied, 1);
+    assert_eq!(reports[0].notes.len(), 6);
+}
+
+#[test]
+fn expand_includes_restores_enclosing_section_after_child_switches_section() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("velum-include-sec-{unique}"));
+    std::fs::create_dir_all(&root).expect("mkdir");
+
+    let child_text = "\
+[Host]
+child.example.com = 192.0.2.55
+";
+    std::fs::write(root.join("child.dconf"), child_text).expect("write child");
+
+    let master_text = "\
+[General]
+ipv6 = false
+
+[Proxy]
+DIRECT = direct
+
+[Rule]
+DOMAIN,before-include.example.com,DIRECT
+#!include child.dconf
+DOMAIN,after-include.example.com,DIRECT
+FINAL,DIRECT
+";
+    let expanded = crate::expand_surge_includes(master_text, &root).expect("expand includes");
+    let doc = ProfileDocument::parse(&expanded).expect("parse expanded");
+    let profile = doc.compile().expect("compile expanded");
+
+    assert!(
+        profile.hosts.iter().any(|h| h.host == "child.example.com"),
+        "child [Host] entry must be preserved"
+    );
+    assert_eq!(
+        profile.rules.len(),
+        3,
+        "rules before and after #!include must remain in [Rule]: {:?}",
+        profile.rules
+    );
+    assert!(matches!(
+        &profile.rules[0].expr,
+        RuleExpr::Leaf {
+            kind: RuleKind::Domain,
+            pattern: Some(v),
+            ..
+        } if v == "before-include.example.com"
+    ));
+    assert!(matches!(
+        &profile.rules[1].expr,
+        RuleExpr::Leaf {
+            kind: RuleKind::Domain,
+            pattern: Some(v),
+            ..
+        } if v == "after-include.example.com"
+    ));
+    assert!(matches!(
+        &profile.rules[2].expr,
+        RuleExpr::Leaf {
+            kind: RuleKind::Final,
+            ..
+        }
+    ));
 }

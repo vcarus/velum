@@ -371,6 +371,12 @@ fn geoip_matches(expected_upper: &str, ip: IpAddr, geo_asn: &dyn GeoAsnLookup) -
     if expected_upper == "LAN" && is_lan_ip(ip) {
         return true;
     }
+    let expected = expected_upper.as_bytes();
+    if expected.len() == 2 {
+        return geo_asn.lookup_country_code(ip).is_some_and(|code| {
+            code[0].eq_ignore_ascii_case(&expected[0]) && code[1].eq_ignore_ascii_case(&expected[1])
+        });
+    }
     geo_asn
         .lookup_country(ip)
         .is_some_and(|code| code.eq_ignore_ascii_case(expected_upper))
