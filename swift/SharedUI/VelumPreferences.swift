@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftUI
 #if os(macOS)
 import AppKit
 #endif
@@ -17,6 +18,15 @@ public enum VelumThemeMode: String, CaseIterable, Identifiable, Sendable {
         case .auto: return "System (Auto)"
         case .light: return "Light"
         case .dark: return "Dark"
+        }
+    }
+
+    /// SwiftUI `ColorScheme` matching this theme (`nil` follows macOS/iOS system appearance).
+    public var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .auto: return nil
+        case .light: return .light
+        case .dark: return .dark
         }
     }
 }
@@ -233,6 +243,13 @@ public final class VelumPreferences {
         proxyWarnRttMs = Self.defaultProxyWarnRttMs
     }
 
+    /// SwiftUI `ColorScheme` override for content windows (`main`, `dashboard`, `settings`) so
+    /// `NSHostingController` windows update immediately and open without a Light-to-Dark flash
+    /// (`V011`).
+    public var preferredColorScheme: ColorScheme? {
+        themeMode.preferredColorScheme
+    }
+
     /// Applies the persisted light, dark, or system theme strictly to standard app content windows
     /// while leaving `NSApp.appearance = nil` so macOS status bar items and system-themed `NSMenu`
     /// popups never inherit a mismatched Light appearance over a Dark system menu backdrop (`V011`).
@@ -259,12 +276,14 @@ public final class VelumPreferences {
     }
 
     public func applyToWindow(_ window: NSWindow) {
-        window.appearance = resolvedWindowAppearance()
+        let appearance = resolvedWindowAppearance()
+        window.appearance = appearance
+        window.contentView?.appearance = appearance
     }
 
     private static func isStandardContentWindow(_ window: NSWindow) -> Bool {
         if let id = window.identifier?.rawValue,
-           id == "main" || id == "dashboard" || id == "settings"
+           id == "main" || id.hasPrefix("main-") || id == "dashboard" || id == "settings"
         {
             return true
         }

@@ -240,7 +240,7 @@ final class VelumAppRuntime {
             return
         }
         let hosting = NSHostingController(
-            rootView: VelumDashboardView(store: store, navigation: navigation)
+            rootView: MainWindowRootView(runtime: self, preferences: preferences)
         )
         let window = NSWindow(contentViewController: hosting)
         window.title = "Velum"
@@ -302,7 +302,11 @@ final class VelumAppRuntime {
         }
 
         let hosting = NSHostingController(
-            rootView: StandaloneDashboardRootView(store: store, navigation: navigation)
+            rootView: StandaloneDashboardRootView(
+                store: store,
+                navigation: navigation,
+                preferences: preferences
+            )
         )
         let window = NSWindow(contentViewController: hosting)
         window.title = "Velum Dashboard"
@@ -364,10 +368,10 @@ final class VelumAppRuntime {
             return
         }
         let hosting = NSHostingController(
-            rootView: SettingsDashboardView(
+            rootView: SettingsRootView(
                 store: store,
                 navigation: navigation,
-                usesExternalToolbarTabs: true
+                preferences: preferences
             )
         )
         let window = NSWindow(contentViewController: hosting)
@@ -441,13 +445,16 @@ final class VelumAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 /// Standalone root wrapper for the `Velum Dashboard` (`Cmd+D`) window hosting live request
-/// inspection and in-window `RuleEditorSheet` presentation (`V011`).
+/// inspection, window-scoped color scheme syncing, and in-window `RuleEditorSheet` presentation
+/// (`V011`).
 private struct StandaloneDashboardRootView: View {
     @Bindable var store: VelumStore
     @Bindable var navigation: VelumNavigationState
+    @Bindable var preferences: VelumPreferences
 
     var body: some View {
         ActivityDashboardView(store: store, navigation: navigation)
+            .preferredColorScheme(preferences.preferredColorScheme)
             .sheet(item: $navigation.pendingRuleSeed) { seed in
                 RuleEditorSheet(store: store, seed: seed) {
                     navigation.pendingRuleSeed = nil
@@ -463,14 +470,36 @@ private struct StandaloneDashboardRootView: View {
     }
 }
 
+/// Standalone root wrapper for `Velum Settings` (`Cmd+,`) binding `@Observable`
+/// `VelumPreferences.preferredColorScheme` directly onto the `NSHostingController` root so live
+/// theme toggles update Settings immediately without touching `NSApp.appearance` (`V011`).
+private struct SettingsRootView: View {
+    @Bindable var store: VelumStore
+    @Bindable var navigation: VelumNavigationState
+    @Bindable var preferences: VelumPreferences
+
+    var body: some View {
+        SettingsDashboardView(
+            store: store,
+            navigation: navigation,
+            usesExternalToolbarTabs: true
+        )
+        .preferredColorScheme(preferences.preferredColorScheme)
+    }
+}
+
 /// SwiftUI view wrapper capturing `@Environment(\.openWindow)` so menu bar actions can reopen the
-/// main `Window("Velum", id: "main")` scene reliably even after the user closes it.
+/// main `Window("Velum", id: "main")` scene reliably even after the user closes it. Applying
+/// `.preferredColorScheme` at the root eliminates the initial Light-to-Dark flash before
+/// `onAppear` configures the AppKit window chrome (`V011`).
 private struct MainWindowRootView: View {
     @Environment(\.openWindow) private var openWindow
     let runtime: VelumAppRuntime
+    @Bindable var preferences: VelumPreferences
 
     var body: some View {
         VelumDashboardView(store: runtime.store, navigation: runtime.navigation)
+            .preferredColorScheme(preferences.preferredColorScheme)
             .onAppear {
                 runtime.openMainWindowAction = {
                     openWindow(id: "main")
@@ -490,7 +519,10 @@ struct VelumMacApplication: App {
 
     var body: some Scene {
         Window("Velum", id: "main") {
-            MainWindowRootView(runtime: VelumAppRuntime.shared)
+            MainWindowRootView(
+                runtime: VelumAppRuntime.shared,
+                preferences: VelumAppRuntime.shared.preferences
+            )
         }
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .defaultSize(width: 1140, height: 740)

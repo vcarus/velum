@@ -3176,6 +3176,13 @@ final class V009ObservabilityAndDiagnosticsTests: XCTestCase {
         let prefs = VelumPreferences(defaults: isolatedDefaults)
         XCTAssertTrue(prefs.showOutboundModeInMenuBar)
         XCTAssertTrue(prefs.grayOutWhenInactive)
+        XCTAssertNil(prefs.preferredColorScheme)
+        prefs.themeMode = .dark
+        XCTAssertEqual(prefs.preferredColorScheme, .dark)
+        prefs.themeMode = .light
+        XCTAssertEqual(prefs.preferredColorScheme, .light)
+        prefs.themeMode = .auto
+        XCTAssertNil(prefs.preferredColorScheme)
 
         // Module overlay presentation summarizes [General] keys, unsupported MITM sections, and
         // native raw-TCP HTTP-engine modules truthfully instead of showing "0 rules · 0 hosts".
