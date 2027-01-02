@@ -3425,5 +3425,106 @@ final class V009ObservabilityAndDiagnosticsTests: XCTestCase {
             prefs.effectiveColorScheme == .light || prefs.effectiveColorScheme == .dark
         )
     }
+
+    func testFakeIpEntryDecodingAndDnsTableOrdering() throws {
+        let decoder = JSONDecoder()
+
+        let richJson = """
+        {
+            "ip": "155.102.4.145, 155.102.4.146",
+            "domain": "api.example.com",
+            "kind": "Real-IP Cache",
+            "record_type": "A",
+            "source": "Encrypted DNS (Direct)",
+            "ttl_secs": 120,
+            "server": "quic://223.5.5.5",
+            "resolved_result": "155.102.4.145, 155.102.4.146",
+            "fake_ip": "198.18.0.42"
+        }
+        """
+        let rich = try decoder.decode(FakeIpEntry.self, from: Data(richJson.utf8))
+        XCTAssertEqual(rich.server, "quic://223.5.5.5")
+        XCTAssertEqual(rich.resolvedResult, "155.102.4.145, 155.102.4.146")
+        XCTAssertEqual(rich.fakeIp, "198.18.0.42")
+        XCTAssertEqual(rich.ttlSecs, 120)
+
+        let legacyFakeJson = """
+        {
+            "ip": "198.18.0.99",
+            "domain": "proxy-only.example.org"
+        }
+        """
+        let legacyFake = try decoder.decode(FakeIpEntry.self, from: Data(legacyFakeJson.utf8))
+        XCTAssertEqual(legacyFake.kind, "Fake-IP")
+        XCTAssertEqual(legacyFake.server, "")
+        XCTAssertNil(legacyFake.resolvedResult)
+        XCTAssertEqual(legacyFake.fakeIp, "198.18.0.99")
+
+        let legacyHostJson = """
+        {
+            "ip": "10.0.0.1",
+            "domain": "router.lan",
+            "kind": "Static [Host]",
+            "record_type": "HOST",
+            "source": "[Host]"
+        }
+        """
+        let legacyHost = try decoder.decode(FakeIpEntry.self, from: Data(legacyHostJson.utf8))
+        XCTAssertEqual(legacyHost.server, "")
+        XCTAssertEqual(legacyHost.resolvedResult, "10.0.0.1")
+        XCTAssertNil(legacyHost.fakeIp)
+
+        XCTAssertEqual(
+            ActivityDashboardView.DnsCategory.allCases.map(\.rawValue),
+            ["All Records", "Resolved Cache", "Static [Host]", "Fake-IP Pool"]
+        )
+
+        let secondResolved = FakeIpEntry(
+            ip: "93.184.216.34",
+            domain: "second.example.net",
+            kind: "Real-IP Cache",
+            recordType: "A",
+            source: "Remote Rule DNS",
+            ttlSecs: 60,
+            server: "quic://dns.adguard-dns.com",
+            resolvedResult: "93.184.216.34",
+            fakeIp: nil
+        )
+
+        // Input puts Fake-IP first, Static [Host] second, and two Real-IP Cache entries last.
+        let orderedAll = ActivityDashboardView.filterAndSortDnsEntries(
+            [legacyFake, legacyHost, rich, secondResolved],
+            category: .all,
+            query: ""
+        )
+        XCTAssertEqual(
+            orderedAll.map(\.domain),
+            ["api.example.com", "second.example.net", "router.lan", "proxy-only.example.org"]
+        )
+
+        // Correlated Fake-IP on a Real-IP Cache entry must also appear under Fake-IP Pool, ahead of
+        // pure Fake-IP entries.
+        let fakePoolRows = ActivityDashboardView.filterAndSortDnsEntries(
+            [legacyFake, legacyHost, rich, secondResolved],
+            category: .fakeIpPool,
+            query: ""
+        )
+        XCTAssertEqual(fakePoolRows.map(\.domain), ["api.example.com", "proxy-only.example.org"])
+
+        // Search must match answering server and resolved result IPs.
+        let byServer = ActivityDashboardView.filterAndSortDnsEntries(
+            [legacyFake, legacyHost, rich, secondResolved],
+            category: .all,
+            query: "adguard-dns"
+        )
+        XCTAssertEqual(byServer.map(\.domain), ["second.example.net"])
+
+        let byFakeIp = ActivityDashboardView.filterAndSortDnsEntries(
+            [legacyFake, legacyHost, rich, secondResolved],
+            category: .all,
+            query: "198.18.0.42"
+        )
+        XCTAssertEqual(byFakeIp.map(\.domain), ["api.example.com"])
+    }
     #endif
 }

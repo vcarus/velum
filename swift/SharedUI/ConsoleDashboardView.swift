@@ -733,8 +733,15 @@ public struct ConsoleDashboardView: View {
         #if !os(tvOS)
         .help(
             rankingTab == .clients
-                ? "\(row.name) (\(row.activeFlows) active / \(row.totalFlows) flows) - Click to inspect in Dashboard"
-                : "\(row.name) (\(row.activeFlows) active / \(row.totalFlows) flows)"
+                ? [
+                    row.name,
+                    row.path,
+                    "\(row.activeFlows) active / \(row.totalFlows) flows - Click to inspect in Dashboard",
+                ]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+                : "\(row.name)\n\(row.activeFlows) active / \(row.totalFlows) flows"
         )
         #endif
     }

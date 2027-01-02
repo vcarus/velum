@@ -85,6 +85,12 @@ public struct ProfilesDashboardView: View {
         }
         #if os(macOS)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .accessibilityHidden(true)
+            }
+
             ToolbarItemGroup(placement: .primaryAction) {
                 Menu {
                     Button("New Blank Profile...") {
@@ -275,10 +281,14 @@ public struct ProfilesDashboardView: View {
                 .frame(width: 7, height: 7)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(profile.name)
-                    .font(.system(size: 12.5, weight: isEditingActive ? .semibold : .medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                VelumTruncatingText(
+                    profile.name,
+                    tooltip: "\(profile.name).conf (\(profile.proxyCount) proxies, \(profile.ruleCount) rules)",
+                    truncationMode: .middle,
+                    monospaced: false,
+                    fontSize: 12.5,
+                    fontWeight: isEditingActive ? .semibold : .medium
+                )
                 Text("\(profile.proxyCount) proxies \u{00B7} \(profile.ruleCount) rules")
                     .font(.system(size: 10.5).monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -338,10 +348,14 @@ public struct ProfilesDashboardView: View {
                 .foregroundStyle(item.referencedByActive ? Color.accentColor : Color.secondary)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(item.filename)
-                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular).monospaced())
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                VelumTruncatingText(
+                    item.filename,
+                    tooltip: item.filename,
+                    truncationMode: .middle,
+                    monospaced: true,
+                    fontSize: 12,
+                    fontWeight: isSelected ? .semibold : .regular
+                )
                 HStack(spacing: 5) {
                     Text(VelumFormatters.bytes(item.sizeBytes))
                         .font(.system(size: 10).monospacedDigit())
@@ -417,14 +431,15 @@ public struct ProfilesDashboardView: View {
                 #endif
             }
 
-            Text(resolvedDisplayPath)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                #if !os(tvOS)
-                .help(profileDir.isEmpty ? "/Library/Application Support/Velum" : profileDir)
-                #endif
+            let fullProfileDir = profileDir.isEmpty ? "/Library/Application Support/Velum" : profileDir
+            VelumTruncatingText(
+                resolvedDisplayPath,
+                tooltip: fullProfileDir,
+                truncationMode: .middle,
+                monospaced: true,
+                fontSize: 11,
+                isSecondary: true
+            )
 
             HStack(spacing: 8) {
                 #if os(macOS)
@@ -466,16 +481,23 @@ public struct ProfilesDashboardView: View {
 
     private var rightCodeEditorPane: some View {
         let warnings = store.compiledProfile?.warnings ?? []
+        let editorFullPath: String = {
+            if let dir = store.daemonSettings?.profileDir, !dir.isEmpty {
+                return (dir as NSString).appendingPathComponent(currentFilenameLabel)
+            }
+            return currentFilenameLabel
+        }()
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text(currentFilenameLabel)
-                    .font(.subheadline.monospaced().weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    #if !os(tvOS)
-                    .help(currentFilenameLabel)
-                    #endif
+                VelumTruncatingText(
+                    currentFilenameLabel,
+                    tooltip: editorFullPath,
+                    truncationMode: .middle,
+                    monospaced: true,
+                    fontSize: 13,
+                    fontWeight: .semibold
+                )
                 if isCurrentEditorDirty {
                     CapabilityChip("Unsaved", tint: .orange)
                 }
@@ -1197,6 +1219,17 @@ public struct ModulesAndHostsDashboardView: View {
                 guard let ts = mod.updatedUnixSecs else { return info.listSubtitle }
                 return "\(info.listSubtitle) \u{00B7} \(VelumFormatters.unixSeconds(ts))"
             }()
+            let rowTooltip: String = {
+                var lines = [
+                    "\(mod.name) (\(mod.id))",
+                    info.overlaySummary,
+                ]
+                if let url = mod.urlRedacted, !url.isEmpty {
+                    lines.append("Source: \(url)")
+                }
+                lines.append("Updated: \(VelumFormatters.unixSeconds(mod.updatedUnixSecs))")
+                return lines.joined(separator: "\n")
+            }()
             HStack(spacing: 8) {
                 Toggle(
                     mod.name,
@@ -1213,9 +1246,14 @@ public struct ModulesAndHostsDashboardView: View {
                 .disabled(store.isBusy)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(mod.name)
-                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                        .lineLimit(1)
+                    VelumTruncatingText(
+                        mod.name,
+                        tooltip: rowTooltip,
+                        truncationMode: .tail,
+                        monospaced: false,
+                        fontSize: 12.5,
+                        fontWeight: isSelected ? .semibold : .regular
+                    )
                     Text(subtitleWithTime)
                         .font(.caption2)
                         .foregroundStyle(info.isUnsupportedWarning ? Color.orange : Color.secondary)
@@ -1226,9 +1264,7 @@ public struct ModulesAndHostsDashboardView: View {
             .padding(.vertical, 2)
             .tag(mod.id)
             #if !os(tvOS)
-            .help(
-                "\(mod.name) (\(mod.id))\n\(info.overlaySummary)\nUpdated: \(VelumFormatters.unixSeconds(mod.updatedUnixSecs))"
-            )
+            .help(rowTooltip)
             #endif
         }
         #if os(macOS)
@@ -1304,7 +1340,20 @@ public struct ModulesAndHostsDashboardView: View {
                         detailRow("Effect", value: info.overlaySummary)
                         detailRow("Updated", value: updatedSummary)
                         if let url = mod.urlRedacted, !url.isEmpty {
-                            detailRow("Source", value: url)
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text("Source")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 115, alignment: .leading)
+                                VelumTruncatingText(
+                                    url,
+                                    tooltip: url,
+                                    truncationMode: .middle,
+                                    monospaced: true,
+                                    fontSize: 11.5
+                                )
+                                Spacer(minLength: 0)
+                            }
                         }
                     }
                     .velumPane()
@@ -1378,14 +1427,14 @@ public struct ModulesAndHostsDashboardView: View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 VelumSectionEyebrow("Module Source (.sgmodule)")
-                Text("\(mod.id).sgmodule")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    #if !os(tvOS)
-                    .help("\(mod.id).sgmodule")
-                    #endif
+                VelumTruncatingText(
+                    "\(mod.id).sgmodule",
+                    tooltip: "\(mod.id).sgmodule",
+                    truncationMode: .middle,
+                    monospaced: true,
+                    fontSize: 11.5,
+                    isSecondary: true
+                )
                 if isEdited {
                     CapabilityChip("Edited", tint: .orange)
                 } else if moduleSourceSavedNotice && loadedModuleSourceId == mod.id {
@@ -1404,7 +1453,7 @@ public struct ModulesAndHostsDashboardView: View {
                 Button("Save & Apply") {
                     saveModuleSource(for: mod.id)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.mini)
                 .fixedSize(horizontal: true, vertical: false)
                 .disabled(store.isBusy || isLoadingModuleSource || loadedModuleSourceId != mod.id)
@@ -1479,7 +1528,7 @@ public struct ModulesAndHostsDashboardView: View {
                         _ = await store.setModuleArguments(id: mod.id, arguments: payload)
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.mini)
                 .fixedSize(horizontal: true, vertical: false)
                 .disabled(store.isBusy)
@@ -1601,17 +1650,23 @@ public struct ModulesAndHostsDashboardView: View {
                     VStack(spacing: 0) {
                         ForEach(Array(hosts.enumerated()), id: \.element.id) { idx, entry in
                             HStack(spacing: 12) {
-                                Text(entry.host)
-                                    .font(.system(size: 12.5, weight: .medium).monospaced())
-                                    .frame(minWidth: 200, alignment: .leading)
-                                Text(entry.value.surgeText)
-                                    .font(.system(size: 12.5).monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    #if !os(tvOS)
-                                    .help("\(entry.host) = \(entry.value.surgeText)")
-                                    #endif
+                                VelumTruncatingText(
+                                    entry.host,
+                                    tooltip: "\(entry.host) = \(entry.value.surgeText)",
+                                    truncationMode: .middle,
+                                    monospaced: true,
+                                    fontSize: 12.5,
+                                    fontWeight: .medium
+                                )
+                                .frame(minWidth: 200, maxWidth: 320, alignment: .leading)
+                                VelumTruncatingText(
+                                    entry.value.surgeText,
+                                    tooltip: "\(entry.host) = \(entry.value.surgeText)",
+                                    truncationMode: .middle,
+                                    monospaced: true,
+                                    fontSize: 12.5,
+                                    isSecondary: true
+                                )
                                 Spacer()
                                 Button("Edit") {
                                     editingOriginalHost = entry.host

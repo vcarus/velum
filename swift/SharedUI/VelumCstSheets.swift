@@ -1260,13 +1260,13 @@ public enum VelumTopLevelRuleType: String, CaseIterable, Identifiable, Sendable,
         case .domainSet:
             return "Matches domains loaded from an external domain-list URL or local file."
         case .ipCidr:
-            return "Matches the destination IPv4 CIDR prefix (triggers Tier-2 DNS unless no-resolve is enabled)."
+            return "Matches the destination IPv4 CIDR prefix (triggers Remote Rule DNS unless no-resolve is enabled)."
         case .ipCidr6:
-            return "Matches the destination IPv6 CIDR prefix (triggers Tier-2 DNS unless no-resolve is enabled)."
+            return "Matches the destination IPv6 CIDR prefix (triggers Remote Rule DNS unless no-resolve is enabled)."
         case .geoIp:
-            return "Matches the destination IP's MaxMind GeoIP ISO country code (triggers Tier-2 DNS unless no-resolve is enabled)."
+            return "Matches the destination IP's MaxMind GeoIP ISO country code (triggers Remote Rule DNS unless no-resolve is enabled)."
         case .ipAsn:
-            return "Matches the destination IP's Autonomous System Number (triggers Tier-2 DNS unless no-resolve is enabled)."
+            return "Matches the destination IP's Autonomous System Number (triggers Remote Rule DNS unless no-resolve is enabled)."
         case .processName:
             return "Matches the client process short executable name or full executable path. Choose an app bundle or active client below."
         case .inPort:

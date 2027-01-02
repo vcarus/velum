@@ -79,6 +79,12 @@ public struct DnsLogsDashboardView: View {
         }
         #if os(macOS)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .accessibilityHidden(true)
+            }
+
             ToolbarItemGroup(placement: .primaryAction) {
                 Picker(
                     "Level",
@@ -228,6 +234,7 @@ public struct DnsLogsDashboardView: View {
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
                             .fixedSize(horizontal: true, vertical: false)
+                            .help(path)
                         }
                         #endif
                     }
@@ -367,15 +374,16 @@ public struct DnsLogsDashboardView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-            Text(check.summary)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                #if !os(tvOS)
-                .help(check.summary)
-                #endif
+            VelumTruncatingText(
+                check.summary,
+                tooltip: check.summary,
+                truncationMode: .tail,
+                monospaced: false,
+                fontSize: 11.5,
+                isSecondary: true,
+                maxLines: 2
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             doctorRemediationButtons(for: check)
         }
@@ -412,7 +420,7 @@ public struct DnsLogsDashboardView: View {
                     await store.refreshDoctor()
                 }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .controlSize(.mini)
             .fixedSize(horizontal: true, vertical: false)
             .disabled(isRunningDoctorRemediation)
@@ -424,7 +432,7 @@ public struct DnsLogsDashboardView: View {
                     await store.refreshDoctor()
                 }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .controlSize(.mini)
             .fixedSize(horizontal: true, vertical: false)
             .disabled(store.isBusy)
@@ -443,7 +451,7 @@ public struct DnsLogsDashboardView: View {
                     await store.refreshDoctor()
                 }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .controlSize(.mini)
             .fixedSize(horizontal: true, vertical: false)
             .disabled(store.isBusy)
@@ -529,7 +537,7 @@ public struct DnsLogsDashboardView: View {
                             .font(.caption.monospaced())
                     }
                     HStack {
-                        Text("Tier-1 DoQ")
+                        Text("Encrypted DNS (Direct)")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -544,7 +552,7 @@ public struct DnsLogsDashboardView: View {
                         }
                     }
                     HStack {
-                        Text("Tier-2 Rule DNS")
+                        Text("Remote Rule DNS")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -979,8 +987,8 @@ public struct DnsLogsDashboardView: View {
                 if dnsMode == .custom {
                     dnsFieldRow("Custom DNS (dns-server)", text: $customDnsServer)
                 }
-                dnsFieldRow("Tier-1 DoQ (encrypted-dns-server)", text: $encryptedDns)
-                dnsFieldRow("Tier-2 Rule DNS (rule-dns-server)", text: $ruleDns)
+                dnsFieldRow("Encrypted DNS (Direct) (encrypted-dns-server)", text: $encryptedDns)
+                dnsFieldRow("Remote Rule DNS (rule-dns-server)", text: $ruleDns)
                 dnsFieldRow("Fake-IP Exempt (always-real-ip)", text: $alwaysRealIp)
                 dnsFieldRow("Hijack DNS (hijack-dns)", text: $hijackDns)
                 Toggle("Read /etc/hosts (read-etc-hosts)", isOn: $readEtcHosts)
@@ -1124,7 +1132,7 @@ public struct DnsLogsDashboardView: View {
                         error: nil
                     )
                     probeResultColumn(
-                        title: "Tier-1 DoQ",
+                        title: "Encrypted DNS (Direct)",
                         badgeState: VelumLatencyClassifier.classify(
                             rttMs: probe.tier1RttMs,
                             failed: probe.tier1Error != nil,
@@ -1134,7 +1142,7 @@ public struct DnsLogsDashboardView: View {
                         error: probe.tier1Error
                     )
                     probeResultColumn(
-                        title: "Tier-2 DNS",
+                        title: "Remote Rule DNS",
                         badgeState: VelumLatencyClassifier.classify(
                             rttMs: probe.tier2RttMs,
                             failed: probe.tier2Error != nil,

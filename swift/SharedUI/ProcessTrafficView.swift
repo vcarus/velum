@@ -536,14 +536,14 @@ public struct ProcessTrafficView: View {
                             }
 
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(item.name)
-                                    .font(
-                                        dimension == .hosts
-                                            ? .caption.weight(.medium).monospaced()
-                                            : .subheadline.weight(.medium)
-                                    )
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                                VelumTruncatingText(
+                                    item.name,
+                                    tooltip: item.path.map { "\(item.name)\n\($0)" } ?? item.name,
+                                    truncationMode: .middle,
+                                    monospaced: dimension == .hosts,
+                                    fontSize: dimension == .hosts ? 11.5 : 12.5,
+                                    fontWeight: .medium
+                                )
                                 if scope == .session {
                                     Text("\(item.activeFlows) / \(item.requests) flows")
                                         .font(.caption2.monospacedDigit())
@@ -811,26 +811,23 @@ public struct ProcessTrafficView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(item.name)
-                            .font(
-                                dimension == .hosts
-                                    ? .headline.weight(.semibold).monospaced()
-                                    : .title3.weight(.semibold)
-                            )
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            #if !os(tvOS)
-                            .help(item.name)
-                            #endif
+                        VelumTruncatingText(
+                            item.name,
+                            tooltip: item.name,
+                            truncationMode: .middle,
+                            monospaced: dimension == .hosts,
+                            fontSize: dimension == .hosts ? 13.5 : 15,
+                            fontWeight: .semibold
+                        )
                         if let path = item.path, !path.isEmpty {
-                            Text(path)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                #if !os(tvOS)
-                                .help(path)
-                                #endif
+                            VelumTruncatingText(
+                                path,
+                                tooltip: path,
+                                truncationMode: .middle,
+                                monospaced: true,
+                                fontSize: 11.5,
+                                isSecondary: true
+                            )
                         } else {
                             Text(
                                 String(
@@ -911,7 +908,7 @@ public struct ProcessTrafficView: View {
                             )
                             .lineLimit(1)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                         .fixedSize(horizontal: true, vertical: false)
                     }

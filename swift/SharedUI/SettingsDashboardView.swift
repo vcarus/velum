@@ -614,10 +614,13 @@ public struct SettingsDashboardView: View {
                 if let tg = store.telegramLinks, !tg.links.isEmpty {
                     ForEach(tg.links, id: \.self) { link in
                         HStack(spacing: 8) {
-                            Text(link)
-                                .font(.caption2.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            VelumTruncatingText(
+                                link,
+                                tooltip: link,
+                                truncationMode: .middle,
+                                monospaced: true,
+                                fontSize: 11
+                            )
                             Spacer()
                             Button(copiedLink == link ? "Copied" : "Copy") {
                                 VelumClipboard.copy(link)
@@ -1203,16 +1206,15 @@ public struct SettingsDashboardView: View {
         helpText: String? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.body)
                     .foregroundStyle(.primary)
-                Spacer(minLength: 4)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             TextField("", text: text, prompt: Text(prompt))

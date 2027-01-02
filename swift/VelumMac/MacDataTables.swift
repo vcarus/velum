@@ -46,6 +46,20 @@ public enum MacNativeComponentsRegistrar {
         VelumPlatformBridge.logsTableBuilder = { store, entries in
             AnyView(MacLogsTableView(store: store, entries: entries))
         }
+        VelumPlatformBridge.dnsTableBuilder = { entries, onCreateRule in
+            AnyView(
+                ZStack {
+                    MacDnsTableView(entries: entries, onCreateRule: onCreateRule)
+                    if entries.isEmpty {
+                        ContentUnavailableView(
+                            "No Cached DNS Records",
+                            systemImage: "globe"
+                        )
+                        .allowsHitTesting(false)
+                    }
+                }
+            )
+        }
         VelumPlatformBridge.rawConfEditorBuilder = { store, navigation in
             AnyView(MacConfTextView(store: store, navigation: navigation))
         }
@@ -1650,6 +1664,423 @@ public struct MacLogsTableView: NSViewRepresentable {
             store.logSubsystemFilter = ""
             store.logLevelFilter = nil
             Task { await store.refreshLogs(reset: true) }
+        }
+    }
+}
+
+// MARK: - 4. High-Density DNS Cache & Fake-IP NSTableView (V011)
+
+/// Pure AppKit `NSTableView` backing `Velum Dashboard -> DNS` with answering server and real
+/// resolved results placed strictly ahead of Fake-IP, multi-line hover tooltips, native context
+/// actions, and dirty-checked 3s refresh stability (`V011`).
+public struct MacDnsTableView: NSViewRepresentable {
+    public let entries: [FakeIpEntry]
+    public let onCreateRule: @MainActor (RuleCreationSeed) -> Void
+
+    public init(
+        entries: [FakeIpEntry],
+        onCreateRule: @escaping @MainActor (RuleCreationSeed) -> Void
+    ) {
+        self.entries = entries
+        self.onCreateRule = onCreateRule
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(onCreateRule: onCreateRule)
+    }
+
+    public func makeNSView(context: Context) -> NSScrollView {
+        let tableView = NSTableView()
+        configureDenseTableView(tableView, rowHeight: 23)
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        tableView.dataSource = context.coordinator
+        tableView.delegate = context.coordinator
+
+        let columns: [NSTableColumn] = [
+            makeColumn(id: "domain", title: "Domain", width: 215, minWidth: 140, maxWidth: 440),
+            makeColumn(id: "type", title: "Type", width: 54, minWidth: 46, maxWidth: 72),
+            makeColumn(id: "server", title: "Server", width: 185, minWidth: 120, maxWidth: 340),
+            makeColumn(
+                id: "resolved",
+                title: "Resolved Result",
+                width: 235,
+                minWidth: 150,
+                maxWidth: 520
+            ),
+            makeColumn(id: "fake_ip", title: "Fake-IP", width: 116, minWidth: 96, maxWidth: 150),
+            makeColumn(
+                id: "ttl",
+                title: "TTL",
+                width: 64,
+                minWidth: 50,
+                maxWidth: 90,
+                alignment: .right
+            ),
+        ]
+        for col in columns {
+            tableView.addTableColumn(col)
+        }
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = context.coordinator
+        tableView.menu = menu
+
+        let scrollView = makeBaseScrollView(documentView: tableView)
+        context.coordinator.tableView = tableView
+        context.coordinator.scrollView = scrollView
+        context.coordinator.update(entries: entries)
+        return scrollView
+    }
+
+    public func updateNSView(_ nsView: NSScrollView, context: Context) {
+        context.coordinator.onCreateRule = onCreateRule
+        context.coordinator.update(entries: entries)
+    }
+
+    @MainActor
+    public final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate,
+        NSMenuDelegate
+    {
+        var onCreateRule: @MainActor (RuleCreationSeed) -> Void
+        weak var tableView: NSTableView?
+        weak var scrollView: NSScrollView?
+
+        private var displayedEntries: [FakeIpEntry] = []
+        private var lastAppearanceName: NSAppearance.Name? = nil
+        private var contextEntry: FakeIpEntry?
+
+        private let systemRegular = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        private let monoRegular = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        private let monoSemibold = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .semibold)
+        private let monoDigit = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+
+        init(onCreateRule: @escaping @MainActor (RuleCreationSeed) -> Void) {
+            self.onCreateRule = onCreateRule
+        }
+
+        func update(entries: [FakeIpEntry]) {
+            let currentAppearance = tableView?.effectiveAppearance.bestMatch(
+                from: [.darkAqua, .aqua]
+            )
+            let changed = entries != displayedEntries || currentAppearance != lastAppearanceName
+            guard changed else { return }
+
+            let selectedId: String? = {
+                guard let tableView,
+                      tableView.selectedRow >= 0,
+                      displayedEntries.indices.contains(tableView.selectedRow)
+                else { return nil }
+                return displayedEntries[tableView.selectedRow].id
+            }()
+            let savedOrigin = scrollView?.contentView.bounds.origin
+
+            displayedEntries = entries
+            lastAppearanceName = currentAppearance
+            guard let tableView else { return }
+            tableView.reloadData()
+
+            if let selectedId,
+               let nextIndex = displayedEntries.firstIndex(where: { $0.id == selectedId })
+            {
+                tableView.selectRowIndexes(IndexSet(integer: nextIndex), byExtendingSelection: false)
+            }
+            if let savedOrigin, let clipView = scrollView?.contentView {
+                clipView.scroll(to: savedOrigin)
+                scrollView?.reflectScrolledClipView(clipView)
+            }
+        }
+
+        // MARK: NSTableViewDataSource
+
+        public func numberOfRows(in tableView: NSTableView) -> Int {
+            displayedEntries.count
+        }
+
+        // MARK: NSTableViewDelegate
+
+        public func tableView(
+            _ tableView: NSTableView,
+            viewFor tableColumn: NSTableColumn?,
+            row: Int
+        ) -> NSView? {
+            guard let colId = tableColumn?.identifier, displayedEntries.indices.contains(row) else {
+                return nil
+            }
+            let entry = displayedEntries[row]
+            let tooltip = Self.rowTooltip(for: entry)
+
+            switch colId.rawValue {
+            case "domain":
+                let cell = reusableTextCell(
+                    in: tableView,
+                    id: colId,
+                    font: monoRegular,
+                    lineBreakMode: .byTruncatingMiddle
+                )
+                configureField(
+                    cell,
+                    text: entry.domain,
+                    font: monoRegular,
+                    color: .labelColor,
+                    lineBreakMode: .byTruncatingMiddle,
+                    tooltip: tooltip
+                )
+                return cell
+
+            case "type":
+                let cell = reusableTextCell(in: tableView, id: colId, font: monoSemibold)
+                configureField(
+                    cell,
+                    text: entry.recordType,
+                    font: monoSemibold,
+                    color: Self.recordTypeColor(entry.recordType),
+                    lineBreakMode: .byTruncatingTail,
+                    tooltip: tooltip
+                )
+                return cell
+
+            case "server":
+                let isExplicitServer = !entry.server.isEmpty
+                let display = isExplicitServer
+                    ? entry.server
+                    : (entry.kind == "Fake-IP" ? "Remote Proxy" : entry.source)
+                let color: NSColor = display == "Remote Proxy"
+                    ? .tertiaryLabelColor
+                    : .secondaryLabelColor
+                let font = isExplicitServer ? monoRegular : systemRegular
+                let cell = reusableTextCell(
+                    in: tableView,
+                    id: colId,
+                    font: font,
+                    lineBreakMode: .byTruncatingMiddle
+                )
+                configureField(
+                    cell,
+                    text: display,
+                    font: font,
+                    color: color,
+                    lineBreakMode: .byTruncatingMiddle,
+                    tooltip: tooltip
+                )
+                return cell
+
+            case "resolved":
+                let hasResolved = !(entry.resolvedResult ?? "").isEmpty
+                let display = hasResolved ? (entry.resolvedResult ?? "") : "Resolved on Proxy"
+                let font = hasResolved ? monoRegular : systemRegular
+                let color: NSColor = hasResolved ? .labelColor : .tertiaryLabelColor
+                let cell = reusableTextCell(
+                    in: tableView,
+                    id: colId,
+                    font: font,
+                    lineBreakMode: .byTruncatingTail
+                )
+                configureField(
+                    cell,
+                    text: display,
+                    font: font,
+                    color: color,
+                    lineBreakMode: .byTruncatingTail,
+                    tooltip: tooltip
+                )
+                return cell
+
+            case "fake_ip":
+                let hasFakeIp = !(entry.fakeIp ?? "").isEmpty
+                let display = hasFakeIp ? (entry.fakeIp ?? "") : "--"
+                let color: NSColor = hasFakeIp ? .secondaryLabelColor : .tertiaryLabelColor
+                let cell = reusableTextCell(in: tableView, id: colId, font: monoRegular)
+                configureField(
+                    cell,
+                    text: display,
+                    font: monoRegular,
+                    color: color,
+                    lineBreakMode: .byTruncatingTail,
+                    tooltip: tooltip
+                )
+                return cell
+
+            case "ttl":
+                let cell = reusableTextCell(
+                    in: tableView,
+                    id: colId,
+                    font: monoDigit,
+                    alignment: .right
+                )
+                configureField(
+                    cell,
+                    text: Self.ttlLabel(for: entry),
+                    font: monoDigit,
+                    color: .secondaryLabelColor,
+                    lineBreakMode: .byTruncatingTail,
+                    tooltip: tooltip
+                )
+                return cell
+
+            default:
+                return nil
+            }
+        }
+
+        private func configureField(
+            _ cell: NSTableCellView,
+            text: String,
+            font: NSFont,
+            color: NSColor,
+            lineBreakMode: NSLineBreakMode,
+            tooltip: String
+        ) {
+            if let field = cell.textField {
+                field.stringValue = text
+                field.font = font
+                field.textColor = color
+                field.lineBreakMode = lineBreakMode
+                field.allowsExpansionToolTips = true
+                field.toolTip = tooltip
+            }
+            cell.toolTip = tooltip
+        }
+
+        private static func recordTypeColor(_ recordType: String) -> NSColor {
+            switch recordType.uppercased() {
+            case "A": return .systemBlue
+            case "AAAA": return .systemPurple
+            case "HOST": return .systemTeal
+            default: return .secondaryLabelColor
+            }
+        }
+
+        private static func ttlLabel(for entry: FakeIpEntry) -> String {
+            if let ttl = entry.ttlSecs {
+                return "\(ttl)s"
+            }
+            return entry.kind == "Static [Host]" ? "Static" : "Pool"
+        }
+
+        private static func rowTooltip(for entry: FakeIpEntry) -> String {
+            let serverDisplay = entry.server.isEmpty
+                ? (entry.kind == "Fake-IP" ? "Remote Proxy" : entry.source)
+                : entry.server
+            let serverLine: String = {
+                if !entry.source.isEmpty && entry.source != serverDisplay {
+                    return "Server: \(serverDisplay) (\(entry.source))"
+                }
+                return "Server: \(serverDisplay)"
+            }()
+
+            let resolvedLine: String = {
+                guard let resolved = entry.resolvedResult, !resolved.isEmpty else {
+                    return "Resolved Result: Resolved on Proxy"
+                }
+                let parts = resolved
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if parts.count > 1 {
+                    return "Resolved Result:\n" + parts.map { "  \($0)" }.joined(separator: "\n")
+                }
+                return "Resolved Result: \(resolved)"
+            }()
+
+            let fakeIpDisplay = (entry.fakeIp?.isEmpty == false) ? (entry.fakeIp ?? "--") : "--"
+            return [
+                "Domain: \(entry.domain)",
+                "Type: \(entry.recordType)",
+                serverLine,
+                resolvedLine,
+                "Fake-IP: \(fakeIpDisplay)",
+                "TTL: \(ttlLabel(for: entry))",
+            ].joined(separator: "\n")
+        }
+
+        // MARK: NSMenuDelegate
+
+        public func menuNeedsUpdate(_ menu: NSMenu) {
+            menu.removeAllItems()
+            guard let tableView else { return }
+            let targetRow = tableView.clickedRow >= 0 ? tableView.clickedRow : tableView.selectedRow
+            guard displayedEntries.indices.contains(targetRow) else {
+                contextEntry = nil
+                return
+            }
+            let entry = displayedEntries[targetRow]
+            contextEntry = entry
+
+            let copyDomainItem = NSMenuItem(
+                title: "Copy Domain",
+                action: #selector(copyDomain),
+                keyEquivalent: ""
+            )
+            copyDomainItem.target = self
+            menu.addItem(copyDomainItem)
+
+            let copyResolvedItem = NSMenuItem(
+                title: "Copy Resolved Result",
+                action: #selector(copyResolvedResult),
+                keyEquivalent: ""
+            )
+            copyResolvedItem.target = self
+            copyResolvedItem.isEnabled = !(entry.resolvedResult ?? "").isEmpty
+            menu.addItem(copyResolvedItem)
+
+            let copyFakeIpItem = NSMenuItem(
+                title: "Copy Fake-IP",
+                action: #selector(copyFakeIp),
+                keyEquivalent: ""
+            )
+            copyFakeIpItem.target = self
+            copyFakeIpItem.isEnabled = !(entry.fakeIp ?? "").isEmpty
+            menu.addItem(copyFakeIpItem)
+
+            let copyServerItem = NSMenuItem(
+                title: "Copy DNS Server",
+                action: #selector(copyDnsServer),
+                keyEquivalent: ""
+            )
+            copyServerItem.target = self
+            copyServerItem.isEnabled = !entry.server.isEmpty
+            menu.addItem(copyServerItem)
+
+            menu.addItem(.separator())
+
+            let newRuleItem = NSMenuItem(
+                title: "New Rule...",
+                action: #selector(createRuleForDomain),
+                keyEquivalent: ""
+            )
+            newRuleItem.target = self
+            menu.addItem(newRuleItem)
+        }
+
+        @objc private func copyDomain() {
+            guard let entry = contextEntry else { return }
+            VelumClipboard.copy(entry.domain)
+        }
+
+        @objc private func copyResolvedResult() {
+            guard let resolved = contextEntry?.resolvedResult, !resolved.isEmpty else { return }
+            VelumClipboard.copy(resolved)
+        }
+
+        @objc private func copyFakeIp() {
+            guard let fakeIp = contextEntry?.fakeIp, !fakeIp.isEmpty else { return }
+            VelumClipboard.copy(fakeIp)
+        }
+
+        @objc private func copyDnsServer() {
+            guard let server = contextEntry?.server, !server.isEmpty else { return }
+            VelumClipboard.copy(server)
+        }
+
+        @objc private func createRuleForDomain() {
+            guard let entry = contextEntry else { return }
+            onCreateRule(
+                HostLiteralClassifier.suggestedDomainRuleSeed(
+                    host: entry.domain,
+                    suggestedPolicy: "DIRECT"
+                )
+            )
         }
     }
 }

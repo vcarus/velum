@@ -480,6 +480,8 @@ public enum VelumPlatformBridge {
     public static var rulesTableBuilder:
         ((VelumStore, VelumNavigationState, [CompiledRuleTableRow]) -> AnyView)?
     public static var logsTableBuilder: ((VelumStore, [LogEntry]) -> AnyView)?
+    public static var dnsTableBuilder:
+        (([FakeIpEntry], @escaping @MainActor (RuleCreationSeed) -> Void) -> AnyView)?
     public static var rawConfEditorBuilder: ((VelumStore, VelumNavigationState) -> AnyView)?
     public static var detachedConfEditorBuilder:
         ((Binding<String>, @escaping @MainActor () -> Void) -> AnyView)?
@@ -685,6 +687,164 @@ extension View {
         #endif
     }
 }
+
+/// Cross-platform truncating label backed by an AppKit `NSTextField` on macOS so `NSToolTip`
+/// rects are always registered for long paths, URLs, and single-line identifiers (`V011`).
+public struct VelumTruncatingText: View {
+    public let text: String
+    public let tooltip: String
+    public let truncationMode: Text.TruncationMode
+    public let monospaced: Bool
+    public let fontSize: CGFloat
+    public let fontWeight: Font.Weight
+    public let isSecondary: Bool
+    public let maxLines: Int
+
+    public init(
+        _ text: String,
+        tooltip: String? = nil,
+        truncationMode: Text.TruncationMode = .middle,
+        monospaced: Bool = true,
+        fontSize: CGFloat = 11.5,
+        fontWeight: Font.Weight = .regular,
+        isSecondary: Bool = false,
+        maxLines: Int = 1
+    ) {
+        self.text = text
+        self.tooltip = tooltip ?? text
+        self.truncationMode = truncationMode
+        self.monospaced = monospaced
+        self.fontSize = fontSize
+        self.fontWeight = fontWeight
+        self.isSecondary = isSecondary
+        self.maxLines = max(maxLines, 1)
+    }
+
+    public var body: some View {
+        #if os(macOS)
+        MacTruncatingTextField(
+            text: text,
+            tooltip: tooltip,
+            truncationMode: truncationMode,
+            monospaced: monospaced,
+            fontSize: fontSize,
+            fontWeight: fontWeight,
+            isSecondary: isSecondary,
+            maxLines: maxLines
+        )
+        #else
+        Text(text)
+            .font(
+                monospaced
+                    ? .system(size: fontSize, weight: fontWeight, design: .monospaced)
+                    : .system(size: fontSize, weight: fontWeight)
+            )
+            .foregroundStyle(isSecondary ? .secondary : .primary)
+            .lineLimit(maxLines)
+            .truncationMode(truncationMode)
+        #endif
+    }
+}
+
+#if os(macOS)
+private struct MacTruncatingTextField: NSViewRepresentable {
+    let text: String
+    let tooltip: String
+    let truncationMode: Text.TruncationMode
+    let monospaced: Bool
+    let fontSize: CGFloat
+    let fontWeight: Font.Weight
+    let isSecondary: Bool
+    let maxLines: Int
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.isEditable = false
+        field.isSelectable = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.allowsExpansionToolTips = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.required, for: .vertical)
+        field.setContentHuggingPriority(.required, for: .vertical)
+        applyProperties(to: field)
+        return field
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        applyProperties(to: nsView)
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView: NSTextField,
+        context: Context
+    ) -> CGSize? {
+        let intrinsic = nsView.intrinsicContentSize
+        let finiteWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        if maxLines <= 1 {
+            let width = finiteWidth.map { min($0, intrinsic.width) } ?? intrinsic.width
+            return CGSize(width: max(width, 0), height: max(intrinsic.height, 0))
+        }
+        let targetWidth = finiteWidth ?? max(intrinsic.width, 1)
+        let fitted = nsView.sizeThatFits(
+            NSSize(width: max(targetWidth, 1), height: .greatestFiniteMagnitude)
+        )
+        return CGSize(
+            width: max(min(targetWidth, fitted.width), 0),
+            height: max(fitted.height, 0)
+        )
+    }
+
+    private func applyProperties(to field: NSTextField) {
+        if field.stringValue != text {
+            field.stringValue = text
+        }
+        if field.toolTip != tooltip {
+            field.toolTip = tooltip
+        }
+        let nsWeight = Self.nsFontWeight(for: fontWeight)
+        field.font = monospaced
+            ? NSFont.monospacedSystemFont(ofSize: fontSize, weight: nsWeight)
+            : NSFont.systemFont(ofSize: fontSize, weight: nsWeight)
+        field.textColor = isSecondary ? .secondaryLabelColor : .labelColor
+        field.maximumNumberOfLines = maxLines
+        if maxLines > 1 {
+            field.cell?.wraps = true
+            field.lineBreakMode = .byWordWrapping
+        } else {
+            field.cell?.wraps = false
+            field.lineBreakMode = Self.nsLineBreakMode(for: truncationMode)
+        }
+        field.cell?.truncatesLastVisibleLine = true
+    }
+
+    private static func nsLineBreakMode(for mode: Text.TruncationMode) -> NSLineBreakMode {
+        switch mode {
+        case .head: return .byTruncatingHead
+        case .middle: return .byTruncatingMiddle
+        case .tail: return .byTruncatingTail
+        @unknown default: return .byTruncatingTail
+        }
+    }
+
+    private static func nsFontWeight(for weight: Font.Weight) -> NSFont.Weight {
+        switch weight {
+        case .ultraLight: return .ultraLight
+        case .thin: return .thin
+        case .light: return .light
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semibold: return .semibold
+        case .bold: return .bold
+        case .heavy: return .heavy
+        case .black: return .black
+        default: return .regular
+        }
+    }
+}
+#endif
 
 /// Clean sentence-case `13 pt` semibold card header replacing all-caps eyebrows (`V011`).
 public struct VelumSectionEyebrow: View {

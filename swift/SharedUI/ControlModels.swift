@@ -3199,8 +3199,13 @@ public struct FakeIpEntry: Codable, Sendable, Equatable, Identifiable {
     public var recordType: String
     public var source: String
     public var ttlSecs: UInt64?
+    public var server: String
+    public var resolvedResult: String?
+    public var fakeIp: String?
 
-    public var id: String { "\(kind)|\(source)|\(recordType)|\(domain)|\(ip)" }
+    public var id: String {
+        "\(kind)|\(source)|\(server)|\(recordType)|\(domain)|\(resolvedResult ?? "")|\(fakeIp ?? "")|\(ip)"
+    }
 
     private enum CodingKeys: String, CodingKey {
         case ip
@@ -3209,6 +3214,9 @@ public struct FakeIpEntry: Codable, Sendable, Equatable, Identifiable {
         case recordType = "record_type"
         case source
         case ttlSecs = "ttl_secs"
+        case server
+        case resolvedResult = "resolved_result"
+        case fakeIp = "fake_ip"
     }
 
     public init(
@@ -3217,7 +3225,10 @@ public struct FakeIpEntry: Codable, Sendable, Equatable, Identifiable {
         kind: String = "Fake-IP",
         recordType: String = "A",
         source: String = "Fake-IP Pool",
-        ttlSecs: UInt64? = nil
+        ttlSecs: UInt64? = nil,
+        server: String = "",
+        resolvedResult: String? = nil,
+        fakeIp: String? = nil
     ) {
         self.ip = ip
         self.domain = domain
@@ -3225,6 +3236,9 @@ public struct FakeIpEntry: Codable, Sendable, Equatable, Identifiable {
         self.recordType = recordType
         self.source = source
         self.ttlSecs = ttlSecs
+        self.server = server
+        self.resolvedResult = resolvedResult ?? (kind == "Fake-IP" ? nil : (ip.isEmpty ? nil : ip))
+        self.fakeIp = fakeIp ?? (kind == "Fake-IP" ? (ip.isEmpty ? nil : ip) : nil)
     }
 
     public init(from decoder: Decoder) throws {
@@ -3236,6 +3250,17 @@ public struct FakeIpEntry: Codable, Sendable, Equatable, Identifiable {
         self.source =
             try container.decodeIfPresent(String.self, forKey: .source) ?? "Fake-IP Pool"
         self.ttlSecs = try container.decodeIfPresent(UInt64.self, forKey: .ttlSecs)
+        self.server = try container.decodeIfPresent(String.self, forKey: .server) ?? ""
+        if container.contains(.resolvedResult) {
+            self.resolvedResult = try container.decodeIfPresent(String.self, forKey: .resolvedResult)
+        } else {
+            self.resolvedResult = self.kind == "Fake-IP" ? nil : (self.ip.isEmpty ? nil : self.ip)
+        }
+        if container.contains(.fakeIp) {
+            self.fakeIp = try container.decodeIfPresent(String.self, forKey: .fakeIp)
+        } else {
+            self.fakeIp = self.kind == "Fake-IP" ? self.ip : nil
+        }
     }
 }
 

@@ -16,30 +16,72 @@ public struct ActivityDashboardView: View {
         var id: String { rawValue }
     }
 
-    private enum DnsCategory: String, CaseIterable, Identifiable {
+    public enum DnsCategory: String, CaseIterable, Identifiable, Sendable {
         case all = "All Records"
         case resolvedCache = "Resolved Cache"
-        case fakeIpPool = "Fake-IP Pool"
         case staticHost = "Static [Host]"
+        case fakeIpPool = "Fake-IP Pool"
 
-        var id: String { rawValue }
+        public var id: String { rawValue }
 
-        var symbolName: String {
+        public var symbolName: String {
             switch self {
             case .all: return "square.grid.2x2"
             case .resolvedCache: return "globe"
-            case .fakeIpPool: return "network.badge.shield.half.filled"
             case .staticHost: return "doc.text"
+            case .fakeIpPool: return "network.badge.shield.half.filled"
             }
         }
 
-        func matches(_ entry: FakeIpEntry) -> Bool {
+        public func matches(_ entry: FakeIpEntry) -> Bool {
             switch self {
-            case .all: return true
-            case .resolvedCache: return entry.kind == "Real-IP Cache"
-            case .fakeIpPool: return entry.kind == "Fake-IP"
-            case .staticHost: return entry.kind == "Static [Host]"
+            case .all:
+                return true
+            case .resolvedCache:
+                return entry.kind == "Real-IP Cache"
+            case .staticHost:
+                return entry.kind == "Static [Host]"
+            case .fakeIpPool:
+                return entry.kind == "Fake-IP" || !(entry.fakeIp ?? "").isEmpty
             }
+        }
+    }
+
+    /// Filters and deterministically orders DNS entries so real resolved results (`Real-IP Cache`)
+    /// and `Static [Host]` entries always appear strictly ahead of pure `Fake-IP` rows while
+    /// preserving backend MRU order within each bucket (`V011`).
+    nonisolated public static func filterAndSortDnsEntries(
+        _ entries: [FakeIpEntry],
+        category: DnsCategory,
+        query: String
+    ) -> [FakeIpEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = entries.enumerated().filter { _, entry in
+            guard category.matches(entry) else { return false }
+            if trimmed.isEmpty { return true }
+            return entry.domain.localizedCaseInsensitiveContains(trimmed)
+                || entry.server.localizedCaseInsensitiveContains(trimmed)
+                || (entry.resolvedResult?.localizedCaseInsensitiveContains(trimmed) ?? false)
+                || (entry.fakeIp?.localizedCaseInsensitiveContains(trimmed) ?? false)
+                || entry.ip.localizedCaseInsensitiveContains(trimmed)
+                || entry.source.localizedCaseInsensitiveContains(trimmed)
+                || entry.recordType.localizedCaseInsensitiveContains(trimmed)
+        }
+        return filtered
+            .sorted { lhs, rhs in
+                let lp = dnsSortPriority(lhs.element)
+                let rp = dnsSortPriority(rhs.element)
+                if lp != rp { return lp < rp }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+
+    nonisolated private static func dnsSortPriority(_ entry: FakeIpEntry) -> Int {
+        switch entry.kind {
+        case "Real-IP Cache": return 0
+        case "Static [Host]": return 1
+        default: return 2
         }
     }
 
@@ -151,15 +193,7 @@ public struct ActivityDashboardView: View {
     }
 
     private var filteredDnsEntries: [FakeIpEntry] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return store.fakeIpEntries.filter { entry in
-            guard dnsCategory.matches(entry) else { return false }
-            if query.isEmpty { return true }
-            return entry.domain.localizedCaseInsensitiveContains(query)
-                || entry.ip.localizedCaseInsensitiveContains(query)
-                || entry.source.localizedCaseInsensitiveContains(query)
-                || entry.recordType.localizedCaseInsensitiveContains(query)
-        }
+        Self.filterAndSortDnsEntries(store.fakeIpEntries, category: dnsCategory, query: searchText)
     }
 
     public var body: some View {
@@ -606,11 +640,15 @@ public struct ActivityDashboardView: View {
     @ViewBuilder
     private var dnsTableView: some View {
         let rows = filteredDnsEntries
-        if rows.isEmpty {
+        #if os(macOS)
+        if let builder = VelumPlatformBridge.dnsTableBuilder {
+            builder(rows) { seed in
+                triggerRuleCreator(seed)
+            }
+        } else if rows.isEmpty {
             ContentUnavailableView("No Cached DNS Records", systemImage: "globe")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            #if os(macOS)
             Table(rows) {
                 TableColumn("Domain") { entry in
                     Text(entry.domain)
@@ -621,35 +659,69 @@ public struct ActivityDashboardView: View {
                         .help(entry.domain)
                         .contextMenu { dnsRowContextMenu(entry) }
                 }
-                .width(min: 180, ideal: 280)
+                .width(min: 140, ideal: 215, max: 440)
 
                 TableColumn("Type") { entry in
                     CapabilityChip(entry.recordType, tint: dnsRecordTypeTint(entry.recordType))
                         .contextMenu { dnsRowContextMenu(entry) }
                 }
-                .width(min: 52, ideal: 64, max: 78)
+                .width(min: 46, ideal: 54, max: 72)
 
-                TableColumn("Resolved IP / Fake-IP") { entry in
-                    Text(entry.ip)
-                        .font(.system(size: 11.5, design: .monospaced))
+                TableColumn("Server") { entry in
+                    let serverDisplay = entry.server.isEmpty
+                        ? (entry.kind == "Fake-IP" ? "Remote Proxy" : entry.source)
+                        : entry.server
+                    Text(serverDisplay)
+                        .font(
+                            entry.server.isEmpty
+                                ? .caption
+                                : .system(size: 11.5, design: .monospaced)
+                        )
+                        .foregroundStyle(serverDisplay == "Remote Proxy" ? .tertiary : .secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .textSelection(.enabled)
-                        .help(entry.ip)
+                        .help(serverDisplay)
                         .contextMenu { dnsRowContextMenu(entry) }
                 }
-                .width(min: 120, ideal: 170)
+                .width(min: 120, ideal: 185, max: 340)
 
-                TableColumn("Source") { entry in
-                    Text(entry.source)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help("\(entry.kind): \(entry.source)")
-                        .contextMenu { dnsRowContextMenu(entry) }
+                TableColumn("Resolved Result") { entry in
+                    if let resolved = entry.resolvedResult, !resolved.isEmpty {
+                        Text(resolved)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .textSelection(.enabled)
+                            .help(resolved)
+                            .contextMenu { dnsRowContextMenu(entry) }
+                    } else {
+                        Text("Resolved on Proxy")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .contextMenu { dnsRowContextMenu(entry) }
+                    }
                 }
-                .width(min: 110, ideal: 165)
+                .width(min: 150, ideal: 235, max: 520)
+
+                TableColumn("Fake-IP") { entry in
+                    if let fakeIp = entry.fakeIp, !fakeIp.isEmpty {
+                        Text(fakeIp)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .textSelection(.enabled)
+                            .help(fakeIp)
+                            .contextMenu { dnsRowContextMenu(entry) }
+                    } else {
+                        Text("--")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                            .contextMenu { dnsRowContextMenu(entry) }
+                    }
+                }
+                .width(min: 96, ideal: 116, max: 150)
 
                 TableColumn("TTL") { entry in
                     Text(dnsTtlLabel(for: entry))
@@ -658,11 +730,22 @@ public struct ActivityDashboardView: View {
                         .lineLimit(1)
                         .contextMenu { dnsRowContextMenu(entry) }
                 }
-                .width(min: 54, ideal: 68, max: 84)
+                .width(min: 50, ideal: 64, max: 90)
             }
             .tableStyle(.inset(alternatesRowBackgrounds: true))
-            #else
+        }
+        #else
+        if rows.isEmpty {
+            ContentUnavailableView("No Cached DNS Records", systemImage: "globe")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
             List(rows) { entry in
+                let serverDisplay = entry.server.isEmpty
+                    ? (entry.kind == "Fake-IP" ? "Remote Proxy" : entry.source)
+                    : entry.server
+                let resolvedDisplay = (entry.resolvedResult?.isEmpty == false)
+                    ? (entry.resolvedResult ?? "")
+                    : "Resolved on Proxy"
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
@@ -672,10 +755,11 @@ public struct ActivityDashboardView: View {
                                 .truncationMode(.middle)
                             CapabilityChip(entry.recordType, tint: dnsRecordTypeTint(entry.recordType))
                         }
-                        Text("\(entry.ip) \u{00B7} \(entry.source)")
+                        Text("\(resolvedDisplay) \u{00B7} \(serverDisplay)")
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                     Spacer()
                     Text(dnsTtlLabel(for: entry))
@@ -684,8 +768,8 @@ public struct ActivityDashboardView: View {
                 }
                 .contextMenu { dnsRowContextMenu(entry) }
             }
-            #endif
         }
+        #endif
     }
 
     @ViewBuilder
@@ -693,9 +777,24 @@ public struct ActivityDashboardView: View {
         Button("Copy Domain") {
             VelumClipboard.copy(entry.domain)
         }
-        Button("Copy IP / Result") {
-            VelumClipboard.copy(entry.ip)
+        Button("Copy Resolved Result") {
+            if let resolved = entry.resolvedResult, !resolved.isEmpty {
+                VelumClipboard.copy(resolved)
+            }
         }
+        .disabled((entry.resolvedResult ?? "").isEmpty)
+        Button("Copy Fake-IP") {
+            if let fakeIp = entry.fakeIp, !fakeIp.isEmpty {
+                VelumClipboard.copy(fakeIp)
+            }
+        }
+        .disabled((entry.fakeIp ?? "").isEmpty)
+        Button("Copy DNS Server") {
+            if !entry.server.isEmpty {
+                VelumClipboard.copy(entry.server)
+            }
+        }
+        .disabled(entry.server.isEmpty)
         Divider()
         Button("New Rule...") {
             triggerRuleCreator(
@@ -1066,7 +1165,8 @@ public struct DecisionInspectorView: View {
                     Button("Terminate", role: .destructive) {
                         onKill(conn.flowId)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
+                    .tint(.red)
                     .controlSize(.small)
                     .fixedSize(horizontal: true, vertical: false)
                     .help("Terminate Flow #\(conn.flowId)")
@@ -1390,7 +1490,8 @@ public struct DecisionInspectorView: View {
                             Button("Terminate Flow", role: .destructive) {
                                 onKill(conn.flowId)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.bordered)
+                            .tint(.red)
                             .controlSize(.small)
                         }
                         Button("Drain Policy") {
