@@ -1,7 +1,9 @@
 //! Airtight two-tier DNS router, Fake-IP responder, canary suppressor, and port-53 UDP/TCP
 //! server helpers (V001).
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -49,11 +51,67 @@ const MAX_UPSTREAM_CACHE_TTL: Duration = Duration::from_secs(3600);
 const NEGATIVE_UPSTREAM_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Tier-partitioned cache key so `DirectTier1` and `RuleTier2` never share entries (V001).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 struct UpstreamCacheKey {
     tier: DnsTier,
     domain: String,
     qtype: RecordType,
+}
+
+trait UpstreamCacheKeyLike {
+    fn key_parts(&self) -> (DnsTier, &str, RecordType);
+}
+
+impl UpstreamCacheKeyLike for UpstreamCacheKey {
+    fn key_parts(&self) -> (DnsTier, &str, RecordType) {
+        (self.tier, self.domain.as_str(), self.qtype)
+    }
+}
+
+struct UpstreamCacheKeyRef<'a> {
+    tier: DnsTier,
+    domain: &'a str,
+    qtype: RecordType,
+}
+
+impl UpstreamCacheKeyLike for UpstreamCacheKeyRef<'_> {
+    fn key_parts(&self) -> (DnsTier, &str, RecordType) {
+        (self.tier, self.domain, self.qtype)
+    }
+}
+
+impl PartialEq for UpstreamCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for UpstreamCacheKey {}
+
+impl Hash for UpstreamCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn UpstreamCacheKeyLike + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn UpstreamCacheKeyLike + '_ {}
+
+impl Hash for dyn UpstreamCacheKeyLike + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn UpstreamCacheKeyLike + 'a> for UpstreamCacheKey {
+    fn borrow(&self) -> &(dyn UpstreamCacheKeyLike + 'a) {
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -77,20 +135,21 @@ impl UpstreamDnsCache {
         qtype: RecordType,
         now: Instant,
     ) -> Option<Vec<IpAddr>> {
-        let key = UpstreamCacheKey {
+        let lookup = UpstreamCacheKeyRef {
             tier,
-            domain: domain.to_owned(),
+            domain,
             qtype,
         };
+        let lookup_key: &dyn UpstreamCacheKeyLike = &lookup;
         let expired = self
             .entries
-            .get(&key)
+            .get(lookup_key)
             .is_some_and(|entry| entry.expires_at <= now);
         if expired {
-            self.entries.remove(&key);
+            self.entries.remove(lookup_key);
             return None;
         }
-        let entry = self.entries.get_mut(&key)?;
+        let entry = self.entries.get_mut(lookup_key)?;
         self.seq = self.seq.saturating_add(1);
         entry.last_used_seq = self.seq;
         Some(entry.ips.clone())
@@ -328,6 +387,7 @@ pub struct DnsEngine {
     tier1_upstream: Option<Arc<dyn DnsUpstream>>,
     tier2_upstream: Option<Arc<dyn DnsUpstream>>,
     upstream_cache: Mutex<UpstreamDnsCache>,
+    in_flight: Mutex<HashMap<UpstreamCacheKey, watch::Receiver<bool>>>,
 }
 
 impl std::fmt::Debug for DnsEngine {
@@ -380,6 +440,7 @@ impl DnsEngine {
             tier1_upstream: config.tier1_upstream,
             tier2_upstream: config.tier2_upstream,
             upstream_cache: Mutex::new(UpstreamDnsCache::default()),
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -957,31 +1018,100 @@ impl DnsEngine {
         qtype: RecordType,
         use_cache: bool,
     ) -> Result<Vec<IpAddr>, DnsResolveError> {
-        if use_cache {
-            let cached = self
+        if !use_cache {
+            let (ips, _ttl) = Self::query_ips_with_ttl(upstream, domain, qtype).await?;
+            return Ok(ips);
+        }
+
+        // Drop guard guarantees in-flight waiters are always woken even if the leader task is
+        // cancelled or panics before completing the upstream query.
+        struct SingleFlightGuard<'a> {
+            in_flight: &'a Mutex<HashMap<UpstreamCacheKey, watch::Receiver<bool>>>,
+            key: UpstreamCacheKey,
+            tx: watch::Sender<bool>,
+        }
+
+        impl Drop for SingleFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&self.key);
+                let _ = self.tx.send(true);
+            }
+        }
+
+        loop {
+            if let Some(ips) = self
                 .upstream_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(tier, domain, qtype, Instant::now());
-            if let Some(ips) = cached {
+                .get(tier, domain, qtype, Instant::now())
+            {
                 return Ok(ips);
             }
-        }
-        let (ips, ttl) = Self::query_ips_with_ttl(upstream, domain, qtype).await?;
-        if use_cache {
-            self.upstream_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
+
+            let wait_or_lead = {
+                let mut in_flight = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let lookup = UpstreamCacheKeyRef {
                     tier,
-                    domain.to_owned(),
+                    domain,
                     qtype,
-                    ips.clone(),
-                    ttl,
-                    Instant::now(),
-                );
+                };
+                let lookup_key: &dyn UpstreamCacheKeyLike = &lookup;
+                if let Some(rx) = in_flight.get(lookup_key) {
+                    Err(rx.clone())
+                } else {
+                    // Re-check cache under `in_flight` lock so a leader that just finished and
+                    // populated the cache before removing its in-flight entry is never missed.
+                    if let Some(ips) = self
+                        .upstream_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(tier, domain, qtype, Instant::now())
+                    {
+                        return Ok(ips);
+                    }
+                    let key = UpstreamCacheKey {
+                        tier,
+                        domain: domain.to_owned(),
+                        qtype,
+                    };
+                    let (tx, rx) = watch::channel(false);
+                    in_flight.insert(key.clone(), rx);
+                    Ok(SingleFlightGuard {
+                        in_flight: &self.in_flight,
+                        key,
+                        tx,
+                    })
+                }
+            };
+
+            match wait_or_lead {
+                Err(mut rx) => {
+                    let _ = rx.wait_for(|&done| done).await;
+                }
+                Ok(guard) => {
+                    let (ips, ttl) = Self::query_ips_with_ttl(upstream, domain, qtype).await?;
+                    self.upstream_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            tier,
+                            domain.to_owned(),
+                            qtype,
+                            ips.clone(),
+                            ttl,
+                            Instant::now(),
+                        );
+                    drop(guard);
+                    return Ok(ips);
+                }
+            }
         }
-        Ok(ips)
     }
 }
 

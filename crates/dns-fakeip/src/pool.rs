@@ -86,12 +86,23 @@ impl PoolInner {
     }
 
     fn allocate(&mut self, domain: &str) -> FakeIpPair {
+        if is_normalized_domain(domain) {
+            if let Some(&slot) = self.domain_to_slot.get(domain) {
+                self.move_to_front(slot);
+                return pair_from_slot(slot);
+            }
+            return self.insert_normalized(Arc::from(domain));
+        }
+
         let normalized = normalize_domain_name(domain);
         if let Some(&slot) = self.domain_to_slot.get(normalized.as_str()) {
             self.move_to_front(slot);
             return pair_from_slot(slot);
         }
+        self.insert_normalized(Arc::from(normalized))
+    }
 
+    fn insert_normalized(&mut self, domain_arc: Arc<str>) -> FakeIpPair {
         let slot = if self.slot_to_entry.len() < self.capacity {
             let fresh = self.next_fresh_slot;
             self.next_fresh_slot += 1;
@@ -100,7 +111,6 @@ impl PoolInner {
             self.evict_lru_slot()
         };
 
-        let domain_arc: Arc<str> = Arc::from(normalized);
         self.domain_to_slot.insert(domain_arc.clone(), slot);
         self.slot_to_entry.insert(
             slot,
@@ -380,6 +390,16 @@ pub fn is_fake_ip(ip: IpAddr) -> bool {
             segs[0] == 0xfd00 && segs[1] == 0x0198 && segs[2] == 0x0018
         }
     }
+}
+
+/// Returns `true` when `domain` is already in canonical `normalize_domain_name` form (non-empty,
+/// no leading/trailing whitespace, no trailing `.`, and no ASCII uppercase letters) so hot-path
+/// lookups avoid allocating a temporary `String`.
+fn is_normalized_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.trim().len() == domain.len()
+        && !domain.ends_with('.')
+        && !domain.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 fn is_fake_v4(v4: Ipv4Addr) -> bool {

@@ -2388,3 +2388,216 @@ async fn engine_notify_network_changed_resets_all_upstreams_and_preserves_fake_i
     assert_eq!(tier1.exchanges.load(Ordering::SeqCst), 1);
     assert_eq!(tier2.exchanges.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn doq_blackholed_reused_session_evicts_and_recovers_within_probe_timeout() {
+    use std::time::Instant;
+
+    let (server_cfg, client_tls) = generate_doq_tls("dns.example.com");
+    let expected_ip = Ipv4Addr::new(203, 0, 113, 77);
+    let endpoint = Endpoint::server(
+        server_cfg,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )
+    .expect("bind blackhole DoQ server");
+    let server_addr = endpoint.local_addr().expect("server addr");
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_count_ref = Arc::clone(&conn_count);
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    endpoint.close(0u32.into(), b"shutdown");
+                    break;
+                }
+                incoming = endpoint.accept() => {
+                    let Some(incoming) = incoming else { break };
+                    let conn_idx = conn_count_ref.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let Ok(conn) = incoming.await else { return };
+                        let mut stream_idx = 0usize;
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            stream_idx += 1;
+                            let mut len_buf = [0u8; 2];
+                            if recv.read_exact(&mut len_buf).await.is_err() {
+                                break;
+                            }
+                            let qlen = usize::from(u16::from_be_bytes(len_buf));
+                            let mut qbuf = vec![0u8; qlen];
+                            if recv.read_exact(&mut qbuf).await.is_err() {
+                                break;
+                            }
+                            // Blackhole the second stream on connection #0 (simulating a silent
+                            // NAT/sleep drop on a reused pooled session) while connection #1
+                            // responds immediately.
+                            if conn_idx == 0 && stream_idx >= 2 {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                break;
+                            }
+                            let query = DnsMessage::parse(&qbuf).expect("parse DoQ query");
+                            let answer = DnsRecord {
+                                name: query.questions[0].name.clone(),
+                                rtype: RecordType::A,
+                                rclass: CLASS_IN,
+                                ttl: 30,
+                                rdata: DnsRdata::A(expected_ip),
+                            };
+                            let resp = DnsMessage::build_response_for(
+                                &query,
+                                ResponseCode::NoError,
+                                vec![answer],
+                            )
+                            .encode()
+                            .expect("encode DoQ resp");
+                            let rlen = u16::try_from(resp.len()).expect("u16");
+                            let _ = send.write_all(&rlen.to_be_bytes()).await;
+                            let _ = send.write_all(&resp).await;
+                            let _ = send.finish();
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let client = DoqClient::with_tls_config_direct(server_addr, "dns.example.com", client_tls)
+        .expect("build DoQ client")
+        .with_timeout(Duration::from_secs(5));
+
+    let make_query = |id: u16, name: &str| {
+        DnsMessage::build_query(id, name, RecordType::A)
+            .expect("build query")
+            .encode()
+            .expect("encode query")
+    };
+
+    // Query 1 establishes and caches connection #0.
+    let r1 = DnsMessage::parse(
+        &client
+            .query(&make_query(0x4101, "prime.example.com"))
+            .await
+            .expect("initial query"),
+    )
+    .expect("parse r1");
+    assert_eq!(r1.extract_ips(), vec![IpAddr::V4(expected_ip)]);
+    assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+    // Query 2 hits the blackholed reused session: inner ~1.5 s probe timeout must evict conn #0
+    // and transparently recover on fresh conn #1 well before the 5 s outer timeout.
+    let start = Instant::now();
+    let r2 = DnsMessage::parse(
+        &client
+            .query(&make_query(0x4102, "recover.example.com"))
+            .await
+            .expect("recovered query"),
+    )
+    .expect("parse r2");
+    let elapsed = start.elapsed();
+    assert_eq!(r2.extract_ips(), vec![IpAddr::V4(expected_ip)]);
+    assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+    assert!(
+        elapsed >= Duration::from_millis(1400) && elapsed < Duration::from_secs(4),
+        "expected reused probe failover around 1.5 s, got {elapsed:?}"
+    );
+
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn dns_engine_singleflight_coalesces_concurrent_cold_domain_queries() {
+    struct SlowCountingUpstream {
+        a_calls: AtomicUsize,
+        aaaa_calls: AtomicUsize,
+        delay: Duration,
+    }
+
+    impl DnsUpstream for SlowCountingUpstream {
+        fn exchange<'a>(
+            &'a self,
+            wire_query: &'a [u8],
+        ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
+            let raw = wire_query.to_vec();
+            let delay = self.delay;
+            Box::pin(async move {
+                let query = DnsMessage::parse(&raw)
+                    .map_err(|err| DnsUpstreamError::Protocol(err.to_string()))?;
+                let q = &query.questions[0];
+                let rdata = match q.qtype {
+                    RecordType::A => {
+                        self.a_calls.fetch_add(1, Ordering::SeqCst);
+                        DnsRdata::A(Ipv4Addr::new(198, 51, 100, 42))
+                    }
+                    RecordType::Aaaa => {
+                        self.aaaa_calls.fetch_add(1, Ordering::SeqCst);
+                        DnsRdata::Aaaa("2001:db8::42".parse().expect("v6"))
+                    }
+                    other => {
+                        return Err(DnsUpstreamError::Protocol(format!(
+                            "unexpected qtype {other:?}"
+                        )));
+                    }
+                };
+                tokio::time::sleep(delay).await;
+                let answer = DnsRecord {
+                    name: q.name.clone(),
+                    rtype: q.qtype,
+                    rclass: CLASS_IN,
+                    ttl: 60,
+                    rdata,
+                };
+                DnsMessage::build_response_for(&query, ResponseCode::NoError, vec![answer])
+                    .encode()
+                    .map_err(|err| DnsUpstreamError::Protocol(err.to_string()))
+            })
+        }
+    }
+
+    let upstream = Arc::new(SlowCountingUpstream {
+        a_calls: AtomicUsize::new(0),
+        aaaa_calls: AtomicUsize::new(0),
+        delay: Duration::from_millis(80),
+    });
+
+    let engine = Arc::new(DnsEngine::new(DnsEngineConfig {
+        ipv6: true,
+        ipv6_vif: true,
+        tier1_upstream: Some(upstream.clone()),
+        ..DnsEngineConfig::default()
+    }));
+
+    let mut handles = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let eng = Arc::clone(&engine);
+        handles.push(tokio::spawn(async move {
+            eng.resolve_ips("cold-coalesce.example.com", DnsTier::DirectTier1)
+                .await
+        }));
+    }
+
+    for handle in handles {
+        let ips = handle
+            .await
+            .expect("join resolve task")
+            .expect("resolve succeeded");
+        assert_eq!(
+            ips,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)),
+                IpAddr::V6("2001:db8::42".parse().expect("v6")),
+            ]
+        );
+    }
+
+    assert_eq!(
+        upstream.a_calls.load(Ordering::SeqCst),
+        1,
+        "16 concurrent A queries on a cold domain must coalesce to 1 upstream call"
+    );
+    assert_eq!(
+        upstream.aaaa_calls.load(Ordering::SeqCst),
+        1,
+        "16 concurrent AAAA queries on a cold domain must coalesce to 1 upstream call"
+    );
+}

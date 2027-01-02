@@ -42,6 +42,10 @@ pub const MAX_DNS_MESSAGE_BYTES: usize = 65_535;
 /// dual-clock sleep detector (V005, volto D169).
 const DOQ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum probe wait on a reused pooled DoQ QUIC session before evicting it as blackholed and
+/// retrying on a fresh connection within the remaining outer query timeout (V005).
+const DOQ_REUSED_PROBE_TIMEOUT_CAP: Duration = Duration::from_millis(1500);
+
 /// Keep-alive interval configured on [`DoqClient`]'s QUIC transport (`10 s`) and minimum sleep
 /// duration counted toward a slept-through session close (V005, volto D169).
 const DOQ_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -393,8 +397,34 @@ impl DoqClient {
     }
 
     async fn query_with_retry(&self, wire_query: &[u8]) -> Result<Vec<u8>, DnsUpstreamError> {
-        let conn = self.get_or_connect().await?;
-        match exchange_over_doq_conn(&conn, wire_query).await {
+        let (conn, reused) = self.get_or_connect().await?;
+        let first_attempt = if reused {
+            let probe_timeout = self
+                .timeout
+                .checked_div(2)
+                .unwrap_or(self.timeout)
+                .min(DOQ_REUSED_PROBE_TIMEOUT_CAP);
+            match timeout(probe_timeout, exchange_over_doq_conn(&conn, wire_query)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    debug!(
+                        server = %self.server_name,
+                        probe_timeout_ms = probe_timeout.as_millis(),
+                        "reused DoQ session timed out; closing and retrying on fresh connection"
+                    );
+                    conn.close(0u32.into(), b"doq probe timeout");
+                    self.invalidate_if_same(&conn).await;
+                    let (fresh, _) = self.get_or_connect().await?;
+                    let resp = exchange_over_doq_conn(&fresh, wire_query).await?;
+                    self.mark_activity(&fresh).await;
+                    return Ok(resp);
+                }
+            }
+        } else {
+            exchange_over_doq_conn(&conn, wire_query).await
+        };
+
+        match first_attempt {
             Ok(resp) => {
                 self.mark_activity(&conn).await;
                 Ok(resp)
@@ -406,7 +436,7 @@ impl DoqClient {
                     "DoQ stream failed; reconnecting once"
                 );
                 self.invalidate_if_same(&conn).await;
-                let fresh = self.get_or_connect().await?;
+                let (fresh, _) = self.get_or_connect().await?;
                 let resp = exchange_over_doq_conn(&fresh, wire_query).await?;
                 self.mark_activity(&fresh).await;
                 Ok(resp)
@@ -434,13 +464,13 @@ impl DoqClient {
         }
     }
 
-    async fn get_or_connect(&self) -> Result<Connection, DnsUpstreamError> {
+    async fn get_or_connect(&self) -> Result<(Connection, bool), DnsUpstreamError> {
         let mut guard = self.session.lock().await;
         if let Some(live) = guard.as_ref() {
             if live.connection.close_reason().is_none()
                 && !session_slept_through(live.last_activity, self.read_clock())
             {
-                return Ok(live.connection.clone());
+                return Ok((live.connection.clone(), true));
             }
             if let Some(stale) = guard.take() {
                 if stale.connection.close_reason().is_none() {
@@ -458,7 +488,7 @@ impl DoqClient {
         let live = self.connect_fresh().await?;
         let conn = live.connection.clone();
         *guard = Some(live);
-        Ok(conn)
+        Ok((conn, false))
     }
 
     async fn connect_fresh(&self) -> Result<LiveDoqSession, DnsUpstreamError> {

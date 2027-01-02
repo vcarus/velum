@@ -2075,3 +2075,183 @@ async fn smart_group_three_tier_avoid_ranking_decision_log_and_reload_persistenc
     assert_eq!(reg2.smart_decision_count(), crate::MAX_SMART_DECISION_LOG);
     assert_eq!(reg2.export_smart_decisions(), exported_decisions);
 }
+
+#[tokio::test]
+async fn smart_group_dial_udp_preserves_ewma_rtt_and_unprobed_tcp_caps_timeout() {
+    let a = MockDialer::new(
+        "NodeA",
+        TcpBehavior::EchoStream {
+            delay: Duration::from_secs(5),
+        },
+        UdpBehavior::DnsResponder {
+            delay: Duration::ZERO,
+            inject_wrong_txid_first: false,
+            set_qr_bit: true,
+        },
+    );
+    let b = MockDialer::new(
+        "NodeB",
+        TcpBehavior::EchoStream {
+            delay: Duration::ZERO,
+        },
+        UdpBehavior::DnsResponder {
+            delay: Duration::ZERO,
+            inject_wrong_txid_first: false,
+            set_qr_bit: true,
+        },
+    );
+
+    // 1. Seed NodeA with a probed 120 ms EWMA and a failure (zero cooldown so NodeA stays first),
+    //    then dial UDP: EWMA must remain 120.0 ms (not decayed toward 0 ms), consecutive_failures
+    //    resets to 0, total_successes increments, and the decision log records the selection.
+    let zero_cd_reg = PolicyRegistry::build(
+        dialers(&[&a, &b]),
+        vec![GroupSpec {
+            name: "SMART_UDP".into(),
+            kind: GroupKind::Smart,
+            members: vec!["NodeA".into(), "NodeB".into()],
+            include_other_groups: Vec::new(),
+            smart_config: Some(SmartConfig {
+                ewma_alpha: 0.5,
+                base_cooldown: Duration::ZERO,
+                max_cooldown: Duration::ZERO,
+                per_attempt_dial_timeout: Duration::from_secs(4),
+                ..SmartConfig::default()
+            }),
+            member_priorities: HashMap::new(),
+            priority_resolver: None,
+            recovery_probe: None,
+            hidden: false,
+            test_url: None,
+            test_udp: None,
+            test_udp_domain: None,
+        }],
+        &BTreeMap::new(),
+    )
+    .expect("build zero-cooldown registry");
+    let smart = zero_cd_reg.get_smart("SMART_UDP").expect("SMART_UDP");
+    smart.record_probe_rtt("NodeA", Duration::from_millis(120));
+    smart.record_probe_rtt("NodeB", Duration::from_millis(600));
+    smart.record_failure("NodeA");
+    let target = example_target();
+    let _ = smart.dial_udp(&target).await.expect("dial_udp via NodeA");
+    let stats = smart.stats();
+    let stat_a = stats.iter().find(|s| s.name.as_ref() == "NodeA").unwrap();
+    assert_eq!(
+        stat_a.ewma_rtt_ms,
+        Some(120.0),
+        "dial_udp must preserve probed ewma_rtt_ms without decaying toward 0 ms"
+    );
+    assert_eq!(stat_a.total_successes, 2);
+    assert_eq!(stat_a.consecutive_failures, 0);
+    let decs = zero_cd_reg.recent_smart_decisions(Some("SMART_UDP"), 5);
+    assert_eq!(decs.len(), 1);
+    assert_eq!(decs[0].chosen_policy.as_ref(), "NodeA");
+    assert_eq!(decs[0].chosen_ewma_ms, Some(120));
+
+    // 2. Unprobed TCP candidate caps per-attempt timeout at 1500 ms instead of waiting 4000 ms.
+    let cold_group = SmartGroup::new(
+        "COLD_CAP",
+        dialers(&[&a, &b]),
+        SmartConfig {
+            per_attempt_dial_timeout: Duration::from_secs(4),
+            ..SmartConfig::default()
+        },
+    )
+    .expect("build cold group");
+    let start = std::time::Instant::now();
+    let _ = cold_group
+        .dial_tcp(&target, b"hello")
+        .await
+        .expect("cold failover to NodeB");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1400) && elapsed < Duration::from_secs(3),
+        "unprobed TCP failover should cap at 1500 ms rather than 4000 ms, got {elapsed:?}"
+    );
+    assert_eq!(cold_group.selected_name().as_ref(), "NodeB");
+}
+
+#[test]
+fn registry_group_test_url_and_group_test_udp_are_unambiguous() {
+    let a = MockDialer::new(
+        "NodeA",
+        TcpBehavior::FailPreConnect("unused"),
+        UdpBehavior::FailPreConnect("unused"),
+    );
+    let udp_target = TargetAddr::new(
+        velum_core_types::TargetHost::Ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        53,
+    );
+
+    let reg = PolicyRegistry::build(
+        dialers(&[&a]),
+        vec![
+            GroupSpec {
+                name: "TCP_ONLY".into(),
+                kind: GroupKind::Select,
+                members: vec!["NodeA".into()],
+                include_other_groups: Vec::new(),
+                smart_config: None,
+                member_priorities: HashMap::new(),
+                priority_resolver: None,
+                recovery_probe: None,
+                hidden: false,
+                test_url: Some("https://cp.cloudflare.com/generate_204".into()),
+                test_udp: None,
+                test_udp_domain: None,
+            },
+            GroupSpec {
+                name: "UDP_ONLY".into(),
+                kind: GroupKind::Select,
+                members: vec!["NodeA".into()],
+                include_other_groups: Vec::new(),
+                smart_config: None,
+                member_priorities: HashMap::new(),
+                priority_resolver: None,
+                recovery_probe: None,
+                hidden: false,
+                test_url: None,
+                test_udp: Some(udp_target.clone()),
+                test_udp_domain: Some("apple.com".into()),
+            },
+            GroupSpec {
+                name: "BOTH".into(),
+                kind: GroupKind::Smart,
+                members: vec!["NodeA".into()],
+                include_other_groups: Vec::new(),
+                smart_config: None,
+                member_priorities: HashMap::new(),
+                priority_resolver: None,
+                recovery_probe: None,
+                hidden: false,
+                test_url: Some("http://www.gstatic.com/generate_204".into()),
+                test_udp: Some(udp_target.clone()),
+                test_udp_domain: None,
+            },
+        ],
+        &BTreeMap::new(),
+    )
+    .expect("build registry");
+
+    assert_eq!(
+        reg.group_test_url("TCP_ONLY"),
+        Some("https://cp.cloudflare.com/generate_204")
+    );
+    assert_eq!(reg.group_test_udp("TCP_ONLY"), None);
+
+    assert_eq!(reg.group_test_url("UDP_ONLY"), None);
+    assert_eq!(
+        reg.group_test_udp("UDP_ONLY"),
+        Some((&udp_target, Some("apple.com")))
+    );
+
+    assert_eq!(
+        reg.group_test_url("BOTH"),
+        Some("http://www.gstatic.com/generate_204")
+    );
+    assert_eq!(reg.group_test_udp("BOTH"), Some((&udp_target, None)));
+
+    assert_eq!(reg.group_test_url("MISSING"), None);
+    assert_eq!(reg.group_test_udp("MISSING"), None);
+}

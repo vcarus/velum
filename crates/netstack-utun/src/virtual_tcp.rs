@@ -258,8 +258,8 @@ impl VirtualTcpStack {
                     guard.flows.remove(&victim);
                 }
                 if guard.flows.len() >= self.config.max_tcp_flows {
-                    // Evict oldest TIME_WAIT entry first, falling back to oldest SynReceived
-                    // before rejecting at capacity.
+                    // Evict oldest TIME_WAIT entry first, falling back to oldest SynReceived, then
+                    // oldest FinWait2 before rejecting at capacity.
                     let victim = guard
                         .flows
                         .iter()
@@ -272,6 +272,14 @@ impl VirtualTcpStack {
                                 .iter()
                                 .filter(|(_, p)| p.state == TcpState::SynReceived)
                                 .min_by_key(|(_, p)| p.generation)
+                                .map(|(k, _)| *k)
+                        })
+                        .or_else(|| {
+                            guard
+                                .flows
+                                .iter()
+                                .filter(|(_, p)| p.state == TcpState::FinWait2)
+                                .min_by_key(|(_, p)| p.time_wait_deadline)
                                 .map(|(k, _)| *k)
                         });
                     if let Some(v) = victim {
