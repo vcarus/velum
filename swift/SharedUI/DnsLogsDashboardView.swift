@@ -146,13 +146,25 @@ public struct DnsLogsDashboardView: View {
         }
         #endif
         .task {
-            await store.refreshDoctor()
-            await store.refreshEnginePerformance()
-            await store.refreshLogs(reset: store.logs.isEmpty)
-            await store.refreshPcapStatus()
-            await store.refreshCompiledProfile()
+            if store.doctorReport == nil {
+                await store.refreshDoctor()
+            }
+            if store.enginePerformance == nil {
+                await store.refreshEnginePerformance(silent: true)
+            }
+            if store.logs.isEmpty {
+                await store.refreshLogs(reset: true)
+            }
+            if store.pcapStatus == nil {
+                await store.refreshPcapStatus(silent: true)
+            }
+            if store.compiledProfile == nil {
+                await store.refreshCompiledProfile()
+            }
             hydrateDns()
-            await store.refreshFakeIp(query: nil, limit: 200)
+            if store.fakeIpEntries.isEmpty {
+                await store.refreshFakeIp(query: nil, limit: 200)
+            }
         }
         .onChange(of: navigation.searchFocusGeneration) { _, _ in
             isSubsystemSearchFocused = true

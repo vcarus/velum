@@ -667,7 +667,7 @@ struct VelumMacApplication: App {
 
                 Button("Enhanced Mode") {
                     let store = VelumAppRuntime.shared.store
-                    let next = !(store.overview?.enhancedModeEnabled ?? false)
+                    let next = !store.isEnhancedModeEnabled
                     Task { await store.setEnhancedMode(next) }
                 }
                 .keyboardShortcut("e", modifiers: .command)

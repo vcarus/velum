@@ -87,16 +87,16 @@ public struct ProfilesDashboardView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Menu {
-                    Button("New Profile...") {
+                    Button("New Blank Profile...") {
                         store.dismissError()
                         newProfileName = suggestedProfileName()
                         showCreateSheet = true
                     }
-                    Button("Import Surge...") {
+                    Button("Import Surge Profile...") {
                         store.dismissError()
                         showImportWizard = true
                     }
-                    Button("From URL...") {
+                    Button("Install from URL...") {
                         store.dismissError()
                         remoteProfileUrl = ""
                         remoteProfileName = ""
@@ -104,7 +104,7 @@ public struct ProfilesDashboardView: View {
                         showInstallUrlSheet = true
                     }
                     Divider()
-                    Button("Clean Surge Items") {
+                    Button("Clean Surge Directives") {
                         runSanitize(name: nil)
                     }
                     .disabled(store.isBusy)
@@ -112,8 +112,11 @@ public struct ProfilesDashboardView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "plus")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("Profile")
+                        Text("Add / Import")
                             .font(.system(size: 12, weight: .medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
                     }
                     .foregroundStyle(Color.primary)
                     .padding(.horizontal, 9)
@@ -149,11 +152,21 @@ public struct ProfilesDashboardView: View {
         }
         #endif
         .task {
-            await store.refreshDaemonSettings()
-            await store.refreshProfiles()
-            await store.refreshDetachedConfigs()
-            await store.refreshCompiledProfile()
-            await store.refreshRawProfile(force: !store.rawProfileDirty)
+            if store.daemonSettings == nil {
+                await store.refreshDaemonSettings()
+            }
+            if store.profiles.isEmpty {
+                await store.refreshProfiles()
+            }
+            if store.detachedConfigs.isEmpty {
+                await store.refreshDetachedConfigs(silent: true)
+            }
+            if store.compiledProfile == nil {
+                await store.refreshCompiledProfile()
+            }
+            if store.rawProfileText.isEmpty && !store.rawProfileDirty {
+                await store.refreshRawProfile(force: false)
+            }
         }
         .sheet(isPresented: $showImportWizard) {
             SurgeImportWizardSheet(store: store, isPresented: $showImportWizard)
@@ -378,21 +391,44 @@ public struct ProfilesDashboardView: View {
 
     private var profileFolderFooter: some View {
         let profileDir = store.daemonSettings?.profileDir ?? ""
+        let resolvedDisplayPath = profileDir.isEmpty
+            ? "/Library/Application Support/Velum"
+            : (profileDir as NSString).abbreviatingWithTildeInPath
         let autoReload = store.daemonSettings?.autoReloadProfile ?? true
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "folder")
-                    .font(.caption)
+                Text("Profile Folder")
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
-                Text(profileDir.isEmpty ? "Default folder" : (profileDir as NSString).lastPathComponent)
-                    .font(.caption.monospaced())
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(profileDir)
                 Spacer()
                 #if os(macOS)
-                Button("Change...") {
+                if !profileDir.isEmpty {
+                    Button {
+                        VelumPlatformBridge.revealFileInFinder?(profileDir)
+                    } label: {
+                        Image(systemName: "arrow.up.forward.square")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Reveal Profile Folder in Finder")
+                }
+                #endif
+            }
+
+            Text(resolvedDisplayPath)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                #if !os(tvOS)
+                .help(profileDir.isEmpty ? "/Library/Application Support/Velum" : profileDir)
+                #endif
+
+            HStack(spacing: 8) {
+                #if os(macOS)
+                Button("Choose Folder...") {
                     chooseProfileFolder()
                 }
                 .buttonStyle(.bordered)
@@ -400,26 +436,28 @@ public struct ProfilesDashboardView: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .disabled(store.isBusy)
                 #endif
-            }
 
-            Toggle(
-                "Auto-Reload",
-                isOn: Binding(
-                    get: { autoReload },
-                    set: { next in
-                        Task {
-                            _ = await store.updateDaemonSettings(
-                                DaemonSettingsPatch(autoReloadProfile: next)
-                            )
+                Spacer(minLength: 4)
+
+                Toggle(
+                    "Auto-Reload",
+                    isOn: Binding(
+                        get: { autoReload },
+                        set: { next in
+                            Task {
+                                _ = await store.updateDaemonSettings(
+                                    DaemonSettingsPatch(autoReloadProfile: next)
+                                )
+                            }
                         }
-                    }
+                    )
                 )
-            )
-            #if os(macOS)
-            .toggleStyle(.checkbox)
-            #endif
-            .controlSize(.small)
-            .disabled(store.isBusy)
+                #if os(macOS)
+                .toggleStyle(.checkbox)
+                #endif
+                .controlSize(.small)
+                .disabled(store.isBusy)
+            }
         }
         .padding(10)
     }
@@ -967,8 +1005,12 @@ public struct ModulesAndHostsDashboardView: View {
         }
         #endif
         .task {
-            await store.refreshModules()
-            await store.refreshCompiledProfile()
+            if store.modules.isEmpty {
+                await store.refreshModules()
+            }
+            if store.compiledProfile == nil {
+                await store.refreshCompiledProfile()
+            }
             if selectedModuleId == nil {
                 selectedModuleId = store.modules.first?.id
             }

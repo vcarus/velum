@@ -12,10 +12,41 @@ public struct ActivityDashboardView: View {
     private enum ScopeFilter: String, CaseIterable, Identifiable {
         case recent = "All"
         case active = "Active"
+        case dns = "DNS"
         var id: String { rawValue }
     }
 
+    private enum DnsCategory: String, CaseIterable, Identifiable {
+        case all = "All Records"
+        case resolvedCache = "Resolved Cache"
+        case fakeIpPool = "Fake-IP Pool"
+        case staticHost = "Static [Host]"
+
+        var id: String { rawValue }
+
+        var symbolName: String {
+            switch self {
+            case .all: return "square.grid.2x2"
+            case .resolvedCache: return "globe"
+            case .fakeIpPool: return "network.badge.shield.half.filled"
+            case .staticHost: return "doc.text"
+            }
+        }
+
+        func matches(_ entry: FakeIpEntry) -> Bool {
+            switch self {
+            case .all: return true
+            case .resolvedCache: return entry.kind == "Real-IP Cache"
+            case .fakeIpPool: return entry.kind == "Fake-IP"
+            case .staticHost: return entry.kind == "Static [Host]"
+            }
+        }
+    }
+
     @State private var scope: ScopeFilter = .recent
+    @State private var dnsCategory: DnsCategory = .all
+    @State private var isFlushingDns: Bool = false
+    @State private var dnsFlushNotice: String? = nil
     @State private var searchText: String = ""
     @State private var policyFilter: String = ""
     @State private var showClientSidebar: Bool = true
@@ -119,13 +150,29 @@ public struct ActivityDashboardView: View {
         }
     }
 
+    private var filteredDnsEntries: [FakeIpEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return store.fakeIpEntries.filter { entry in
+            guard dnsCategory.matches(entry) else { return false }
+            if query.isEmpty { return true }
+            return entry.domain.localizedCaseInsensitiveContains(query)
+                || entry.ip.localizedCaseInsensitiveContains(query)
+                || entry.source.localizedCaseInsensitiveContains(query)
+                || entry.recordType.localizedCaseInsensitiveContains(query)
+        }
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             #if !os(macOS)
             toolbar
             Divider()
             #endif
-            contentLayout
+            if scope == .dns {
+                dnsContentLayout
+            } else {
+                contentLayout
+            }
         }
         #if os(macOS)
         .toolbar {
@@ -135,7 +182,11 @@ public struct ActivityDashboardView: View {
                 } label: {
                     Image(systemName: "sidebar.left")
                 }
-                .help(showClientSidebar ? "Hide Clients Sidebar" : "Show Clients Sidebar")
+                .help(
+                    showClientSidebar
+                        ? (scope == .dns ? "Hide DNS Categories Sidebar" : "Hide Clients Sidebar")
+                        : (scope == .dns ? "Show DNS Categories Sidebar" : "Show Clients Sidebar")
+                )
             }
 
             ToolbarItem(placement: .principal) {
@@ -146,84 +197,119 @@ public struct ActivityDashboardView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 112)
+                .frame(width: 168)
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                Menu {
-                    Button("All Policies") { policyFilter = "" }
-                    Divider()
-                    ForEach(availablePolicies, id: \.self) { name in
-                        Button(name) { policyFilter = name }
+                if scope == .dns {
+                    VelumSearchField(
+                        prompt: "Filter domain or IP",
+                        text: $searchText,
+                        width: 204,
+                        isFocused: $isSearchFocused
+                    )
+
+                    Button {
+                        Task { await store.refreshFakeIp(query: nil, limit: 500) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
                     }
-                    if !policyFilter.isEmpty {
+                    .help("Refresh DNS cache")
+
+                    VelumToolbarPrimaryButton(
+                        title: isFlushingDns ? "Flushing..." : "Flush DNS Cache",
+                        systemImage: "trash",
+                        isDisabled: isFlushingDns
+                    ) {
+                        flushDnsCache()
+                    }
+                } else {
+                    Menu {
+                        Button("All Policies") { policyFilter = "" }
                         Divider()
-                        Button("Drain \(policyFilter)", role: .destructive) {
-                            Task { await store.drainPolicy(policyFilter) }
+                        ForEach(availablePolicies, id: \.self) { name in
+                            Button(name) { policyFilter = name }
                         }
+                        if !policyFilter.isEmpty {
+                            Divider()
+                            Button("Drain \(policyFilter)", role: .destructive) {
+                                Task { await store.drainPolicy(policyFilter) }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            policyFilter.isEmpty ? "Policy" : policyFilter,
+                            systemImage: "line.3.horizontal.decrease.circle"
+                        )
                     }
-                } label: {
-                    Label(
-                        policyFilter.isEmpty ? "Policy" : policyFilter,
-                        systemImage: "line.3.horizontal.decrease.circle"
+
+                    VelumSearchField(
+                        prompt: "Filter host, client, rule",
+                        text: $searchText,
+                        width: 184,
+                        isFocused: $isSearchFocused
+                    )
+
+                    Button {
+                        store.isRequestsPaused.toggle()
+                    } label: {
+                        Image(systemName: store.isRequestsPaused ? "play.fill" : "pause.fill")
+                    }
+                    .tint(store.isRequestsPaused ? .orange : nil)
+                    .help(
+                        store.isRequestsPaused
+                            ? "Resume live request updates"
+                            : "Freeze live request list"
+                    )
+
+                    Button {
+                        Task {
+                            await store.refreshConnections(
+                                filter: ConnectionFilter(activeOnly: false)
+                            )
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .help("Refresh requests")
+
+                    Button {
+                        if store.selectedConnection == nil {
+                            if let firstId = filteredConnections.first?.flowId {
+                                store.selectedFlowId = firstId
+                                showInspector = true
+                            }
+                        } else {
+                            showInspector.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "rectangle.bottomthird.inset.filled")
+                    }
+                    .accessibilityLabel(
+                        showInspector && store.selectedConnection != nil
+                            ? "Hide Flow Inspector"
+                            : "Show Flow Inspector"
+                    )
+                    .help(
+                        showInspector && store.selectedConnection != nil
+                            ? "Hide Flow Inspector"
+                            : "Show Flow Inspector"
                     )
                 }
-
-                VelumSearchField(
-                    prompt: "Filter host, client, rule",
-                    text: $searchText,
-                    width: 184,
-                    isFocused: $isSearchFocused
-                )
-
-                Button {
-                    store.isRequestsPaused.toggle()
-                } label: {
-                    Image(systemName: store.isRequestsPaused ? "play.fill" : "pause.fill")
-                }
-                .tint(store.isRequestsPaused ? .orange : nil)
-                .help(
-                    store.isRequestsPaused
-                        ? "Resume live request updates"
-                        : "Freeze live request list"
-                )
-
-                Button {
-                    Task {
-                        await store.refreshConnections(filter: ConnectionFilter(activeOnly: false))
-                    }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .help("Refresh requests")
-
-                Button {
-                    if store.selectedConnection == nil {
-                        if let firstId = filteredConnections.first?.flowId {
-                            store.selectedFlowId = firstId
-                            showInspector = true
-                        }
-                    } else {
-                        showInspector.toggle()
-                    }
-                } label: {
-                    Image(systemName: "rectangle.bottomthird.inset.filled")
-                }
-                .accessibilityLabel(
-                    showInspector && store.selectedConnection != nil
-                        ? "Hide Flow Inspector"
-                        : "Show Flow Inspector"
-                )
-                .help(
-                    showInspector && store.selectedConnection != nil
-                        ? "Hide Flow Inspector"
-                        : "Show Flow Inspector"
-                )
             }
         }
         #endif
         .task {
-            await store.refreshConnections(filter: ConnectionFilter(activeOnly: false))
+            if store.connections.isEmpty {
+                await store.refreshConnections(filter: ConnectionFilter(activeOnly: false))
+            }
+        }
+        .task(id: scope) {
+            guard scope == .dns else { return }
+            while !Task.isCancelled {
+                await store.refreshFakeIp(query: nil, limit: 500)
+                try? await Task.sleep(for: .seconds(3))
+            }
         }
         .onChange(of: navigation?.searchFocusGeneration ?? 0) { _, _ in
             isSearchFocused = true
@@ -345,7 +431,7 @@ public struct ActivityDashboardView: View {
                     DecisionInspectorView(
                         connection: selected,
                         liveRate: store.displayedFlowRates[selected.flowId],
-                        primaryInterface: store.overview?.primaryInterface,
+                        primaryInterface: store.livePrimaryInterface,
                         onCreateHostRule: { conn in
                             triggerRuleCreator(Self.makeFlowRuleSeed(for: conn))
                         },
@@ -380,6 +466,244 @@ public struct ActivityDashboardView: View {
                     .velumCanvasBackground()
                 }
             }
+        }
+    }
+
+    // MARK: - DNS Resolution View (`All | Active | DNS`)
+
+    private func flushDnsCache() {
+        guard !isFlushingDns else { return }
+        isFlushingDns = true
+        Task {
+            defer { isFlushingDns = false }
+            if let cleared = await store.flushDns() {
+                dnsFlushNotice = "Flushed \(cleared) cached DNS records"
+                try? await Task.sleep(for: .seconds(2.5))
+                if dnsFlushNotice == "Flushed \(cleared) cached DNS records" {
+                    dnsFlushNotice = nil
+                }
+            }
+        }
+    }
+
+    private func dnsRecordTypeTint(_ recordType: String) -> Color {
+        switch recordType.uppercased() {
+        case "A": return .blue
+        case "AAAA": return .purple
+        case "HOST": return .teal
+        default: return .secondary
+        }
+    }
+
+    private func dnsTtlLabel(for entry: FakeIpEntry) -> String {
+        if let ttl = entry.ttlSecs {
+            return "\(ttl)s"
+        }
+        return entry.kind == "Static [Host]" ? "Static" : "Pool"
+    }
+
+    private var dnsContentLayout: some View {
+        HStack(spacing: 0) {
+            #if os(macOS)
+            if showClientSidebar {
+                dnsCategorySidebar
+                    .frame(width: 196)
+                Divider()
+            }
+            #endif
+
+            VStack(spacing: 0) {
+                if let notice = dnsFlushNotice {
+                    HStack(spacing: VelumHIG.spacingSM) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                        Text(notice)
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Button {
+                            dnsFlushNotice = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, VelumHIG.spacingMD)
+                    .padding(.vertical, 6)
+                    .background(Color.green.opacity(0.10))
+                    Divider()
+                }
+
+                #if !os(macOS)
+                HStack(spacing: 8) {
+                    Picker("Category", selection: $dnsCategory) {
+                        ForEach(DnsCategory.allCases) { category in
+                            Text(category.rawValue).tag(category)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+
+                    Button(isFlushingDns ? "Flushing..." : "Flush DNS Cache") {
+                        flushDnsCache()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isFlushingDns)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                Divider()
+                #endif
+
+                dnsTableView
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    #if os(macOS)
+    private var dnsCategorySidebar: some View {
+        List {
+            ForEach(DnsCategory.allCases) { category in
+                let count = store.fakeIpEntries.filter { category.matches($0) }.count
+                let isSelected = dnsCategory == category
+                HStack(spacing: 6) {
+                    Image(systemName: category.symbolName)
+                        .font(.caption)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .frame(width: 15, height: 15)
+
+                    Text(category.rawValue)
+                        .font(.caption.weight(isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 2)
+
+                    Text("\(count)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                )
+                .contentShape(Rectangle())
+                .help("\(category.rawValue) (\(count))")
+                .onTapGesture { dnsCategory = category }
+            }
+        }
+        .listStyle(.sidebar)
+    }
+    #endif
+
+    @ViewBuilder
+    private var dnsTableView: some View {
+        let rows = filteredDnsEntries
+        if rows.isEmpty {
+            ContentUnavailableView("No Cached DNS Records", systemImage: "globe")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            #if os(macOS)
+            Table(rows) {
+                TableColumn("Domain") { entry in
+                    Text(entry.domain)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(entry.domain)
+                        .contextMenu { dnsRowContextMenu(entry) }
+                }
+                .width(min: 180, ideal: 280)
+
+                TableColumn("Type") { entry in
+                    CapabilityChip(entry.recordType, tint: dnsRecordTypeTint(entry.recordType))
+                        .contextMenu { dnsRowContextMenu(entry) }
+                }
+                .width(min: 52, ideal: 64, max: 78)
+
+                TableColumn("Resolved IP / Fake-IP") { entry in
+                    Text(entry.ip)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(entry.ip)
+                        .contextMenu { dnsRowContextMenu(entry) }
+                }
+                .width(min: 120, ideal: 170)
+
+                TableColumn("Source") { entry in
+                    Text(entry.source)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help("\(entry.kind): \(entry.source)")
+                        .contextMenu { dnsRowContextMenu(entry) }
+                }
+                .width(min: 110, ideal: 165)
+
+                TableColumn("TTL") { entry in
+                    Text(dnsTtlLabel(for: entry))
+                        .font(.system(size: 11.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .contextMenu { dnsRowContextMenu(entry) }
+                }
+                .width(min: 54, ideal: 68, max: 84)
+            }
+            .tableStyle(.inset(alternatesRowBackgrounds: true))
+            #else
+            List(rows) { entry in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(entry.domain)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            CapabilityChip(entry.recordType, tint: dnsRecordTypeTint(entry.recordType))
+                        }
+                        Text("\(entry.ip) \u{00B7} \(entry.source)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Text(dnsTtlLabel(for: entry))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .contextMenu { dnsRowContextMenu(entry) }
+            }
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private func dnsRowContextMenu(_ entry: FakeIpEntry) -> some View {
+        Button("Copy Domain") {
+            VelumClipboard.copy(entry.domain)
+        }
+        Button("Copy IP / Result") {
+            VelumClipboard.copy(entry.ip)
+        }
+        Divider()
+        Button("New Rule...") {
+            triggerRuleCreator(
+                HostLiteralClassifier.suggestedDomainRuleSeed(
+                    host: entry.domain,
+                    suggestedPolicy: "DIRECT"
+                )
+            )
         }
     }
 

@@ -208,10 +208,18 @@ public struct RulesDashboardView: View {
         }
         #endif
         .task {
-            await store.refreshCompiledProfile()
-            await store.refreshRuleStats(reset: false)
-            await store.refreshExternalResources(name: nil, fetchRemote: false)
-            await store.refreshTempRules()
+            if store.compiledProfile == nil {
+                await store.refreshCompiledProfile()
+            }
+            if store.ruleStats.isEmpty {
+                await store.refreshRuleStats(reset: false, silent: true)
+            }
+            if store.externalResources.isEmpty {
+                await store.refreshExternalResources(name: nil, fetchRemote: false)
+            }
+            if store.tempRules.isEmpty {
+                await store.refreshTempRules()
+            }
         }
         .onChange(of: navigation?.searchFocusGeneration ?? 0) { _, _ in
             isSearchFocused = true

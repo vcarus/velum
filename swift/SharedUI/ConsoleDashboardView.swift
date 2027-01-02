@@ -5,8 +5,8 @@ import AppKit
 import SwiftUI
 
 /// Pure real-time `Activity` console (`Cmd+1`) pairing two takeover cards (`System Proxy` and
-/// `Enhanced Mode`), a unified `Throughput + Connectivity` hero card with exact `HH:mm:ss`
-/// click-to-pin waveform focus, and a live `Active Session Activity` split band (`V008`, `V011`).
+/// `Enhanced Mode`), a full-width real-time `Throughput` waveform card with exact `HH:mm:ss`
+/// click-to-pin focus, and a live `Active Session Activity` split band (`V008`, `V011`).
 public struct ConsoleDashboardView: View {
     @Bindable public var store: VelumStore
     @Bindable public var navigation: VelumNavigationState
@@ -29,28 +29,12 @@ public struct ConsoleDashboardView: View {
         var id: String { name }
     }
 
-    @State private var preferences = VelumPreferences.shared
     @State private var rankingTab: LiveRankingTab = .clients
-    @State private var isBenchmarking: Bool = false
     @State private var copiedShellBanner: Bool = false
 
     public init(store: VelumStore, navigation: VelumNavigationState) {
         self.store = store
         self.navigation = navigation
-    }
-
-    private var visibleGroups: [ProxyGroupCard] {
-        store.policies.groups.filter { !$0.hidden }
-    }
-
-    private var primaryGroup: ProxyGroupCard? {
-        if store.activeOutboundMode == .global,
-           let target = store.activeGlobalPolicy,
-           let grp = visibleGroups.first(where: { $0.name == target })
-        {
-            return grp
-        }
-        return visibleGroups.first
     }
 
     private var isCaptiveBypassActive: Bool {
@@ -71,9 +55,75 @@ public struct ConsoleDashboardView: View {
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .velumCanvasBackground()
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker(
+                    "Outbound Mode",
+                    selection: Binding(
+                        get: { store.activeOutboundMode },
+                        set: { mode in Task { await store.setOutboundMode(mode) } }
+                    )
+                ) {
+                    Text("Direct").tag(OutboundMode.direct)
+                    Text("Rule").tag(OutboundMode.rule)
+                    Text("Global").tag(OutboundMode.global)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 168)
+            }
+
+            if store.activeOutboundMode == .global {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Menu {
+                        ForEach(store.globalPolicyCandidates, id: \.self) { candidate in
+                            Button {
+                                Task {
+                                    await store.setOutboundMode(.global, globalPolicy: candidate)
+                                }
+                            } label: {
+                                if candidate == (store.activeGlobalPolicy ?? "DIRECT") {
+                                    Label(candidate, systemImage: "checkmark")
+                                } else {
+                                    Text(candidate)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("Global: \(store.activeGlobalPolicy ?? "DIRECT")")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.primary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.primary.opacity(0.07))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Select Global Proxy target policy")
+                }
+            }
+        }
+        #endif
         .task {
-            await store.refreshOverview()
-            await store.refreshPolicies()
+            if store.overview == nil {
+                await store.refreshOverview()
+            }
+            if store.policies.groups.isEmpty {
+                await store.refreshPolicies()
+            }
             if store.connections.isEmpty {
                 await store.refreshConnections(filter: ConnectionFilter(activeOnly: false))
             }
@@ -90,7 +140,7 @@ public struct ConsoleDashboardView: View {
     }
 
     private var systemProxyCard: some View {
-        let sysEnabled = store.overview?.systemProxyEnabled ?? false
+        let sysEnabled = store.isSystemProxyEnabled
         return HStack(spacing: 10) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -150,11 +200,10 @@ public struct ConsoleDashboardView: View {
     }
 
     private var enhancedModeCard: some View {
-        let ov = store.overview
-        let enhEnabled = ov?.enhancedModeEnabled ?? false
+        let enhEnabled = store.isEnhancedModeEnabled
         let utunSummary: String = {
-            if let utun = ov?.utunInterface, !utun.isEmpty {
-                let mtuSuffix = ov?.utunMtu.map { " \u{00B7} MTU \($0)" } ?? ""
+            if let utun = store.liveUtunInterface, !utun.isEmpty {
+                let mtuSuffix = store.liveUtunMtu.map { " \u{00B7} MTU \($0)" } ?? ""
                 return "\(utun)\(mtuSuffix)"
             }
             return enhEnabled ? "Virtual interface active" : "Virtual interface inactive"
@@ -220,24 +269,12 @@ public struct ConsoleDashboardView: View {
         .velumPane(padding: 12)
     }
 
-    // MARK: - Row 2: Unified Real-Time Throughput + Outbound Mode & Connectivity Hero Card
+    // MARK: - Row 2: Full-Width Real-Time Throughput Waveform Hero Card
 
     private var unifiedHeroCard: some View {
-        GeometryReader { geo in
-            let innerWidth = max(geo.size.width - 28, 320)
-            let leftWidth = max(innerWidth * 0.64 - 12, 240)
-            let rightWidth = max(innerWidth - leftWidth - 25, 190)
-
-            HStack(spacing: 12) {
-                waveformSection
-                    .frame(width: leftWidth, height: max(geo.size.height - 28, 120))
-                Divider()
-                connectivitySection
-                    .frame(width: rightWidth, height: max(geo.size.height - 28, 120))
-            }
+        waveformSection
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .velumPane(padding: 14)
-        }
     }
 
     private var waveformSection: some View {
@@ -282,82 +319,8 @@ public struct ConsoleDashboardView: View {
                 }
 
                 Spacer(minLength: 4)
-            }
-            .lineLimit(1)
-            .minimumScaleFactor(0.85)
 
-            MonotoneWaveformCanvas(
-                uploadSamples: upSamples,
-                downloadSamples: downSamples,
-                latestSampleSeq: ov?.sparklineSampleSeq ?? 0,
-                latestSampleUnixSecs: ov?.sparklineLatestUnixSecs ?? 0,
-                uploadColor: uploadCoral,
-                downloadColor: .blue
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    /// Resolves the transitive selected leaf member for nested `[Proxy Group]` chains so `Active
-    /// Policy` displays the actual measured leaf RTT instead of `--` (`V011`).
-    private func resolveTransitiveSelectedMember(
-        in group: ProxyGroupCard
-    ) -> (displayName: String, member: GroupMemberStatus?) {
-        let groupsByName = Dictionary(
-            uniqueKeysWithValues: store.policies.groups.map { ($0.name, $0) }
-        )
-        var visited: Set<String> = [group.name]
-        var currentGroup = group
-        var displayName = group.selected ?? group.name
-
-        for _ in 0..<8 {
-            guard let sel = currentGroup.selected else { return (displayName, nil) }
-            displayName = sel
-            let directMember = currentGroup.members.first(where: { $0.name == sel })
-            if let directMember,
-               directMember.tcpRttMs != nil || directMember.lastProbeFailed || directMember.inCooldown
-            {
-                return (displayName, directMember)
-            }
-            if let nested = groupsByName[sel], visited.insert(nested.name).inserted {
-                currentGroup = nested
-                continue
-            }
-            return (displayName, directMember)
-        }
-        return (displayName, nil)
-    }
-
-    private var connectivitySection: some View {
-        let ov = store.overview
-        let proxyDomain = VelumLatencyClassifier.Domain.proxyBenchmark(
-            goodMs: preferences.proxyGoodRttMs,
-            warnMs: preferences.proxyWarnRttMs
-        )
-        let resolvedPrimary: (displayName: String, member: GroupMemberStatus?)? = primaryGroup.map {
-            resolveTransitiveSelectedMember(in: $0)
-        }
-        let activeMember = resolvedPrimary?.member
-        let activeState = VelumLatencyClassifier.classify(
-            rttMs: activeMember?.tcpRttMs,
-            failed: activeMember?.lastProbeFailed ?? false,
-            inCooldown: activeMember?.inCooldown ?? false,
-            isProbing: isBenchmarking,
-            domain: proxyDomain
-        )
-        let tier1State = VelumLatencyClassifier.classify(
-            rttMs: ov?.tier1DnsRttMs,
-            domain: .connectivityQuality
-        )
-        let tier2State = VelumLatencyClassifier.classify(
-            rttMs: ov?.tier2DnsRttMs,
-            domain: proxyDomain
-        )
-
-        return VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 6) {
-                VelumSectionEyebrow("Outbound Mode")
-
+                #if !os(macOS)
                 Picker(
                     "Outbound Mode",
                     selection: Binding(
@@ -372,104 +335,21 @@ public struct ConsoleDashboardView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .controlSize(.small)
+                .frame(width: 168)
+                #endif
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
 
-            Divider()
-
-            VStack(spacing: 8) {
-                switch store.activeOutboundMode {
-                case .direct:
-                    HStack {
-                        Text("Active Route")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        CapabilityChip("DIRECT", tint: .teal)
-                    }
-                case .global:
-                    HStack {
-                        Text("Global Proxy")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Menu {
-                            ForEach(store.globalPolicyCandidates, id: \.self) { candidate in
-                                Button {
-                                    Task {
-                                        await store.setOutboundMode(
-                                            .global,
-                                            globalPolicy: candidate
-                                        )
-                                    }
-                                } label: {
-                                    if candidate == (store.activeGlobalPolicy ?? "DIRECT") {
-                                        Label(candidate, systemImage: "checkmark")
-                                    } else {
-                                        Text(candidate)
-                                    }
-                                }
-                            }
-                        } label: {
-                            Text(store.activeGlobalPolicy ?? "DIRECT")
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                        }
-                        .controlSize(.small)
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                case .rule:
-                    let activePolicyTitle = resolvedPrimary.map {
-                        "Active Policy (\($0.displayName))"
-                    } ?? "Active Policy"
-                    HStack {
-                        Text(activePolicyTitle)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            #if !os(tvOS)
-                            .help(activePolicyTitle)
-                            #endif
-                        Spacer(minLength: 4)
-                        VelumLatencyPillView(state: activeState, untestedPlaceholder: "--")
-                        Button(isBenchmarking ? "..." : "Test") {
-                            runPrimaryBenchmark()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .disabled(isBenchmarking || primaryGroup == nil)
-                    }
-                }
-
-                healthRow(title: "Connectivity (DoQ)", state: tier1State)
-                healthRow(title: "Rule DNS", state: tier2State)
-            }
-
-            Spacer(minLength: 0)
-        }
-    }
-
-    private func healthRow(title: String, state: VelumLatencyClassifier.BadgeState) -> some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer()
-            VelumLatencyPillView(state: state, untestedPlaceholder: "--")
-        }
-    }
-
-    private func runPrimaryBenchmark() {
-        guard let group = primaryGroup else { return }
-        isBenchmarking = true
-        Task {
-            defer { isBenchmarking = false }
-            _ = await store.testGroupLatency(group: group.name, udp: false)
+            MonotoneWaveformCanvas(
+                uploadSamples: upSamples,
+                downloadSamples: downSamples,
+                latestSampleSeq: ov?.sparklineSampleSeq ?? 0,
+                latestSampleUnixSecs: ov?.sparklineLatestUnixSecs ?? 0,
+                uploadColor: uploadCoral,
+                downloadColor: .blue
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 

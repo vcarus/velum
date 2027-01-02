@@ -3191,16 +3191,51 @@ public struct ConfigDiffReport: Codable, Sendable, Equatable {
     }
 }
 
-/// Fake-IP pool entry matching `velum_control::FakeIpEntry`.
+/// DNS resolution or Fake-IP pool entry matching `velum_control::FakeIpEntry`.
 public struct FakeIpEntry: Codable, Sendable, Equatable, Identifiable {
     public var ip: String
     public var domain: String
+    public var kind: String
+    public var recordType: String
+    public var source: String
+    public var ttlSecs: UInt64?
 
-    public var id: String { ip }
+    public var id: String { "\(kind)|\(recordType)|\(domain)|\(ip)" }
 
-    public init(ip: String, domain: String) {
+    private enum CodingKeys: String, CodingKey {
+        case ip
+        case domain
+        case kind
+        case recordType = "record_type"
+        case source
+        case ttlSecs = "ttl_secs"
+    }
+
+    public init(
+        ip: String,
+        domain: String,
+        kind: String = "Fake-IP",
+        recordType: String = "A",
+        source: String = "Fake-IP Pool",
+        ttlSecs: UInt64? = nil
+    ) {
         self.ip = ip
         self.domain = domain
+        self.kind = kind
+        self.recordType = recordType
+        self.source = source
+        self.ttlSecs = ttlSecs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ip = try container.decode(String.self, forKey: .ip)
+        self.domain = try container.decode(String.self, forKey: .domain)
+        self.kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "Fake-IP"
+        self.recordType = try container.decodeIfPresent(String.self, forKey: .recordType) ?? "A"
+        self.source =
+            try container.decodeIfPresent(String.self, forKey: .source) ?? "Fake-IP Pool"
+        self.ttlSecs = try container.decodeIfPresent(UInt64.self, forKey: .ttlSecs)
     }
 }
 

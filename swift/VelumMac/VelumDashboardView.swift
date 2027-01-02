@@ -114,7 +114,7 @@ public struct VelumDashboardView: View {
         switch section {
         case .diagnostics:
             HStack(spacing: 5) {
-                if let reloadErr = store.overview?.lastReloadError, !reloadErr.isEmpty {
+                if let reloadErr = store.lastReloadErrorMessage, !reloadErr.isEmpty {
                     Circle()
                         .fill(Color.orange)
                         .frame(width: 6.5, height: 6.5)
@@ -326,7 +326,7 @@ public struct VelumDashboardView: View {
             ) {
                 Task { await store.emergencyDisarmViaHelper() }
             }
-        } else if let reloadErr = store.overview?.lastReloadError, !reloadErr.isEmpty {
+        } else if let reloadErr = store.lastReloadErrorMessage, !reloadErr.isEmpty {
             bannerRow(
                 tint: .orange,
                 solidBackground: false,

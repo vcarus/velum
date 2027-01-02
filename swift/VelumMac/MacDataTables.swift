@@ -326,6 +326,9 @@ public struct MacRequestsTableView: NSViewRepresentable {
         private var rawRows: [ConnectionSnapshot] = []
         private var displayedRows: [ConnectionSnapshot] = []
         private var activeSortDescriptors: [NSSortDescriptor] = []
+        private var lastFlowRates: [UInt64: FlowRateSample] = [:]
+        private var lastAppearanceName: NSAppearance.Name? = nil
+        private var hasLoadedOnce: Bool = false
         private var isApplyingProgrammaticSelection = false
         private var contextConnection: ConnectionSnapshot?
 
@@ -348,19 +351,39 @@ public struct MacRequestsTableView: NSViewRepresentable {
         }
 
         func update(rows: [ConnectionSnapshot], selectedFlowId: UInt64?) {
+            let rates = store.displayedFlowRates
+            let nextDisplayed = sortedRows(from: rows, rates: rates)
+            let currentAppearance = tableView?.effectiveAppearance.bestMatch(
+                from: [.darkAqua, .aqua]
+            )
+            let needsReload =
+                !hasLoadedOnce
+                || nextDisplayed != displayedRows
+                || rates != lastFlowRates
+                || currentAppearance != lastAppearanceName
+
             rawRows = rows
-            rebuildSortedRows()
-            reloadPreservingScrollAndSelection(selectedFlowId: selectedFlowId)
+            displayedRows = nextDisplayed
+            lastFlowRates = rates
+            lastAppearanceName = currentAppearance
+            hasLoadedOnce = true
+
+            if needsReload {
+                reloadPreservingScrollAndSelection(selectedFlowId: selectedFlowId)
+            } else {
+                syncSelectionIfNeeded(selectedFlowId: selectedFlowId)
+            }
         }
 
-        private func rebuildSortedRows() {
+        private func sortedRows(
+            from source: [ConnectionSnapshot],
+            rates: [UInt64: FlowRateSample]
+        ) -> [ConnectionSnapshot] {
             guard let descriptor = activeSortDescriptors.first, let key = descriptor.key else {
-                displayedRows = rawRows
-                return
+                return source
             }
             let asc = descriptor.ascending
-            let rates = store.displayedFlowRates
-            displayedRows = rawRows.sorted { lhs, rhs in
+            return source.sorted { lhs, rhs in
                 if lhs.flowId == rhs.flowId { return false }
                 let (a, b) = asc ? (lhs, rhs) : (rhs, lhs)
                 switch key {
@@ -401,6 +424,24 @@ public struct MacRequestsTableView: NSViewRepresentable {
             }
         }
 
+        private func syncSelectionIfNeeded(selectedFlowId: UInt64?) {
+            guard let tableView else { return }
+            let currentSelectedFlowId: UInt64? = {
+                let idx = tableView.selectedRow
+                return displayedRows.indices.contains(idx) ? displayedRows[idx].flowId : nil
+            }()
+            guard currentSelectedFlowId != selectedFlowId else { return }
+            isApplyingProgrammaticSelection = true
+            if let selectedFlowId,
+               let idx = displayedRows.firstIndex(where: { $0.flowId == selectedFlowId })
+            {
+                tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+            } else {
+                tableView.deselectAll(nil)
+            }
+            isApplyingProgrammaticSelection = false
+        }
+
         private func reloadPreservingScrollAndSelection(selectedFlowId: UInt64?) {
             guard let tableView else { return }
             let savedOrigin = scrollView?.contentView.bounds.origin
@@ -434,7 +475,9 @@ public struct MacRequestsTableView: NSViewRepresentable {
             sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]
         ) {
             activeSortDescriptors = tableView.sortDescriptors
-            rebuildSortedRows()
+            let rates = store.displayedFlowRates
+            displayedRows = sortedRows(from: rawRows, rates: rates)
+            lastFlowRates = rates
             reloadPreservingScrollAndSelection(selectedFlowId: store.selectedFlowId)
         }
 
@@ -973,6 +1016,8 @@ public struct MacRulesTableView: NSViewRepresentable {
         private var rawRows: [CompiledRuleTableRow] = []
         private var displayedRows: [CompiledRuleTableRow] = []
         private var activeSortDescriptors: [NSSortDescriptor] = []
+        private var lastAppearanceName: NSAppearance.Name? = nil
+        private var hasLoadedOnce: Bool = false
         private var contextRow: CompiledRuleTableRow?
 
         private let monoRegular = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
@@ -995,13 +1040,25 @@ public struct MacRulesTableView: NSViewRepresentable {
         }
 
         func update(rows: [CompiledRuleTableRow]) {
+            let nextDisplayed = sortedRows(from: rows)
+            let currentAppearance = tableView?.effectiveAppearance.bestMatch(
+                from: [.darkAqua, .aqua]
+            )
+            let needsReload =
+                !hasLoadedOnce
+                || nextDisplayed != displayedRows
+                || currentAppearance != lastAppearanceName
+            rawRows = rows
+            guard needsReload else { return }
+
             let previousSelectedId: String? = {
                 guard let tableView else { return nil }
                 let idx = tableView.selectedRow
                 return displayedRows.indices.contains(idx) ? displayedRows[idx].id : nil
             }()
-            rawRows = rows
-            rebuildSortedRows()
+            displayedRows = nextDisplayed
+            lastAppearanceName = currentAppearance
+            hasLoadedOnce = true
             guard let tableView else { return }
             let savedOrigin = scrollView?.contentView.bounds.origin
             tableView.reloadData()
@@ -1016,13 +1073,12 @@ public struct MacRulesTableView: NSViewRepresentable {
             }
         }
 
-        private func rebuildSortedRows() {
+        private func sortedRows(from source: [CompiledRuleTableRow]) -> [CompiledRuleTableRow] {
             guard let descriptor = activeSortDescriptors.first, let key = descriptor.key else {
-                displayedRows = rawRows
-                return
+                return source
             }
             let asc = descriptor.ascending
-            displayedRows = rawRows.sorted { lhs, rhs in
+            return source.sorted { lhs, rhs in
                 if lhs.orderNumber == rhs.orderNumber && lhs.id == rhs.id { return false }
                 let (a, b) = asc ? (lhs, rhs) : (rhs, lhs)
                 switch key {
@@ -1061,7 +1117,7 @@ public struct MacRulesTableView: NSViewRepresentable {
                 return displayedRows.indices.contains(idx) ? displayedRows[idx].id : nil
             }()
             activeSortDescriptors = tableView.sortDescriptors
-            rebuildSortedRows()
+            displayedRows = sortedRows(from: rawRows)
             tableView.reloadData()
             if let selectedId,
                let idx = displayedRows.firstIndex(where: { $0.id == selectedId })
@@ -1420,6 +1476,7 @@ public struct MacLogsTableView: NSViewRepresentable {
         weak var scrollView: NSScrollView?
 
         private var displayedEntries: [LogEntry] = []
+        private var lastAppearanceName: NSAppearance.Name? = nil
         private var hasPerformedInitialTail = false
         private var contextEntry: LogEntry?
 
@@ -1433,7 +1490,12 @@ public struct MacLogsTableView: NSViewRepresentable {
 
         func update(entries: [LogEntry]) {
             let chronological = entries.sorted { $0.seq < $1.seq }
-            let changed = chronological != displayedEntries
+            let currentAppearance = tableView?.effectiveAppearance.bestMatch(
+                from: [.darkAqua, .aqua]
+            )
+            let changed =
+                chronological != displayedEntries
+                || currentAppearance != lastAppearanceName
             guard changed || !hasPerformedInitialTail else { return }
 
             let shouldAutoTail: Bool = {
@@ -1451,6 +1513,7 @@ public struct MacLogsTableView: NSViewRepresentable {
             let savedOrigin = scrollView?.contentView.bounds.origin
 
             displayedEntries = chronological
+            lastAppearanceName = currentAppearance
             guard let tableView else { return }
             tableView.reloadData()
 

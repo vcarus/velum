@@ -37,9 +37,8 @@ public struct MacCommandPaletteView: View {
 
     private var allCommands: [PaletteCommand] {
         var items: [PaletteCommand] = []
-        let overview = store.overview
-        let sysOn = overview?.systemProxyEnabled ?? false
-        let enhOn = overview?.enhancedModeEnabled ?? false
+        let sysOn = store.isSystemProxyEnabled
+        let enhOn = store.isEnhancedModeEnabled
 
         // 1. Core runtime actions
         items.append(

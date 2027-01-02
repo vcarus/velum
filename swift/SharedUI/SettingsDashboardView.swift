@@ -160,6 +160,8 @@ public struct SettingsDashboardView: View {
     @State private var excludeSimpleHostnames: Bool = false
     @State private var coverDomain: String = ""
     @State private var copiedLink: String? = nil
+    @State private var cachedQrLink: String? = nil
+    @State private var cachedQrImage: Image? = nil
 
     // Tab 3: Virtual Interface
     @State private var ipv6: Bool = false
@@ -197,20 +199,30 @@ public struct SettingsDashboardView: View {
         self.usesExternalToolbarTabs = usesExternalToolbarTabs
     }
 
-    @ViewBuilder
-    private var activeTabContent: some View {
-        switch navigation.settingsTab {
-        case .general:
-            generalTab
-        case .accessPorts:
-            listenersAndBypassTab
-        case .virtualInterface:
-            virtualInterfaceTab
-        case .dnsHosts:
-            dnsAndPolicyTab
-        case .appearance:
-            appearanceTab
+    /// Keeps all 5 grouped `Form` panes pre-mounted inside a `ZStack` so switching macOS Settings
+    /// toolbar tabs avoids tearing down and rebuilding AppKit's `NSScrollView`/`NSCollectionView`
+    /// hierarchy (`V011`).
+    private var preMountedTabsStack: some View {
+        ZStack {
+            settingsTabPane(.general) { generalTab }
+            settingsTabPane(.accessPorts) { listenersAndBypassTab }
+            settingsTabPane(.virtualInterface) { virtualInterfaceTab }
+            settingsTabPane(.dnsHosts) { dnsAndPolicyTab }
+            settingsTabPane(.appearance) { appearanceTab }
         }
+    }
+
+    @ViewBuilder
+    private func settingsTabPane<Content: View>(
+        _ tab: SettingsSectionTab,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let isActive = navigation.settingsTab == tab
+        content()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .opacity(isActive ? 1 : 0)
+            .allowsHitTesting(isActive)
+            .accessibilityHidden(!isActive)
     }
 
     public var body: some View {
@@ -236,7 +248,7 @@ public struct SettingsDashboardView: View {
             }
 
             if usesExternalToolbarTabs {
-                activeTabContent
+                preMountedTabsStack
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 TabView(selection: $navigation.settingsTab) {
@@ -301,12 +313,34 @@ public struct SettingsDashboardView: View {
         }
         #endif
         .task {
-            await store.refreshCompiledProfile()
-            await store.refreshDaemonSettings()
-            await store.refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
-            await store.refreshEnginePerformance()
             syncLaunchAtLoginStatus()
-            hydrate()
+            if store.compiledProfile != nil || store.daemonSettings != nil {
+                hydrate()
+            }
+            updateCachedQrCode(for: store.telegramLinks?.links.first)
+
+            var fetchedProfileOrSettings = false
+            if store.compiledProfile == nil {
+                await store.refreshCompiledProfile()
+                fetchedProfileOrSettings = true
+            }
+            if store.daemonSettings == nil {
+                await store.refreshDaemonSettings()
+                fetchedProfileOrSettings = true
+            }
+            if store.telegramLinks == nil {
+                await store.refreshTelegramLinks(regenerateSecret: false, coverDomain: nil)
+                updateCachedQrCode(for: store.telegramLinks?.links.first)
+            }
+            if store.enginePerformance == nil {
+                await store.refreshEnginePerformance(silent: true)
+            }
+            if fetchedProfileOrSettings || !hydrated {
+                hydrate()
+            }
+        }
+        .onChange(of: store.telegramLinks?.links.first) { _, next in
+            updateCachedQrCode(for: next)
         }
         .onChange(of: navigation.settingsTab) { _, _ in
             if let activeField = focusedField {
@@ -594,9 +628,7 @@ public struct SettingsDashboardView: View {
                         }
                     }
 
-                    if let first = tg.links.first,
-                       let qrImage = QRCodeGenerator.generateSwiftUIImage(from: first, scale: 4)
-                    {
+                    if let qrImage = cachedQrImage {
                         HStack {
                             qrImage
                                 .frame(width: 92, height: 92)
@@ -1235,6 +1267,16 @@ public struct SettingsDashboardView: View {
             Text(value)
                 .font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private func updateCachedQrCode(for link: String?) {
+        guard link != cachedQrLink else { return }
+        cachedQrLink = link
+        if let link, !link.isEmpty {
+            cachedQrImage = QRCodeGenerator.generateSwiftUIImage(from: link, scale: 4)
+        } else {
+            cachedQrImage = nil
         }
     }
 

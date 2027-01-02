@@ -24,7 +24,27 @@ public struct FlowRateSample: Sendable, Equatable {
 @MainActor
 @Observable
 public final class VelumStore {
-    public var overview: OverviewSnapshot?
+    public var overview: OverviewSnapshot? {
+        didSet {
+            applyOverviewSnapshot(overview)
+        }
+    }
+    /// Fine-grained equality-guarded slices of `overview` so 1 Hz uptime/throughput ticks never
+    /// invalidate unrelated views (`V011`).
+    public private(set) var activeOutboundMode: OutboundMode = .rule
+    public private(set) var activeGlobalPolicy: String? = nil
+    public private(set) var isSystemProxyEnabled: Bool = false
+    public private(set) var isEnhancedModeEnabled: Bool = false
+    public private(set) var liveUtunInterface: String? = nil
+    public private(set) var liveUtunMtu: UInt16? = nil
+    public private(set) var livePrimaryInterface: String? = nil
+    public private(set) var lastReloadErrorMessage: String? = nil
+    private var hasOverviewSnapshot: Bool = false
+    private var overviewActiveProfile: String? = nil
+    private var overviewHttpListen: String? = nil
+    private var overviewSocks5Listen: String? = nil
+    private var overviewLockdownState: LockdownState = .disarmed
+    private var overviewPfAnchorActive: Bool? = nil
     public var policies: PoliciesSnapshot = PoliciesSnapshot()
     public var connections: [ConnectionSnapshot] = []
     public var selectedFlowId: UInt64?
@@ -133,13 +153,13 @@ public final class VelumStore {
     /// Effective lockdown state taking `helper-admin.sock` fallback into account when `velumd` is
     /// offline so `LockdownHold` is never masked (V001).
     public var effectiveLockdownState: LockdownState {
-        if daemonReachable, let overview {
-            return overview.lockdownState
+        if daemonReachable, hasOverviewSnapshot {
+            return overviewLockdownState
         }
         if let helperFallbackMode {
             return helperFallbackMode.asControlLockdownState
         }
-        return overview?.lockdownState ?? .disarmed
+        return overviewLockdownState
     }
 
     /// Returns `true` when the host is currently held in fail-closed `LockdownHold`.
@@ -150,7 +170,7 @@ public final class VelumStore {
     /// Effective pf anchor status using `helper-admin.sock` fallback when `velumd` is unreachable
     /// so offline emergency disarm reflects immediately (V001).
     public var effectivePfAnchorActive: Bool {
-        daemonReachable ? (overview?.pfAnchorActive ?? helperPfAnchorLoaded) : helperPfAnchorLoaded
+        daemonReachable ? (overviewPfAnchorActive ?? helperPfAnchorLoaded) : helperPfAnchorLoaded
     }
 
     /// Clears the user-facing action error banner without affecting transport `connectionError`.
@@ -166,7 +186,7 @@ public final class VelumStore {
 
     /// Active profile name derived from `overview` or `profiles`.
     public var activeProfileName: String {
-        if let name = overview?.activeProfile, !name.isEmpty {
+        if let name = overviewActiveProfile, !name.isEmpty {
             return name
         }
         if let active = profiles.first(where: { $0.active }) {
@@ -175,26 +195,62 @@ public final class VelumStore {
         return rawProfileName
     }
 
-    /// Active global outbound routing mode (`rule`, `global`, or `direct`).
-    public var activeOutboundMode: OutboundMode {
-        overview?.outboundMode ?? .rule
-    }
-
-    /// Active target policy name used when `activeOutboundMode == .global`.
-    public var activeGlobalPolicy: String? {
-        overview?.globalPolicy
-    }
-
     /// Primary local HTTP proxy endpoint (`host:port`) from `overview` or compiled profile.
     public var primaryHttpListen: String {
-        let raw = overview?.httpListen ?? compiledProfile?.general.httpListen ?? "127.0.0.1:23333"
+        let raw = overviewHttpListen ?? compiledProfile?.general.httpListen ?? "127.0.0.1:23333"
         return raw.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? "127.0.0.1:23333"
     }
 
     /// Primary local SOCKS5 proxy endpoint (`host:port`) from `overview` or compiled profile.
     public var primarySocks5Listen: String {
-        let raw = overview?.socks5Listen ?? compiledProfile?.general.socks5Listen ?? "127.0.0.1:1080"
+        let raw = overviewSocks5Listen ?? compiledProfile?.general.socks5Listen ?? "127.0.0.1:1080"
         return raw.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? "127.0.0.1:1080"
+    }
+
+    /// Synchronizes all equality-guarded fine-grained properties from `snapshot` so unchanged
+    /// fields emit zero `@Observable` invalidations on 1 Hz ticks (`V011`).
+    private func applyOverviewSnapshot(_ snapshot: OverviewSnapshot?) {
+        let hasSnapshot = snapshot != nil
+        if hasOverviewSnapshot != hasSnapshot { hasOverviewSnapshot = hasSnapshot }
+
+        let nextMode = snapshot?.outboundMode ?? .rule
+        if activeOutboundMode != nextMode { activeOutboundMode = nextMode }
+
+        let nextGlobal = snapshot?.globalPolicy
+        if activeGlobalPolicy != nextGlobal { activeGlobalPolicy = nextGlobal }
+
+        let nextSysProxy = snapshot?.systemProxyEnabled ?? false
+        if isSystemProxyEnabled != nextSysProxy { isSystemProxyEnabled = nextSysProxy }
+
+        let nextEnhanced = snapshot?.enhancedModeEnabled ?? false
+        if isEnhancedModeEnabled != nextEnhanced { isEnhancedModeEnabled = nextEnhanced }
+
+        let nextUtun = snapshot?.utunInterface
+        if liveUtunInterface != nextUtun { liveUtunInterface = nextUtun }
+
+        let nextMtu = snapshot?.utunMtu
+        if liveUtunMtu != nextMtu { liveUtunMtu = nextMtu }
+
+        let nextPrimaryIf = snapshot?.primaryInterface
+        if livePrimaryInterface != nextPrimaryIf { livePrimaryInterface = nextPrimaryIf }
+
+        let nextReloadErr = snapshot?.lastReloadError
+        if lastReloadErrorMessage != nextReloadErr { lastReloadErrorMessage = nextReloadErr }
+
+        let nextProfile = snapshot?.activeProfile
+        if overviewActiveProfile != nextProfile { overviewActiveProfile = nextProfile }
+
+        let nextHttp = snapshot?.httpListen
+        if overviewHttpListen != nextHttp { overviewHttpListen = nextHttp }
+
+        let nextSocks5 = snapshot?.socks5Listen
+        if overviewSocks5Listen != nextSocks5 { overviewSocks5Listen = nextSocks5 }
+
+        let nextLockdown = snapshot?.lockdownState ?? .disarmed
+        if overviewLockdownState != nextLockdown { overviewLockdownState = nextLockdown }
+
+        let nextPfAnchor = snapshot?.pfAnchorActive
+        if overviewPfAnchorActive != nextPfAnchor { overviewPfAnchorActive = nextPfAnchor }
     }
 
     /// Ready-to-paste POSIX shell export command pointing at Velum's local HTTP and SOCKS5 ports.
@@ -251,8 +307,7 @@ public final class VelumStore {
                     // Headless menu-bar residency: poll every 1s only when live speed is visible
                     // and traffic takeover is active; drop to 5s when inactive or icon-only.
                     let activeTraffic =
-                        (self.overview?.systemProxyEnabled ?? false)
-                        || (self.overview?.enhancedModeEnabled ?? false)
+                        self.isSystemProxyEnabled || self.isEnhancedModeEnabled
                     let showSpeed = VelumPreferences.shared.showSpeedInMenuBar && activeTraffic
                     if showSpeed || !self.daemonReachable || tick % 5 == 0 {
                         await self.refreshOverview()
@@ -361,10 +416,12 @@ public final class VelumStore {
             switch response {
             case let .overview(snapshot):
                 overview = snapshot
-                daemonReachable = true
-                helperFallbackMode = nil
-                helperPfAnchorLoaded = snapshot.pfAnchorActive
-                connectionError = nil
+                if !daemonReachable { daemonReachable = true }
+                if helperFallbackMode != nil { helperFallbackMode = nil }
+                if helperPfAnchorLoaded != snapshot.pfAnchorActive {
+                    helperPfAnchorLoaded = snapshot.pfAnchorActive
+                }
+                if connectionError != nil { connectionError = nil }
             case let .error(code, message):
                 daemonReachable = true
                 connectionError = "Daemon error (\(code.rawValue)): \(message)"
@@ -431,12 +488,26 @@ public final class VelumStore {
 
     public func setOutboundMode(_ mode: OutboundMode, globalPolicy: String? = nil) async {
         overviewGeneration &+= 1
+        let previousMode = activeOutboundMode
+        let previousPolicy = activeGlobalPolicy
+        if activeOutboundMode != mode {
+            activeOutboundMode = mode
+        }
+        if let globalPolicy, activeGlobalPolicy != globalPolicy {
+            activeGlobalPolicy = globalPolicy
+        }
         do {
             let response = try await controlTransport.send(
                 .setOutboundMode(mode: mode, globalPolicy: globalPolicy)
             )
             switch response {
             case let .outboundModeUpdated(updatedMode, updatedPolicy):
+                if activeOutboundMode != updatedMode {
+                    activeOutboundMode = updatedMode
+                }
+                if activeGlobalPolicy != updatedPolicy {
+                    activeGlobalPolicy = updatedPolicy
+                }
                 if var current = overview {
                     current.outboundMode = updatedMode
                     current.globalPolicy = updatedPolicy
@@ -445,11 +516,29 @@ public final class VelumStore {
                 lastError = nil
                 await refreshOverview()
             case let .error(code, message):
+                if activeOutboundMode != previousMode {
+                    activeOutboundMode = previousMode
+                }
+                if activeGlobalPolicy != previousPolicy {
+                    activeGlobalPolicy = previousPolicy
+                }
                 lastError = "Failed to change outbound mode (\(code.rawValue)): \(message)"
             default:
+                if activeOutboundMode != previousMode {
+                    activeOutboundMode = previousMode
+                }
+                if activeGlobalPolicy != previousPolicy {
+                    activeGlobalPolicy = previousPolicy
+                }
                 lastError = "Unexpected response to set_outbound_mode"
             }
         } catch {
+            if activeOutboundMode != previousMode {
+                activeOutboundMode = previousMode
+            }
+            if activeGlobalPolicy != previousPolicy {
+                activeGlobalPolicy = previousPolicy
+            }
             if isDisconnectError(error) {
                 daemonReachable = false
             }
@@ -585,14 +674,19 @@ public final class VelumStore {
             let response = try await controlTransport.send(.listPolicies)
             switch response {
             case let .policies(snapshot):
-                policies = snapshot
-                avoidedPolicies = Array(
+                if policies != snapshot {
+                    policies = snapshot
+                }
+                let nextAvoided = Array(
                     Set(
                         snapshot.proxies.filter(\.avoided).map(\.name)
                             + snapshot.groups.flatMap { $0.members.filter(\.avoided).map(\.name) }
                     )
                 ).sorted()
-                daemonReachable = true
+                if avoidedPolicies != nextAvoided {
+                    avoidedPolicies = nextAvoided
+                }
+                if !daemonReachable { daemonReachable = true }
             case let .error(code, message):
                 let msg = "Failed to load policies (\(code.rawValue)): \(message)"
                 if silent {
@@ -612,7 +706,20 @@ public final class VelumStore {
     }
 
     public func selectGroupMember(group: String, member: String) async {
-        await performControlMutation(.selectGroupMember(group: group, member: member))
+        let groupIndex = policies.groups.firstIndex(where: { $0.name == group })
+        let previousSelected = groupIndex.map { policies.groups[$0].selected }
+        if let groupIndex, policies.groups[groupIndex].selected != member {
+            policies.groups[groupIndex].selected = member
+        }
+        let ok = await performControlMutation(.selectGroupMember(group: group, member: member))
+        if !ok,
+           let groupIndex,
+           let previousSelected,
+           policies.groups.indices.contains(groupIndex),
+           policies.groups[groupIndex].name == group
+        {
+            policies.groups[groupIndex].selected = previousSelected
+        }
         await refreshPolicies()
     }
 
@@ -726,7 +833,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.listProfiles)
             switch response {
             case let .profiles(list):
-                profiles = list
+                if profiles != list {
+                    profiles = list
+                }
             case let .error(code, message):
                 lastError = "Failed to list profiles (\(code.rawValue)): \(message)"
             default:
@@ -745,7 +854,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.switchProfile(name: name))
             switch response {
             case let .compiledProfile(view):
-                compiledProfile = view
+                if compiledProfile != view {
+                    compiledProfile = view
+                }
                 lastError = nil
                 // Clear dirty flag before force-reloading so Profile A's draft never overwrites B.
                 rawProfileDirty = false
@@ -779,7 +890,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.reloadProfile)
             switch response {
             case let .compiledProfile(view):
-                compiledProfile = view
+                if compiledProfile != view {
+                    compiledProfile = view
+                }
                 lastError = nil
                 await refreshRawProfile(force: true)
                 await refreshOverview()
@@ -812,7 +925,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.getDaemonSettings)
             switch response {
             case let .daemonSettings(settings):
-                daemonSettings = settings
+                if daemonSettings != settings {
+                    daemonSettings = settings
+                }
             case let .error(code, message):
                 lastError = "Failed to load daemon settings (\(code.rawValue)): \(message)"
             default:
@@ -834,7 +949,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.updateDaemonSettings(patch))
             switch response {
             case let .daemonSettings(settings):
-                daemonSettings = settings
+                if daemonSettings != settings {
+                    daemonSettings = settings
+                }
                 lastError = nil
                 if patch.profileDir != nil {
                     rawProfileDirty = false
@@ -866,7 +983,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.createProfile(name: name))
             switch response {
             case let .profiles(list):
-                profiles = list
+                if profiles != list {
+                    profiles = list
+                }
                 lastError = nil
                 return true
             case let .error(code, message):
@@ -889,7 +1008,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.deleteProfile(name: name))
             switch response {
             case let .profiles(list):
-                profiles = list
+                if profiles != list {
+                    profiles = list
+                }
                 lastError = nil
                 return true
             case let .error(code, message):
@@ -918,7 +1039,9 @@ public final class VelumStore {
             )
             switch response {
             case let .profiles(list):
-                profiles = list
+                if profiles != list {
+                    profiles = list
+                }
                 lastError = nil
                 if activate {
                     rawProfileDirty = false
@@ -970,7 +1093,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.listModules)
             switch response {
             case let .modules(list):
-                modules = list
+                if modules != list {
+                    modules = list
+                }
             case let .error(code, message):
                 lastError = "Failed to load modules (\(code.rawValue)): \(message)"
             default:
@@ -1055,7 +1180,9 @@ public final class VelumStore {
             )
             switch response {
             case let .modules(list):
-                modules = list
+                if modules != list {
+                    modules = list
+                }
                 lastError = nil
                 await refreshCompiledProfile()
                 await refreshPolicies()
@@ -1136,7 +1263,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.ruleStats(reset: reset))
             switch response {
             case let .ruleStats(items):
-                ruleStats = items
+                if ruleStats != items {
+                    ruleStats = items
+                }
                 if !silent { lastError = nil }
             case let .error(code, message):
                 let msg = "Failed to load rule stats (\(code.rawValue)): \(message)"
@@ -1227,7 +1356,7 @@ public final class VelumStore {
         }
     }
 
-    public func refreshFakeIp(query: String? = nil, limit: Int = 200) async {
+    public func refreshFakeIp(query: String? = nil, limit: Int = 500) async {
         let trimmed = query?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveQuery = (trimmed?.isEmpty == true) ? nil : trimmed
         do {
@@ -1236,7 +1365,9 @@ public final class VelumStore {
             )
             switch response {
             case let .fakeIpEntries(items):
-                fakeIpEntries = items
+                if fakeIpEntries != items {
+                    fakeIpEntries = items
+                }
                 lastError = nil
             case let .error(code, message):
                 lastError = "Failed to query Fake-IP table (\(code.rawValue)): \(message)"
@@ -1255,7 +1386,20 @@ public final class VelumStore {
             switch response {
             case let .dnsFlushed(cleared):
                 lastError = nil
-                await refreshFakeIp(query: nil, limit: 200)
+                #if os(macOS)
+                // Flush macOS userland DNS cache asynchronously alongside Velum's Fake-IP and
+                // DoQ cache (`V011`).
+                Task.detached {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/usr/bin/dscacheutil")
+                    process.arguments = ["-flushcache"]
+                    process.standardOutput = Pipe()
+                    process.standardError = Pipe()
+                    try? process.run()
+                    process.waitUntilExit()
+                }
+                #endif
+                await refreshFakeIp(query: nil, limit: 500)
                 return cleared
             case let .error(code, message):
                 lastError = "DNS flush failed (\(code.rawValue)): \(message)"
@@ -1307,7 +1451,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.getCompiledProfile)
             switch response {
             case let .compiledProfile(view):
-                compiledProfile = view
+                if compiledProfile != view {
+                    compiledProfile = view
+                }
                 lastError = nil
             case let .error(code, message):
                 lastError = "Failed to load compiled profile (\(code.rawValue)): \(message)"
@@ -1386,7 +1532,9 @@ public final class VelumStore {
             )
             switch response {
             case let .compiledProfile(view):
-                compiledProfile = view
+                if compiledProfile != view {
+                    compiledProfile = view
+                }
                 lastError = nil
                 await refreshRawProfile(force: true)
                 await refreshPolicies()
@@ -1602,7 +1750,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.listDetachedConfigs)
             switch response {
             case let .detachedConfigs(items):
-                detachedConfigs = items
+                if detachedConfigs != items {
+                    detachedConfigs = items
+                }
                 if !silent { lastError = nil }
             case let .error(code, message):
                 let msg = "Detached configs failed (\(code.rawValue)): \(message)"
@@ -1645,7 +1795,9 @@ public final class VelumStore {
             )
             switch response {
             case let .compiledProfile(view):
-                compiledProfile = view
+                if compiledProfile != view {
+                    compiledProfile = view
+                }
                 lastError = nil
                 await refreshDetachedConfigs()
                 await refreshPolicies()
@@ -1909,7 +2061,7 @@ public final class VelumStore {
     private func pollModulesSilently() async {
         do {
             let response = try await controlTransport.send(.listModules)
-            if case let .modules(list) = response {
+            if case let .modules(list) = response, modules != list {
                 modules = list
             }
         } catch {
@@ -2220,7 +2372,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.getEnginePerformance)
             switch response {
             case let .enginePerformance(report):
-                enginePerformance = report
+                if enginePerformance != report {
+                    enginePerformance = report
+                }
             case let .error(code, message):
                 let msg = "Engine performance query failed (\(code.rawValue)): \(message)"
                 if silent { connectionError = msg } else { lastError = msg }
@@ -2244,7 +2398,9 @@ public final class VelumStore {
             let response = try await controlTransport.send(.getTrafficStats(period: targetPeriod))
             switch response {
             case let .trafficStats(report):
-                trafficStats = report
+                if trafficStats != report {
+                    trafficStats = report
+                }
                 if !silent { lastError = nil }
             case let .error(code, message):
                 let msg = "Failed to load traffic statistics (\(code.rawValue)): \(message)"

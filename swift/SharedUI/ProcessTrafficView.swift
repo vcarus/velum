@@ -388,7 +388,9 @@ public struct ProcessTrafficView: View {
             if store.connections.isEmpty {
                 await store.refreshConnections(filter: ConnectionFilter(activeOnly: false))
             }
-            if let period = scope.statPeriod {
+            if let period = scope.statPeriod,
+               store.trafficStats == nil || store.selectedTrafficPeriod != period
+            {
                 await store.refreshTrafficStats(period: period)
             }
             if selectedItemBinding.wrappedValue == nil {

@@ -226,7 +226,9 @@ public struct PoliciesDashboardView: View {
         }
         #endif
         .task {
-            await store.refreshPolicies()
+            if store.policies.groups.isEmpty && store.policies.proxies.isEmpty {
+                await store.refreshPolicies()
+            }
             if store.compiledProfile == nil {
                 await store.refreshCompiledProfile()
             }
