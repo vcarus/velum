@@ -869,7 +869,7 @@ impl DaemonState {
         );
 
         // Reconcile inbound and optional DNS listeners without touching unchanged ones.
-        self.reconcile_listeners(&profile, active_router, dns_changed)
+        self.reconcile_listeners(&profile, active_router, dns_changed, false)
             .await?;
 
         // Persist updated active profile metadata before reconciling Enhanced Mode and system proxy
@@ -1196,6 +1196,9 @@ impl VelumRuntime {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .record_totals(tx, rx);
+                        if tick_count.is_multiple_of(2) {
+                            sparkline_state.try_reclaim_skipped_listeners().await;
+                        }
                         if tick_count.is_multiple_of(10) {
                             sparkline_state.flow_tracker.flush_active_traffic();
                         }

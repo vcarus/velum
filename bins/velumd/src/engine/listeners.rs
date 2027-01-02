@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use velum_config_surge::VelumProfile;
 use velum_control::LogLevel;
 use velum_dns_fakeip::{serve_tcp_listener, serve_udp_socket};
@@ -105,6 +105,7 @@ impl DaemonState {
         profile: &VelumProfile,
         router: Arc<InboundRouter>,
         dns_changed: bool,
+        quiet_conflicts: bool,
     ) -> Result<()> {
         let mut sup = self.listeners.lock().await;
         let allow_wifi = profile.general.allow_wifi_access;
@@ -129,6 +130,7 @@ impl DaemonState {
                 "http-listen",
                 false,
                 Arc::clone(&router),
+                quiet_conflicts,
             )
             .await?,
         );
@@ -152,6 +154,7 @@ impl DaemonState {
                 "socks5-listen",
                 true,
                 Arc::clone(&router),
+                quiet_conflicts,
             )
             .await?,
         );
@@ -230,11 +233,19 @@ impl DaemonState {
                             if !same_addr && let Some(old) = sup.mtproto.take() {
                                 old.stop().await;
                             }
-                            warn!(
-                                listener = "mtproto-listen",
-                                addr = %key.requested,
-                                "MTProto listener port already in use by another process; skipping until port is freed or changed"
-                            );
+                            if quiet_conflicts {
+                                debug!(
+                                    listener = "mtproto-listen",
+                                    addr = %key.requested,
+                                    "MTProto listener port still in use during background reclaim"
+                                );
+                            } else {
+                                warn!(
+                                    listener = "mtproto-listen",
+                                    addr = %key.requested,
+                                    "MTProto listener port already in use by another process; skipping until port is freed or changed"
+                                );
+                            }
                             skipped_listeners.push(format!("mtproto-listen {}", key.requested));
                         }
                         Err(err) => {
@@ -312,6 +323,75 @@ impl DaemonState {
 
         Ok(())
     }
+
+    /// Retries binding any canonical listener ports that previously fell back or were skipped due
+    /// to `AddrInUse` (for example while a sibling proxy app held `http-listen` or `socks5-listen`)
+    /// and refreshes macOS System Proxy when a primary bound port moves back to its canonical
+    /// address (V010). Returns immediately with zero syscalls when no listeners are skipped.
+    pub(super) async fn try_reclaim_skipped_listeners(&self) {
+        let has_skipped = {
+            let tel = self.telemetry.read().unwrap_or_else(|p| p.into_inner());
+            !tel.skipped_listeners.is_empty()
+        };
+        if !has_skipped {
+            return;
+        }
+        let Ok(_reload_guard) = self.reload_lock.try_lock() else {
+            return;
+        };
+        let (prev_http, prev_socks5) = {
+            let tel = self.telemetry.read().unwrap_or_else(|p| p.into_inner());
+            if tel.skipped_listeners.is_empty() {
+                return;
+            }
+            (tel.bound_http_listen, tel.bound_socks5_listen)
+        };
+        let profile = self
+            .active_profile
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .profile
+            .clone();
+        let active_router = self.inbound_router.load_full();
+        if let Err(err) = self
+            .reconcile_listeners(&profile, active_router, false, true)
+            .await
+        {
+            warn!(error = %err, "background listener port reclaim failed");
+            return;
+        }
+        let (next_http, next_socks5, system_proxy_enabled, all_reclaimed) = {
+            let tel = self.telemetry.read().unwrap_or_else(|p| p.into_inner());
+            (
+                tel.bound_http_listen,
+                tel.bound_socks5_listen,
+                tel.system_proxy_enabled,
+                tel.skipped_listeners.is_empty(),
+            )
+        };
+        if next_http != prev_http || next_socks5 != prev_socks5 {
+            info!(
+                ?prev_http,
+                ?next_http,
+                ?prev_socks5,
+                ?next_socks5,
+                "reclaimed canonical proxy listener port(s) after sibling release"
+            );
+            if system_proxy_enabled && let Err(err) = self.set_system_proxy(true).await {
+                warn!(
+                    error = %err,
+                    "failed to refresh macOS system proxy after reclaiming canonical listener ports"
+                );
+            }
+        }
+        if all_reclaimed {
+            let _ = self.log_buffer.push(
+                LogLevel::Info,
+                "listener",
+                "reclaimed all previously skipped listener ports",
+            );
+        }
+    }
 }
 
 fn effective_listen_addrs(primary: Option<SocketAddr>, all: &[SocketAddr]) -> Vec<SocketAddr> {
@@ -327,6 +407,7 @@ async fn reconcile_multi_simple_listeners(
     label: &str,
     is_socks5: bool,
     router: Arc<InboundRouter>,
+    quiet_conflicts: bool,
 ) -> Result<Vec<String>> {
     let all_exact = running.len() == desired.len()
         && running
@@ -390,11 +471,19 @@ async fn reconcile_multi_simple_listeners(
                         ));
                     }
                 } else {
-                    warn!(
-                        listener = label,
-                        addr = %key.requested,
-                        "secondary proxy listener port already in use by another process; skipping"
-                    );
+                    if quiet_conflicts {
+                        debug!(
+                            listener = label,
+                            addr = %key.requested,
+                            "secondary proxy listener port still in use during background reclaim"
+                        );
+                    } else {
+                        warn!(
+                            listener = label,
+                            addr = %key.requested,
+                            "secondary proxy listener port already in use by another process; skipping"
+                        );
+                    }
                     skipped_indices.insert(idx);
                     skipped.push(format!("{label} {}", key.requested));
                 }

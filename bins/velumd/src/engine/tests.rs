@@ -1293,6 +1293,66 @@ async fn listener_addr_in_use_coexists_with_sibling_proxy_and_recovers_on_reload
 }
 
 #[tokio::test]
+async fn try_reclaim_skipped_listeners_recovers_without_reload() {
+    let held_http = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sibling http");
+    let held_http_addr = held_http.local_addr().expect("sibling http addr");
+    let held_socks = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind sibling socks5");
+    let held_socks_addr = held_socks.local_addr().expect("sibling socks5 addr");
+
+    let (state, root) = make_test_daemon_state("listener-auto-reclaim").await;
+    let conf = format!(
+        "[General]\n\
+         http-listen = {held_http_addr}\n\
+         socks5-listen = {held_socks_addr}\n\
+         [Rule]\n\
+         FINAL,DIRECT\n"
+    );
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path, conf)
+        .await
+        .expect("apply profile with occupied primary ports");
+
+    let bound_initial = state.bound_addrs().await;
+    let fallback_http = bound_initial.http.expect("fallback http bound");
+    let fallback_socks = bound_initial.socks5.expect("fallback socks5 bound");
+    assert_ne!(fallback_http, held_http_addr);
+    assert_ne!(fallback_socks, held_socks_addr);
+
+    // Calling background reclaim while the sibling still holds the ports must preserve the exact
+    // existing fallback sockets without churning ephemeral ports.
+    state.try_reclaim_skipped_listeners().await;
+    let bound_still_held = state.bound_addrs().await;
+    assert_eq!(bound_still_held.http, Some(fallback_http));
+    assert_eq!(bound_still_held.socks5, Some(fallback_socks));
+
+    // Releasing the sibling ports and running background reclaim must automatically bind both
+    // canonical ports without requiring a manual profile reload.
+    drop(held_http);
+    drop(held_socks);
+    state.try_reclaim_skipped_listeners().await;
+
+    let bound_recovered = state.bound_addrs().await;
+    assert_eq!(bound_recovered.http, Some(held_http_addr));
+    assert_eq!(bound_recovered.socks5, Some(held_socks_addr));
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let ControlResponse::Doctor(healthy) = handler.handle(ControlRequest::Doctor).await else {
+        panic!("expected Doctor response");
+    };
+    assert_eq!(healthy.overall_status, DoctorOverallStatus::Healthy);
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn v010_traffic_stats_persistence_reset_and_module_arguments_rpc() {
     let (state, root) = make_test_daemon_state("v010-stats-and-mod-args").await;
     let conf = "[General]\nloglevel = info\n[Rule]\nFINAL,DIRECT\n";
