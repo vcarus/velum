@@ -2601,3 +2601,122 @@ async fn dns_engine_singleflight_coalesces_concurrent_cold_domain_queries() {
         "16 concurrent AAAA queries on a cold domain must coalesce to 1 upstream call"
     );
 }
+
+#[test]
+fn peek_by_domain_does_not_mutate_lru_or_allocate() {
+    let pool = FakeIpPool::new(4);
+    let a = pool.allocate("alpha.example.com");
+    let b = pool.allocate("beta.example.com");
+    assert_eq!(
+        pool.lru_entries()
+            .into_iter()
+            .map(|(d, _)| d.to_string())
+            .collect::<Vec<_>>(),
+        vec!["beta.example.com", "alpha.example.com"]
+    );
+
+    assert_eq!(pool.peek_by_domain("alpha.example.com"), Some(a));
+    assert_eq!(pool.peek_by_domain("ALPHA.EXAMPLE.COM."), Some(a));
+    assert_eq!(pool.peek_by_domain("beta.example.com"), Some(b));
+    assert_eq!(pool.peek_by_domain("missing.example.com"), None);
+    assert_eq!(pool.len(), 2);
+    // LRU order remains unchanged after peeking the older entry.
+    assert_eq!(
+        pool.lru_entries()
+            .into_iter()
+            .map(|(d, _)| d.to_string())
+            .collect::<Vec<_>>(),
+        vec!["beta.example.com", "alpha.example.com"]
+    );
+}
+
+#[tokio::test]
+async fn snapshot_upstream_cache_records_server_and_port53_always_real_ip() {
+    struct LabeledUpstream {
+        label: String,
+        answer_v4: Ipv4Addr,
+    }
+
+    impl DnsUpstream for LabeledUpstream {
+        fn exchange<'a>(
+            &'a self,
+            wire_query: &'a [u8],
+        ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
+            let answer_v4 = self.answer_v4;
+            Box::pin(async move {
+                let query = DnsMessage::parse(wire_query)
+                    .map_err(|err| DnsUpstreamError::Protocol(err.to_string()))?;
+                let answer = DnsRecord {
+                    name: query.questions[0].name.clone(),
+                    rtype: RecordType::A,
+                    rclass: CLASS_IN,
+                    ttl: 120,
+                    rdata: DnsRdata::A(answer_v4),
+                };
+                DnsMessage::build_response_for(&query, ResponseCode::NoError, vec![answer])
+                    .encode()
+                    .map_err(|err| DnsUpstreamError::Protocol(err.to_string()))
+            })
+        }
+
+        fn server_label(&self) -> String {
+            self.label.clone()
+        }
+    }
+
+    let t1 = Arc::new(LabeledUpstream {
+        label: "quic://192.0.2.53".to_owned(),
+        answer_v4: Ipv4Addr::new(198, 51, 100, 10),
+    });
+    let t2 = Arc::new(LabeledUpstream {
+        label: "quic://dns.example.net".to_owned(),
+        answer_v4: Ipv4Addr::new(203, 0, 113, 20),
+    });
+
+    let engine = DnsEngine::new(DnsEngineConfig {
+        ipv6: false,
+        ipv6_vif: false,
+        always_real_ip: vec!["real.example.com".to_owned()],
+        tier1_upstream: Some(t1),
+        tier2_upstream: Some(t2),
+        ..DnsEngineConfig::default()
+    });
+
+    // Port-53 always-real-ip query must populate upstream_cache with exact answering server.
+    let real_resp = run_query(&engine, 701, "real.example.com", RecordType::A).await;
+    assert_eq!(
+        real_resp.extract_ips(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]
+    );
+
+    // Tier-2 rule DNS lookup must record its own server label independently.
+    let t2_ips = engine
+        .resolve_ips("rule.example.com", DnsTier::RuleTier2)
+        .await
+        .expect("tier2 resolve");
+    assert_eq!(t2_ips, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20))]);
+
+    // Non-A/AAAA Fake-IP query forwarded with strip_ip_records == true must never populate cache.
+    let _txt_resp = run_query(&engine, 702, "fake-only.example.com", RecordType::Txt).await;
+
+    let snap = engine.snapshot_upstream_cache();
+    assert_eq!(snap.len(), 2);
+    let real_rec = snap
+        .iter()
+        .find(|r| r.domain == "real.example.com")
+        .expect("port-53 always-real-ip cached");
+    assert_eq!(real_rec.tier, DnsTier::DirectTier1);
+    assert_eq!(real_rec.server, "quic://192.0.2.53");
+    assert_eq!(
+        real_rec.ips,
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))]
+    );
+
+    let rule_rec = snap
+        .iter()
+        .find(|r| r.domain == "rule.example.com")
+        .expect("tier2 cached");
+    assert_eq!(rule_rec.tier, DnsTier::RuleTier2);
+    assert_eq!(rule_rec.server, "quic://dns.example.net");
+    assert!(snap.iter().all(|r| r.domain != "fake-only.example.com"));
+}

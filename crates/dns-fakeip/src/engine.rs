@@ -117,6 +117,7 @@ impl<'a> Borrow<dyn UpstreamCacheKeyLike + 'a> for UpstreamCacheKey {
 #[derive(Debug, Clone)]
 struct UpstreamCacheEntry {
     ips: Vec<IpAddr>,
+    server: String,
     expires_at: Instant,
     last_used_seq: u64,
 }
@@ -155,12 +156,14 @@ impl UpstreamDnsCache {
         Some(entry.ips.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert(
         &mut self,
         tier: DnsTier,
         domain: String,
         qtype: RecordType,
         ips: Vec<IpAddr>,
+        server: String,
         ttl: Duration,
         now: Instant,
     ) {
@@ -186,6 +189,7 @@ impl UpstreamDnsCache {
             key,
             UpstreamCacheEntry {
                 ips,
+                server,
                 expires_at: now + ttl,
                 last_used_seq: self.seq,
             },
@@ -217,6 +221,7 @@ impl UpstreamDnsCache {
                         domain: k.domain.clone(),
                         qtype: k.qtype,
                         ips: v.ips.clone(),
+                        server: v.server.clone(),
                         ttl_secs,
                     },
                 )
@@ -238,6 +243,8 @@ pub struct CachedUpstreamRecord {
     pub qtype: RecordType,
     /// Cached resolved IP addresses.
     pub ips: Vec<IpAddr>,
+    /// Answering upstream server label (for example `"quic://dns.example"` or `"192.0.2.53:53"`).
+    pub server: String,
     /// Remaining positive TTL in whole seconds.
     pub ttl_secs: u64,
 }
@@ -944,8 +951,8 @@ impl DnsEngine {
         };
         let sub_query = DnsMessage::build_query(orig_query.header.id, target_domain, qtype)?;
         let sub_wire = sub_query.encode()?;
-        match upstream.exchange(&sub_wire).await {
-            Ok(resp_wire) => {
+        match upstream.exchange_with_server(&sub_wire).await {
+            Ok((resp_wire, server)) => {
                 let mut parsed = DnsMessage::parse(&resp_wire)?;
                 if !parsed.header.qr {
                     return DnsMessage::build_response_for(
@@ -956,6 +963,9 @@ impl DnsEngine {
                     .encode();
                 }
                 sanitize_upstream_records(&mut parsed, self.ipv6_vif, strip_ip_records);
+                if !strip_ip_records {
+                    self.record_port53_upstream_cache(target_domain, qtype, &parsed, server);
+                }
                 cnames.extend(parsed.answers);
                 DnsMessage::build_response_for(orig_query, parsed.header.rcode, cnames).encode()
             }
@@ -1004,6 +1014,57 @@ impl DnsEngine {
         }
     }
 
+    fn record_port53_upstream_cache(
+        &self,
+        domain: &str,
+        qtype: RecordType,
+        parsed: &DnsMessage,
+        server: String,
+    ) {
+        if !matches!(qtype, RecordType::A | RecordType::Aaaa)
+            || parsed.header.rcode != ResponseCode::NoError
+        {
+            return;
+        }
+        let mut ips = Vec::new();
+        let mut min_ttl_secs: Option<u32> = None;
+        for rr in &parsed.answers {
+            if rr.rclass != CLASS_IN {
+                continue;
+            }
+            let ip = match (qtype, &rr.rdata) {
+                (RecordType::A, DnsRdata::A(v4)) => Some(IpAddr::V4(*v4)),
+                (RecordType::Aaaa, DnsRdata::Aaaa(v6)) => Some(IpAddr::V6(*v6)),
+                _ => None,
+            };
+            if let Some(addr) = ip {
+                ips.push(addr);
+                min_ttl_secs = Some(min_ttl_secs.map_or(rr.ttl, |cur| cur.min(rr.ttl)));
+            }
+        }
+        if ips.is_empty() {
+            return;
+        }
+        let norm_domain = normalize_domain_name(domain);
+        if norm_domain.is_empty() {
+            return;
+        }
+        let ttl = Duration::from_secs(u64::from(min_ttl_secs.unwrap_or(60)))
+            .clamp(MIN_UPSTREAM_CACHE_TTL, MAX_UPSTREAM_CACHE_TTL);
+        self.upstream_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                DnsTier::DirectTier1,
+                norm_domain,
+                qtype,
+                ips,
+                server,
+                ttl,
+                Instant::now(),
+            );
+    }
+
     async fn forward_to_upstream(
         &self,
         query: &DnsMessage,
@@ -1020,8 +1081,8 @@ impl DnsEngine {
             };
             return DnsMessage::build_response_for(query, rcode, Vec::new()).encode();
         };
-        match upstream.exchange(raw_packet).await {
-            Ok(resp) => {
+        match upstream.exchange_with_server(raw_packet).await {
+            Ok((resp, server)) => {
                 let mut parsed = DnsMessage::parse(&resp)?;
                 if !parsed.header.qr {
                     warn!("upstream returned DNS query (QR=0) instead of response");
@@ -1035,6 +1096,14 @@ impl DnsEngine {
                 // Strip HTTPS/SVCB unconditionally, AAAA when ipv6_vif is false, and all A/AAAA
                 // glue records on Fake-IP non-A/AAAA queries so real IPs never leak to clients.
                 sanitize_upstream_records(&mut parsed, self.ipv6_vif, strip_ip_records);
+                if !strip_ip_records && let Some(question) = query.questions.first() {
+                    self.record_port53_upstream_cache(
+                        &question.name,
+                        question.qtype,
+                        &parsed,
+                        server,
+                    );
+                }
                 parsed.header.id = query.header.id;
                 parsed.encode()
             }
@@ -1049,17 +1118,17 @@ impl DnsEngine {
         upstream: &dyn DnsUpstream,
         domain: &str,
         qtype: RecordType,
-    ) -> Result<(Vec<IpAddr>, Duration), DnsResolveError> {
+    ) -> Result<(Vec<IpAddr>, Duration, String), DnsResolveError> {
         let query = DnsMessage::build_query(0, domain, qtype)
             .map_err(|err| DnsResolveError::Transport(err.to_string()))?;
         let wire = query
             .encode()
             .map_err(|err| DnsResolveError::Transport(err.to_string()))?;
-        let resp_wire = upstream.exchange(&wire).await?;
+        let (resp_wire, server) = upstream.exchange_with_server(&wire).await?;
         let resp = DnsMessage::parse(&resp_wire)
             .map_err(|err| DnsResolveError::Transport(err.to_string()))?;
         if resp.header.rcode == ResponseCode::NxDomain {
-            return Ok((Vec::new(), NEGATIVE_UPSTREAM_CACHE_TTL));
+            return Ok((Vec::new(), NEGATIVE_UPSTREAM_CACHE_TTL, server));
         }
         if resp.header.rcode != ResponseCode::NoError {
             return Err(DnsResolveError::Transport(format!(
@@ -1085,11 +1154,11 @@ impl DnsEngine {
             }
         }
         if ips.is_empty() {
-            return Ok((Vec::new(), NEGATIVE_UPSTREAM_CACHE_TTL));
+            return Ok((Vec::new(), NEGATIVE_UPSTREAM_CACHE_TTL, server));
         }
         let ttl = Duration::from_secs(u64::from(min_ttl_secs.unwrap_or(60)))
             .clamp(MIN_UPSTREAM_CACHE_TTL, MAX_UPSTREAM_CACHE_TTL);
-        Ok((ips, ttl))
+        Ok((ips, ttl, server))
     }
 
     async fn resolve_qtype_cached(
@@ -1101,7 +1170,7 @@ impl DnsEngine {
         use_cache: bool,
     ) -> Result<Vec<IpAddr>, DnsResolveError> {
         if !use_cache {
-            let (ips, _ttl) = Self::query_ips_with_ttl(upstream, domain, qtype).await?;
+            let (ips, _ttl, _server) = Self::query_ips_with_ttl(upstream, domain, qtype).await?;
             return Ok(ips);
         }
 
@@ -1199,7 +1268,7 @@ impl DnsEngine {
                     }
                 }
                 Ok(guard) => match Self::query_ips_with_ttl(upstream, domain, qtype).await {
-                    Ok((ips, ttl)) => {
+                    Ok((ips, ttl, server)) => {
                         self.upstream_cache
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1208,6 +1277,7 @@ impl DnsEngine {
                                 domain.to_owned(),
                                 qtype,
                                 ips.clone(),
+                                server,
                                 ttl,
                                 Instant::now(),
                             );

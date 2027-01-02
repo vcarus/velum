@@ -232,6 +232,20 @@ impl FakeIpPool {
         guard.allocate(domain)
     }
 
+    /// Looks up the dual-stack [`FakeIpPair`] for `domain` in `O(1)` without mutating LRU order or
+    /// allocating a new slot.
+    #[must_use]
+    pub fn peek_by_domain(&self, domain: &str) -> Option<FakeIpPair> {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = if is_normalized_domain(domain) {
+            guard.domain_to_slot.get(domain).copied()?
+        } else {
+            let normalized = normalize_domain_name(domain);
+            guard.domain_to_slot.get(normalized.as_str()).copied()?
+        };
+        Some(pair_from_slot(slot))
+    }
+
     /// Reverse-maps an IPv4 Fake-IP (`198.18.0.0/15`), IPv6 Fake-IP (`fd00:198:18::/48`),
     /// IPv4-mapped IPv6 Fake-IP (`::ffff:198.18.x.y`), or RFC 6052 NAT64 Fake-IP
     /// (`64:ff9b::c612:xxxx`) back to its original domain name in one table lookup (V001).

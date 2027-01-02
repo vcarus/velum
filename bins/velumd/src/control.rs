@@ -503,6 +503,8 @@ impl DaemonControlHandler {
             resources_missing,
             required_resources_missing,
             enabled_modules,
+            mut root_policies,
+            rule_resources,
         ) = {
             let guard = self
                 .state
@@ -540,6 +542,14 @@ impl DaemonControlHandler {
             }
             let res_missing = res_total.saturating_sub(res_cached);
             let mods = guard.module_reports.len();
+            let roots: Vec<String> = guard
+                .profile
+                .rules
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|r| r.policy.clone())
+                .collect();
+            let resources = Arc::clone(&guard.rule_resources);
             (
                 g.ipv6,
                 g.ipv6_vif,
@@ -551,8 +561,89 @@ impl DaemonControlHandler {
                 res_missing,
                 req_missing,
                 mods,
+                roots,
+                resources,
             )
         };
+        match overview.outbound_mode {
+            OutboundMode::Direct => {
+                root_policies.clear();
+            }
+            OutboundMode::Global => {
+                root_policies.clear();
+                if let Some(ref global_policy) = overview.global_policy {
+                    root_policies.push(global_policy.clone());
+                }
+            }
+            OutboundMode::Rule => {
+                let temp_rules = self
+                    .state
+                    .temp_rules
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                for line in temp_rules.iter() {
+                    if let Ok(velum_rule_engine::ParsedRuleLine::Rule { rule, .. }) =
+                        velum_rule_engine::parse_rule_line(line, 1, &rule_resources)
+                        && let RuleAction::Policy(policy_name) = rule.action
+                    {
+                        root_policies.push(policy_name);
+                    }
+                }
+            }
+        }
+
+        // Compute active reachable policy groups for the active outbound mode so unselected
+        // standby `select` groups never trigger false warnings.
+        let group_by_name: HashMap<&str, &ProxyGroupCard> = policies
+            .groups
+            .iter()
+            .map(|g| (g.name.as_str(), g))
+            .collect();
+        let mut reachable_groups: HashSet<String> = HashSet::new();
+        let had_rule_roots = !root_policies.is_empty();
+        let mut bfs_queue: Vec<String> = Vec::new();
+        for policy_name in root_policies {
+            if group_by_name.contains_key(policy_name.as_str())
+                && reachable_groups.insert(policy_name.clone())
+            {
+                bfs_queue.push(policy_name);
+            }
+        }
+        while let Some(cur) = bfs_queue.pop() {
+            if let Some(grp) = group_by_name.get(cur.as_str()) {
+                match grp.kind {
+                    ProxyGroupKind::Select => {
+                        if let Some(ref sel) = grp.selected
+                            && group_by_name.contains_key(sel.as_str())
+                            && reachable_groups.insert(sel.clone())
+                        {
+                            bfs_queue.push(sel.clone());
+                        }
+                    }
+                    ProxyGroupKind::Smart => {
+                        for m in &grp.members {
+                            if group_by_name.contains_key(m.name.as_str())
+                                && reachable_groups.insert(m.name.clone())
+                            {
+                                bfs_queue.push(m.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if overview.outbound_mode == OutboundMode::Rule
+            && !had_rule_roots
+            && reachable_groups.is_empty()
+            && !policies.groups.is_empty()
+        {
+            for grp in &policies.groups {
+                if !grp.hidden {
+                    reachable_groups.insert(grp.name.clone());
+                }
+            }
+        }
+
         let dns_engine = self.state.dns_resolver.load();
         let fake_ip_allocated = Some(dns_engine.pool().len());
         let fake_ip_capacity = Some(dns_engine.pool().capacity());
@@ -560,7 +651,8 @@ impl DaemonControlHandler {
         let network_generation = self.state.iface_monitor.generation();
         let lockdown_str = format_lockdown_state(overview.lockdown_state);
 
-        let mut dead_tested_groups: Vec<String> = Vec::new();
+        let mut failed_selected_groups: Vec<String> = Vec::new();
+        let mut zero_alive_groups: Vec<String> = Vec::new();
         let mut policy_groups = Vec::with_capacity(policies.groups.len());
         for grp in &policies.groups {
             let is_failed = |m: &GroupMemberStatus| m.in_cooldown || m.last_probe_failed;
@@ -597,18 +689,19 @@ impl DaemonControlHandler {
                             || is_builtin_policy_name(&m.name))
                 })
                 .count();
-            let is_dead_group = match grp.kind {
-                ProxyGroupKind::Select => {
-                    !grp.members.is_empty() && (selected_failed || (all_tested && alive_count == 0))
+            if reachable_groups.contains(&grp.name) && !grp.members.is_empty() {
+                let is_zero_alive = match grp.kind {
+                    ProxyGroupKind::Select => all_tested && alive_count == 0,
+                    ProxyGroupKind::Smart => {
+                        (all_tested && alive_count == 0)
+                            || (any_probed && selected_failed && tested_alive_count == 0)
+                    }
+                };
+                if is_zero_alive {
+                    zero_alive_groups.push(grp.name.clone());
+                } else if grp.kind == ProxyGroupKind::Select && selected_failed && alive_count > 0 {
+                    failed_selected_groups.push(grp.name.clone());
                 }
-                ProxyGroupKind::Smart => {
-                    !grp.members.is_empty()
-                        && ((all_tested && alive_count == 0)
-                            || (any_probed && selected_failed && tested_alive_count == 0))
-                }
-            };
-            if is_dead_group {
-                dead_tested_groups.push(grp.name.clone());
             }
             let selected_latency = grp.selected.as_deref().and_then(|sel| {
                 grp.members
@@ -748,42 +841,56 @@ impl DaemonControlHandler {
                 DoctorCheck {
                     id: "dns".to_owned(),
                     status: DoctorCheckStatus::Warn,
-                    summary: "no Tier-1 DNS servers configured while Enhanced Mode is active"
-                        .to_owned(),
+                    summary:
+                        "no Encrypted DNS (Direct) servers configured while Enhanced Mode is active"
+                            .to_owned(),
                 }
             } else {
                 DoctorCheck {
                     id: "dns".to_owned(),
                     status: DoctorCheckStatus::Pass,
                     summary: format!(
-                        "{} Tier-1 server(s); Tier-2 {}",
+                        "{} Encrypted DNS (Direct) server(s); Remote Rule DNS {}",
                         tier1_dns_servers.len(),
                         if tier2_dns_configured {
                             "configured"
                         } else {
-                            "not configured"
+                            "not configured (optional)"
                         }
                     ),
                 }
             },
         );
-        checks.push(if !dead_tested_groups.is_empty() {
-            DoctorCheck {
-                id: "policy_groups".to_owned(),
-                status: DoctorCheckStatus::Warn,
-                summary: format!(
-                    "{} group(s) have 0 alive tested members: {}",
-                    dead_tested_groups.len(),
-                    dead_tested_groups.join(", ")
-                ),
-            }
-        } else {
-            DoctorCheck {
-                id: "policy_groups".to_owned(),
-                status: DoctorCheckStatus::Pass,
-                summary: format!("{} policy group(s) healthy", policy_groups.len()),
-            }
-        });
+        checks.push(
+            if !failed_selected_groups.is_empty() || !zero_alive_groups.is_empty() {
+                let mut parts = Vec::new();
+                if !failed_selected_groups.is_empty() {
+                    parts.push(format!(
+                        "{} active group(s) have failed selected member: {}",
+                        failed_selected_groups.len(),
+                        failed_selected_groups.join(", ")
+                    ));
+                }
+                if !zero_alive_groups.is_empty() {
+                    parts.push(format!(
+                        "{} active group(s) have 0 alive tested members: {}",
+                        zero_alive_groups.len(),
+                        zero_alive_groups.join(", ")
+                    ));
+                }
+                DoctorCheck {
+                    id: "policy_groups".to_owned(),
+                    status: DoctorCheckStatus::Warn,
+                    summary: parts.join("; "),
+                }
+            } else {
+                DoctorCheck {
+                    id: "policy_groups".to_owned(),
+                    status: DoctorCheckStatus::Pass,
+                    summary: format!("{} policy group(s) healthy", policy_groups.len()),
+                }
+            },
+        );
         checks.push(if required_resources_missing > 0 {
             DoctorCheck {
                 id: "external_resources".to_owned(),
@@ -3438,13 +3545,22 @@ impl DaemonControlHandler {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
-        let matches_query = |domain: &str, ip: &str, source: &str| -> bool {
+        let matches_query = |domain: &str,
+                             ip: &str,
+                             source: &str,
+                             server: &str,
+                             resolved_result: Option<&str>,
+                             fake_ip: Option<&str>|
+         -> bool {
             let Some(ref needle) = q_lower else {
                 return true;
             };
             domain.to_ascii_lowercase().contains(needle)
                 || ip.to_ascii_lowercase().contains(needle)
                 || source.to_ascii_lowercase().contains(needle)
+                || server.to_ascii_lowercase().contains(needle)
+                || resolved_result.is_some_and(|r| r.to_ascii_lowercase().contains(needle))
+                || fake_ip.is_some_and(|f| f.to_ascii_lowercase().contains(needle))
         };
 
         let resolver = self.state.dns_resolver.load();
@@ -3459,6 +3575,7 @@ impl DaemonControlHandler {
             }
         };
 
+        // 1. Real-IP upstream cache rows (ordered first), correlated with any Fake-IP allocation.
         let mut cache_rows = Vec::new();
         for cached in resolver.snapshot_upstream_cache() {
             let ip_joined = cached
@@ -3470,6 +3587,10 @@ impl DaemonControlHandler {
             if ip_joined.is_empty() {
                 continue;
             }
+            let correlated_fake = resolver
+                .pool()
+                .peek_by_domain(&cached.domain)
+                .map(|p| p.v4.to_string());
             let source = match cached.tier {
                 DnsTier::DirectTier1 => "Encrypted DNS (Direct)",
                 DnsTier::RuleTier2 => "Remote Rule DNS",
@@ -3479,16 +3600,26 @@ impl DaemonControlHandler {
                 velum_dns_fakeip::RecordType::Aaaa => "AAAA",
                 _ => "DNS",
             };
-            if matches_query(&cached.domain, &ip_joined, source) {
+            if matches_query(
+                &cached.domain,
+                &ip_joined,
+                source,
+                &cached.server,
+                Some(&ip_joined),
+                correlated_fake.as_deref(),
+            ) {
                 push_unique(
                     &mut cache_rows,
                     FakeIpEntry {
-                        ip: ip_joined,
+                        ip: ip_joined.clone(),
                         domain: cached.domain,
                         kind: "Real-IP Cache".to_owned(),
                         record_type: record_type.to_owned(),
                         source: source.to_owned(),
                         ttl_secs: Some(cached.ttl_secs),
+                        server: cached.server,
+                        resolved_result: Some(ip_joined),
+                        fake_ip: correlated_fake,
                     },
                 );
                 if cache_rows.len() >= cap {
@@ -3497,24 +3628,7 @@ impl DaemonControlHandler {
             }
         }
 
-        let mut fake_rows = Vec::new();
-        for (ip, domain) in resolver.pool().search_entries(query, cap) {
-            push_unique(
-                &mut fake_rows,
-                FakeIpEntry {
-                    ip: ip.to_string(),
-                    domain,
-                    kind: "Fake-IP".to_owned(),
-                    record_type: "A".to_owned(),
-                    source: "Fake-IP Pool".to_owned(),
-                    ttl_secs: None,
-                },
-            );
-            if fake_rows.len() >= cap {
-                break;
-            }
-        }
-
+        // 2. Static `[Host]` rows (ordered second, ahead of pure Fake-IP pool entries).
         let mut host_rows = Vec::new();
         let hosts = self
             .state
@@ -3535,16 +3649,39 @@ impl DaemonControlHandler {
                 velum_config_surge::HostValue::System => "server:system".to_owned(),
                 velum_config_surge::HostValue::Alias(alias) => alias,
             };
-            if matches_query(&host_entry.host, &target_desc, "Local [Host]") {
+            let norm_host = velum_dns_fakeip::normalize_domain_name(&host_entry.host);
+            let is_wildcard = norm_host.contains(['*', '?'])
+                || norm_host.starts_with("+.")
+                || norm_host.starts_with('.');
+            let correlated_fake = if norm_host.is_empty() || is_wildcard {
+                None
+            } else {
+                resolver
+                    .pool()
+                    .peek_by_domain(&norm_host)
+                    .map(|p| p.v4.to_string())
+            };
+            let server = "Profile [Host]";
+            if matches_query(
+                &host_entry.host,
+                &target_desc,
+                "Local [Host]",
+                server,
+                Some(&target_desc),
+                correlated_fake.as_deref(),
+            ) {
                 push_unique(
                     &mut host_rows,
                     FakeIpEntry {
-                        ip: target_desc,
+                        ip: target_desc.clone(),
                         domain: host_entry.host,
                         kind: "Static [Host]".to_owned(),
                         record_type: "HOST".to_owned(),
                         source: "Local [Host]".to_owned(),
                         ttl_secs: None,
+                        server: server.to_owned(),
+                        resolved_result: Some(target_desc),
+                        fake_ip: correlated_fake,
                     },
                 );
                 if host_rows.len() >= cap {
@@ -3553,28 +3690,85 @@ impl DaemonControlHandler {
             }
         }
 
-        // Partition `cap` fairly across all three DNS record categories so a large upstream cache
-        // never starves active Fake-IP allocations or static `[Host]` mappings.
-        let per_bucket = (cap / 3).max(1);
-        let mut entries = Vec::with_capacity(
-            cache_rows
-                .len()
-                .saturating_add(fake_rows.len())
-                .saturating_add(host_rows.len())
-                .min(cap),
+        // 3. Pure Fake-IP pool rows (ordered third). Pass `query` down into `search_entries`
+        // (unless the query matches the `"Fake-IP Pool"` source label itself) so deep-pool
+        // entries older than `cap` are still found, and only suppress domains actually emitted in
+        // `cache_rows` / `host_rows` below.
+        let pool_query = match q_lower.as_deref() {
+            Some(q) if "fake-ip pool".contains(q) => None,
+            _ => query,
+        };
+        let raw_pool_hits = resolver.pool().search_entries(
+            pool_query,
+            cap.saturating_add(cache_rows.len())
+                .saturating_add(host_rows.len()),
         );
-        let mut c_it = cache_rows.into_iter();
-        let mut f_it = fake_rows.into_iter();
-        let mut h_it = host_rows.into_iter();
-        entries.extend(c_it.by_ref().take(per_bucket));
-        entries.extend(f_it.by_ref().take(per_bucket));
-        entries.extend(h_it.by_ref().take(per_bucket));
-        for extra in c_it.chain(f_it).chain(h_it) {
-            if entries.len() >= cap {
-                break;
-            }
-            entries.push(extra);
+
+        let base = (cap / 3).max(1);
+        let max_fake_possible = raw_pool_hits.len().min(cap);
+        let mut take_c = cache_rows.len().min(base).min(cap);
+        let mut take_h = host_rows.len().min(base).min(cap.saturating_sub(take_c));
+        let reserved_f = max_fake_possible
+            .min(base)
+            .min(cap.saturating_sub(take_c.saturating_add(take_h)));
+        let mut rem_for_ch = cap.saturating_sub(take_c + take_h + reserved_f);
+        let add_c = cache_rows.len().saturating_sub(take_c).min(rem_for_ch);
+        take_c += add_c;
+        rem_for_ch -= add_c;
+        let add_h = host_rows.len().saturating_sub(take_h).min(rem_for_ch);
+        take_h += add_h;
+
+        cache_rows.truncate(take_c);
+        host_rows.truncate(take_h);
+
+        let mut emitted_real_domains: HashSet<String> =
+            HashSet::with_capacity(cache_rows.len() + host_rows.len());
+        for row in &cache_rows {
+            emitted_real_domains.insert(row.domain.clone());
         }
+        for row in &host_rows {
+            let norm = velum_dns_fakeip::normalize_domain_name(&row.domain);
+            let is_wildcard =
+                norm.contains(['*', '?']) || norm.starts_with("+.") || norm.starts_with('.');
+            if !norm.is_empty() && !is_wildcard {
+                emitted_real_domains.insert(norm);
+            }
+        }
+
+        let fake_budget = cap.saturating_sub(cache_rows.len() + host_rows.len());
+        let mut fake_rows = Vec::with_capacity(fake_budget.min(raw_pool_hits.len()));
+        if fake_budget > 0 {
+            for (ip, domain) in raw_pool_hits {
+                if emitted_real_domains.contains(&domain) {
+                    continue;
+                }
+                let ip_str = ip.to_string();
+                if matches_query(&domain, &ip_str, "Fake-IP Pool", "", None, Some(&ip_str)) {
+                    push_unique(
+                        &mut fake_rows,
+                        FakeIpEntry {
+                            ip: ip_str.clone(),
+                            domain,
+                            kind: "Fake-IP".to_owned(),
+                            record_type: "A".to_owned(),
+                            source: "Fake-IP Pool".to_owned(),
+                            ttl_secs: None,
+                            server: String::new(),
+                            resolved_result: None,
+                            fake_ip: Some(ip_str),
+                        },
+                    );
+                    if fake_rows.len() >= fake_budget {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut entries = Vec::with_capacity(cache_rows.len() + host_rows.len() + fake_rows.len());
+        entries.extend(cache_rows);
+        entries.extend(host_rows);
+        entries.extend(fake_rows);
 
         ControlResponse::FakeIpEntries { entries }
     }

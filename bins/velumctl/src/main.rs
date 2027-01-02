@@ -597,7 +597,7 @@ enum Command {
         #[arg(long)]
         in_port: Option<u16>,
     },
-    /// Run a side-by-side Fake-IP, Tier-1 DoQ, and Tier-2 proxied DNS diagnostic probe.
+    /// Run a side-by-side Fake-IP, Encrypted DNS (Direct), and Remote Rule DNS diagnostic probe.
     ProbeDns {
         /// Domain name to query.
         domain: String,
@@ -2748,7 +2748,7 @@ fn print_doctor_report(report: &DoctorReport, json: bool) -> Result<()> {
 
         println!("\nDNS:");
         println!(
-            "  fake_ip={}/{} | tier1={:?} | tier2_configured={} (policy={}) | last_rtt_ms={}",
+            "  fake_ip={}/{} | Encrypted DNS (Direct)={:?} | Remote Rule DNS configured={} (policy={}) | last_rtt_ms={}",
             report.fake_ip_allocated.unwrap_or(0),
             report.fake_ip_capacity.unwrap_or(0),
             report.tier1_dns_servers,
@@ -3258,7 +3258,7 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
         }
         ControlResponse::DnsProbe(res) => {
             println!(
-                "{} {}: fake_ip={} | tier1={:?} ({:?}ms, err={:?}) | tier2={:?} ({:?}ms, err={:?})",
+                "{} {}: fake_ip={} | Encrypted DNS (Direct)={:?} ({:?}ms, err={:?}) | Remote Rule DNS={:?} ({:?}ms, err={:?})",
                 res.domain,
                 res.record_type,
                 res.fake_ip.as_deref().unwrap_or("-"),

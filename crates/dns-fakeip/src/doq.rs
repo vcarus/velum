@@ -108,6 +108,24 @@ pub trait DnsUpstream: Send + Sync {
         wire_query: &'a [u8],
     ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>>;
 
+    /// Human-readable server authority label identifying this upstream (for example
+    /// `"quic://dns.example"` or `"192.0.2.53:53"`).
+    fn server_label(&self) -> String {
+        "upstream".to_owned()
+    }
+
+    /// Exchanges a raw RFC 1035 DNS query wire frame and returns both the raw wire response and
+    /// the exact answering upstream's server label.
+    fn exchange_with_server<'a>(
+        &'a self,
+        wire_query: &'a [u8],
+    ) -> BoxFuture<'a, Result<(Vec<u8>, String), DnsUpstreamError>> {
+        Box::pin(async move {
+            let resp = self.exchange(wire_query).await?;
+            Ok((resp, self.server_label()))
+        })
+    }
+
     /// Notifies the upstream transport that the host network path changed so pooled sockets bound
     /// to a stale physical interface can be closed and rebound lazily on the next query.
     fn notify_network_changed<'a>(&'a self) -> BoxFuture<'a, ()> {
@@ -266,6 +284,7 @@ struct LiveDoqSession {
 pub struct DoqClient {
     mode: DoqMode,
     server_name: String,
+    display_label: String,
     quinn_config: QuinnClientConfig,
     timeout: Duration,
     udp_binder: Option<UdpSocketBinder>,
@@ -301,9 +320,19 @@ impl DoqClient {
         let server_name = server_name.into();
         validate_server_name(&server_name)?;
         let quinn_config = build_quinn_client_config(tls_config)?;
+        let display_label = if server_name.parse::<IpAddr>().is_ok() {
+            if server_addr.port() != 853 {
+                format!("quic://{server_addr}")
+            } else {
+                format!("quic://{}", server_addr.ip())
+            }
+        } else {
+            format!("quic://{server_name}")
+        };
         Ok(Self {
             mode: DoqMode::Direct { server_addr },
             server_name,
+            display_label,
             quinn_config,
             timeout: DEFAULT_DNS_TIMEOUT,
             udp_binder: None,
@@ -333,15 +362,24 @@ impl DoqClient {
         let server_name = server_name.into();
         validate_server_name(&server_name)?;
         let quinn_config = build_quinn_client_config(tls_config)?;
+        let display_label = format!("quic://{server_name}");
         Ok(Self {
             mode: DoqMode::Proxied { dialer, target },
             server_name,
+            display_label,
             quinn_config,
             timeout: DEFAULT_DNS_TIMEOUT,
             udp_binder: None,
             clock: None,
             session: AsyncMutex::new(None),
         })
+    }
+
+    /// Overrides the display authority label reported by [`DnsUpstream::server_label`].
+    #[must_use]
+    pub fn with_display_label(mut self, label: impl Into<String>) -> Self {
+        self.display_label = label.into();
+        self
     }
 
     /// Overrides the per-query timeout (default `5 s`).
@@ -578,6 +616,10 @@ impl DnsUpstream for DoqClient {
         wire_query: &'a [u8],
     ) -> BoxFuture<'a, Result<Vec<u8>, DnsUpstreamError>> {
         Box::pin(async move { self.query(wire_query).await })
+    }
+
+    fn server_label(&self) -> String {
+        self.display_label.clone()
     }
 
     fn notify_network_changed<'a>(&'a self) -> BoxFuture<'a, ()> {
@@ -1061,6 +1103,10 @@ impl DnsUpstream for PlainDnsUpstream {
                 .await
                 .map_err(|_| DnsUpstreamError::Timeout)?
         })
+    }
+
+    fn server_label(&self) -> String {
+        self.server_addr.to_string()
     }
 }
 

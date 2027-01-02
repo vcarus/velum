@@ -1124,6 +1124,17 @@ pub struct FakeIpEntry {
     /// Remaining positive TTL in seconds for upstream cache entries (`None` for pool/static rows).
     #[serde(default)]
     pub ttl_secs: Option<u64>,
+    /// Specific DNS server or local table that produced the resolution (for example
+    /// `"quic://192.0.2.53"` or `"Profile [Host]"`).
+    #[serde(default)]
+    pub server: String,
+    /// Real resolved IP list, alias, or `[Host]` target (`None` for pure Fake-IP pool entries).
+    #[serde(default)]
+    pub resolved_result: Option<String>,
+    /// Correlated IPv4 Fake-IP (`198.18.x.y`) allocated for `domain`, if present in the Fake-IP
+    /// pool.
+    #[serde(default)]
+    pub fake_ip: Option<String>,
 }
 
 /// Phase-timed diagnostic HTTP probe report returned by [`ControlRequest::HttpProbe`].
