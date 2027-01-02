@@ -450,11 +450,15 @@ impl HelperLockdownMachine {
                 }
             }
             MachineEvent::DisarmPf => {
+                // Clear `active_utun` on clean disarm so a subsequent `EngineDisconnected` EOF
+                // in `Disarmed` does not trigger `teardown_network_stack` and wipe active System
+                // Proxy settings or run fallback `route delete` sweeps.
                 self.mode = HelperMode::Disarmed;
+                self.active_utun = None;
                 Ok(TransitionEffects {
                     pf_effect: PfEffect::Disable,
                     flush_non_velum_states: false,
-                    close_retained_utun: false,
+                    close_retained_utun: true,
                     teardown_network_stack: false,
                     persist_state: true,
                 })

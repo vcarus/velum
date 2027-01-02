@@ -2,7 +2,7 @@
 //! `velumctl` and `Velum.app`, plus a `tracing` layer feeding [`velum_control::RedactedLogBuffer`]
 //! (V001).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -40,8 +40,8 @@ use crate::dns_builder::run_dns_probe;
 use crate::engine::{
     BUILTIN_DEFAULT_PROFILE, CaptiveBypassError, DEFAULT_PROBE_HTTP_URL, DEFAULT_PROBE_UDP_TARGET,
     DaemonState, atomic_write_private_file, materialize_default_profile_if_needed,
-    parse_udp_probe_spec, pick_tier2_dns_policy, validate_profile_text_with_modules,
-    validated_default_utun_mtu,
+    parse_udp_probe_spec, pick_tier2_dns_policy, proxy_chips, proxy_kind_str, proxy_underlying,
+    validate_profile_text_with_modules, validated_default_utun_mtu,
 };
 use crate::modules::{
     ModuleRecord, build_module_views, derive_module_id, is_safe_module_id, load_module_registry,
@@ -55,6 +55,13 @@ use crate::tun_bridge::EnhancedModeError;
 /// Default Fake-TLS cover domain used when regenerating an `ee` secret without an explicit
 /// `--cover-domain` override.
 const DEFAULT_MTPROTO_COVER_DOMAIN: &str = "www.cloudflare.com";
+
+/// Resolved `(tcp_rtt_ms, udp_rtt_ms, ewma_score_ms, in_cooldown, last_probe_failed)` tuple
+/// propagated transitively across nested `[Proxy Group]` cards.
+type ResolvedGroupTelemetry = (Option<u64>, Option<u64>, Option<u64>, bool, bool);
+
+/// Per-poll memoized `(country, asn, as_org)` GeoIP lookup entry.
+type GeoAsnMemo = (Option<String>, Option<u32>, Option<String>);
 
 /// Control RPC request handler backed by [`DaemonState`].
 pub(crate) struct DaemonControlHandler {
@@ -402,7 +409,14 @@ impl DaemonControlHandler {
             .clone_overview_fields();
         let (active_tcp_flows, active_udp_flows) = self.state.flow_tracker.active_counts();
         let totals = self.state.flow_tracker.totals();
-        let (upload_bps, download_bps, sparkline_up_bps, sparkline_down_bps) = {
+        let (
+            upload_bps,
+            download_bps,
+            sparkline_up_bps,
+            sparkline_down_bps,
+            sparkline_sample_seq,
+            sparkline_latest_unix_secs,
+        ) = {
             let sp = self
                 .state
                 .sparkline
@@ -413,6 +427,8 @@ impl DaemonControlHandler {
                 sp.download_bps,
                 sp.up_samples.iter().copied().collect(),
                 sp.down_samples.iter().copied().collect(),
+                sp.sample_seq,
+                sp.latest_unix_secs,
             )
         };
         let primary_interface = self.state.iface_monitor.current().map(|iface| iface.name);
@@ -435,6 +451,8 @@ impl DaemonControlHandler {
             download_bps,
             sparkline_up_bps,
             sparkline_down_bps,
+            sparkline_sample_seq,
+            sparkline_latest_unix_secs,
             active_tcp_flows,
             active_udp_flows,
             traffic_totals: TrafficTotals {
@@ -545,32 +563,51 @@ impl DaemonControlHandler {
         let mut dead_tested_groups: Vec<String> = Vec::new();
         let mut policy_groups = Vec::with_capacity(policies.groups.len());
         for grp in &policies.groups {
+            let is_failed = |m: &GroupMemberStatus| m.in_cooldown || m.last_probe_failed;
+            let is_tested = |m: &GroupMemberStatus| {
+                m.tcp_rtt_ms.is_some()
+                    || m.udp_rtt_ms.is_some()
+                    || m.ewma_score_ms.is_some()
+                    || is_failed(m)
+                    || is_builtin_policy_name(&m.name)
+            };
             let any_probed = grp.members.iter().any(|m| {
                 m.tcp_rtt_ms.is_some()
                     || m.udp_rtt_ms.is_some()
                     || m.ewma_score_ms.is_some()
-                    || m.in_cooldown
-                    || m.last_probe_failed
+                    || is_failed(m)
             });
-            let alive_count = if any_probed {
-                grp.members
-                    .iter()
-                    .filter(|m| {
-                        !m.in_cooldown
-                            && !m.last_probe_failed
-                            && (m.tcp_rtt_ms.is_some()
-                                || m.udp_rtt_ms.is_some()
-                                || m.ewma_score_ms.is_some()
-                                || is_builtin_policy_name(&m.name))
-                    })
-                    .count()
-            } else {
-                grp.members
-                    .iter()
-                    .filter(|m| !m.in_cooldown && !m.last_probe_failed)
-                    .count()
+            // Never count untested standby members as dead; only explicitly failed or in-cooldown
+            // members are excluded from `alive_count`.
+            let alive_count = grp.members.iter().filter(|m| !is_failed(m)).count();
+            let all_tested = !grp.members.is_empty() && grp.members.iter().all(is_tested);
+            let selected_failed = grp
+                .selected
+                .as_deref()
+                .and_then(|sel| grp.members.iter().find(|m| m.name == sel))
+                .is_some_and(is_failed);
+            let tested_alive_count = grp
+                .members
+                .iter()
+                .filter(|m| {
+                    !is_failed(m)
+                        && (m.tcp_rtt_ms.is_some()
+                            || m.udp_rtt_ms.is_some()
+                            || m.ewma_score_ms.is_some()
+                            || is_builtin_policy_name(&m.name))
+                })
+                .count();
+            let is_dead_group = match grp.kind {
+                ProxyGroupKind::Select => {
+                    !grp.members.is_empty() && (selected_failed || (all_tested && alive_count == 0))
+                }
+                ProxyGroupKind::Smart => {
+                    !grp.members.is_empty()
+                        && ((all_tested && alive_count == 0)
+                            || (any_probed && selected_failed && tested_alive_count == 0))
+                }
             };
-            if any_probed && alive_count == 0 && !grp.members.is_empty() {
+            if is_dead_group {
                 dead_tested_groups.push(grp.name.clone());
             }
             let selected_latency = grp.selected.as_deref().and_then(|sel| {
@@ -922,34 +959,21 @@ impl DaemonControlHandler {
 
     fn build_policies(&self) -> PoliciesSnapshot {
         let policy_snap = self.state.policy_lookup.load();
-        let profile = self
-            .state
-            .active_profile
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .profile
-            .clone();
+        let profile = Arc::clone(
+            &self
+                .state
+                .active_profile
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .profile,
+        );
         let tel = self
             .state
             .telemetry
             .read()
             .unwrap_or_else(|p| p.into_inner());
 
-        let proxy_meta: BTreeMap<String, (Vec<String>, Option<String>)> = profile
-            .proxies
-            .iter()
-            .map(|p| {
-                (
-                    p.name.clone(),
-                    (
-                        proxy_chips(&p.config),
-                        proxy_underlying(&p.config).map(str::to_owned),
-                    ),
-                )
-            })
-            .collect();
-
-        let groups = policy_snap
+        let mut groups: Vec<ProxyGroupCard> = policy_snap
             .registry
             .all_group_snapshots()
             .into_iter()
@@ -959,24 +983,27 @@ impl DaemonControlHandler {
                     .into_iter()
                     .map(|m| {
                         let name = m.name.to_string();
-                        let (chips, underlying) = proxy_meta
+                        let (chips, underlying) = policy_snap
+                            .proxy_meta
                             .get(&name)
-                            .cloned()
+                            .map(|(_, c, up)| (c.clone(), up.clone()))
                             .unwrap_or_else(|| (Vec::new(), None));
-                        let failed = tel.proxy_probe_failed.contains(&name);
-                        // Evict stale pre-failure RTTs from snapshot projection so failed members
-                        // render `Failed` badges consistently across menu re-opens (V008).
-                        let tcp_rtt = if failed || m.in_cooldown {
+                        let tcp_failed = tel.proxy_tcp_probe_failed.contains(&name);
+                        let udp_failed = tel.proxy_udp_probe_failed.contains(&name);
+                        // Separate TCP and UDP probe failures so a failed UDP probe on a TCP-only
+                        // proxy never hides its valid TCP RTT, and prefer fresh single-policy TCP
+                        // telemetry over stale group `m.last_rtt_ms` (V008).
+                        let tcp_rtt = if tcp_failed || m.in_cooldown {
                             None
                         } else {
-                            m.last_rtt_ms
-                                .or_else(|| tel.proxy_tcp_rtt.get(&name).copied())
+                            tel.proxy_tcp_rtt.get(&name).copied().or(m.last_rtt_ms)
                         };
-                        let udp_rtt = if failed || m.in_cooldown {
+                        let udp_rtt = if udp_failed || m.in_cooldown {
                             None
                         } else {
                             tel.proxy_udp_rtt.get(&name).copied()
                         };
+                        let failed = tcp_failed || (udp_failed && tcp_rtt.is_none());
                         let ewma = m.ewma_rtt_ms.and_then(f64_ms_to_u64);
                         GroupMemberStatus {
                             name,
@@ -1008,6 +1035,43 @@ impl DaemonControlHandler {
             })
             .collect();
 
+        // Bounded transitive resolution pass (cycle-guarded up to depth 16 following
+        // `sub_group.selected`) so nested group members inherit the resolved leaf member's
+        // latency and failure status when their own values are unset.
+        let group_idx: HashMap<String, usize> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.name.clone(), i))
+            .collect();
+        let resolved_by_group: HashMap<String, ResolvedGroupTelemetry> = groups
+            .iter()
+            .filter_map(|g| {
+                resolve_nested_group_telemetry(&g.name, &groups, &group_idx)
+                    .map(|vals| (g.name.clone(), vals))
+            })
+            .collect();
+        for grp in &mut groups {
+            for m in &mut grp.members {
+                if let Some(&(tcp, udp, ewma, cooldown, failed)) = resolved_by_group.get(&m.name) {
+                    if m.tcp_rtt_ms.is_none() {
+                        m.tcp_rtt_ms = tcp;
+                    }
+                    if m.udp_rtt_ms.is_none() {
+                        m.udp_rtt_ms = udp;
+                    }
+                    if m.ewma_score_ms.is_none() {
+                        m.ewma_score_ms = ewma;
+                    }
+                    if !m.in_cooldown {
+                        m.in_cooldown = cooldown;
+                    }
+                    if !m.last_probe_failed {
+                        m.last_probe_failed = failed;
+                    }
+                }
+            }
+        }
+
         let proxies = profile
             .proxies
             .iter()
@@ -1019,23 +1083,38 @@ impl DaemonControlHandler {
                     .unwrap_or_else(|| {
                         !matches!(p.config, ProxyConfig::BuiltIn(BuiltInPolicy::Reject))
                     });
-                let failed = tel.proxy_probe_failed.contains(&p.name);
+                let tcp_failed = tel.proxy_tcp_probe_failed.contains(&p.name);
+                let udp_failed = tel.proxy_udp_probe_failed.contains(&p.name);
+                let tcp_rtt_ms = if tcp_failed {
+                    None
+                } else {
+                    tel.proxy_tcp_rtt.get(&p.name).copied()
+                };
+                let udp_rtt_ms = if udp_failed {
+                    None
+                } else {
+                    tel.proxy_udp_rtt.get(&p.name).copied()
+                };
+                let failed = tcp_failed || (udp_failed && tcp_rtt_ms.is_none());
+                let (kind, protocol_chips, underlying_proxy) = policy_snap
+                    .proxy_meta
+                    .get(&p.name)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        (
+                            proxy_kind_str(&p.config).to_owned(),
+                            proxy_chips(&p.config),
+                            proxy_underlying(&p.config).map(str::to_owned),
+                        )
+                    });
                 PolicyCard {
                     name: p.name.clone(),
-                    kind: proxy_kind_str(&p.config).to_owned(),
-                    protocol_chips: proxy_chips(&p.config),
-                    underlying_proxy: proxy_underlying(&p.config).map(str::to_owned),
+                    kind,
+                    protocol_chips,
+                    underlying_proxy,
                     supports_udp,
-                    tcp_rtt_ms: if failed {
-                        None
-                    } else {
-                        tel.proxy_tcp_rtt.get(&p.name).copied()
-                    },
-                    udp_rtt_ms: if failed {
-                        None
-                    } else {
-                        tel.proxy_udp_rtt.get(&p.name).copied()
-                    },
+                    tcp_rtt_ms,
+                    udp_rtt_ms,
                     last_probe_failed: failed,
                     avoided: policy_snap.registry.is_policy_avoided(&p.name),
                 }
@@ -1109,7 +1188,7 @@ impl DaemonControlHandler {
                             .write()
                             .unwrap_or_else(|p| p.into_inner());
                         tel.proxy_udp_rtt.insert(policy.to_owned(), ms);
-                        tel.proxy_probe_failed.remove(policy);
+                        tel.proxy_udp_probe_failed.remove(policy);
                     }
                     LatencyProbeResult {
                         policy: policy.to_owned(),
@@ -1126,7 +1205,7 @@ impl DaemonControlHandler {
                             .write()
                             .unwrap_or_else(|p| p.into_inner());
                         tel.proxy_udp_rtt.remove(policy);
-                        tel.proxy_probe_failed.insert(policy.to_owned());
+                        tel.proxy_udp_probe_failed.insert(policy.to_owned());
                     }
                     LatencyProbeResult {
                         policy: policy.to_owned(),
@@ -1147,7 +1226,7 @@ impl DaemonControlHandler {
                             .write()
                             .unwrap_or_else(|p| p.into_inner());
                         tel.proxy_tcp_rtt.insert(policy.to_owned(), ms);
-                        tel.proxy_probe_failed.remove(policy);
+                        tel.proxy_tcp_probe_failed.remove(policy);
                     }
                     LatencyProbeResult {
                         policy: policy.to_owned(),
@@ -1164,7 +1243,7 @@ impl DaemonControlHandler {
                             .write()
                             .unwrap_or_else(|p| p.into_inner());
                         tel.proxy_tcp_rtt.remove(policy);
-                        tel.proxy_probe_failed.insert(policy.to_owned());
+                        tel.proxy_tcp_probe_failed.insert(policy.to_owned());
                     }
                     LatencyProbeResult {
                         policy: policy.to_owned(),
@@ -1208,17 +1287,17 @@ impl DaemonControlHandler {
                         {
                             if udp {
                                 tel.proxy_udp_rtt.insert(name.clone(), ms);
+                                tel.proxy_udp_probe_failed.remove(&name);
                             } else {
                                 tel.proxy_tcp_rtt.insert(name.clone(), ms);
+                                tel.proxy_tcp_probe_failed.remove(&name);
                             }
-                            tel.proxy_probe_failed.remove(&name);
+                        } else if udp {
+                            tel.proxy_udp_rtt.remove(&name);
+                            tel.proxy_udp_probe_failed.insert(name.clone());
                         } else {
-                            if udp {
-                                tel.proxy_udp_rtt.remove(&name);
-                            } else {
-                                tel.proxy_tcp_rtt.remove(&name);
-                            }
-                            tel.proxy_probe_failed.insert(name.clone());
+                            tel.proxy_tcp_rtt.remove(&name);
+                            tel.proxy_tcp_probe_failed.insert(name.clone());
                         }
                         LatencyProbeResult {
                             policy: name,
@@ -1273,6 +1352,7 @@ impl DaemonControlHandler {
             .query
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase());
+        let mut geo_cache: HashMap<IpAddr, GeoAsnMemo> = HashMap::new();
         raw.into_iter()
             .filter(|snap| {
                 if let Some(ref pol) = filter.policy
@@ -1306,7 +1386,7 @@ impl DaemonControlHandler {
                 }
                 true
             })
-            .map(|flow| flow_to_connection_snapshot(flow, geo_asn.as_ref()))
+            .map(|flow| flow_to_connection_snapshot(flow, geo_asn.as_ref(), &mut geo_cache))
             .collect()
     }
 
@@ -1699,7 +1779,8 @@ impl DaemonControlHandler {
                         .unwrap_or_else(|p| p.into_inner());
                     tel.proxy_tcp_rtt.clear();
                     tel.proxy_udp_rtt.clear();
-                    tel.proxy_probe_failed.clear();
+                    tel.proxy_tcp_probe_failed.clear();
+                    tel.proxy_udp_probe_failed.clear();
                 }
                 self.persist_active_profile_name(name);
                 ControlResponse::CompiledProfile(ProfileView::from_profile(&compiled))
@@ -3888,6 +3969,7 @@ fn backup_profile_prev(profile_path: &Path) -> Result<(), String> {
 fn flow_to_connection_snapshot(
     flow: FlowSnapshot,
     geo_asn: &dyn GeoAsnLookup,
+    geo_cache: &mut HashMap<IpAddr, GeoAsnMemo>,
 ) -> ConnectionSnapshot {
     let target_ip = match flow.target.host {
         TargetHost::Ip(ip) => Some(ip),
@@ -3899,12 +3981,19 @@ fn flow_to_connection_snapshot(
         .filter(|ip| !velum_dns_fakeip::is_fake_ip(*ip))
         .map(canonicalize_ip);
     let (dst_ip, dst_country, dst_asn, dst_as_org) = match resolved_ip {
-        Some(ip) => (
-            Some(ip.to_string()),
-            geo_asn.lookup_country(ip),
-            geo_asn.lookup_asn(ip),
-            geo_asn.lookup_asn_org(ip),
-        ),
+        Some(ip) => {
+            let (country, asn, as_org) = geo_cache
+                .entry(ip)
+                .or_insert_with(|| {
+                    (
+                        geo_asn.lookup_country(ip),
+                        geo_asn.lookup_asn(ip),
+                        geo_asn.lookup_asn_org(ip),
+                    )
+                })
+                .clone();
+            (Some(ip.to_string()), country, asn, as_org)
+        }
         None => (None, None, None, None),
     };
 
@@ -4034,81 +4123,43 @@ fn parse_stun_server_target(raw: &str) -> Result<TargetAddr, String> {
     ))
 }
 
+/// Walks nested `[Proxy Group]` selections up to depth 16 (cycle-guarded) to resolve the leaf
+/// member's `(tcp_rtt_ms, udp_rtt_ms, ewma_score_ms, in_cooldown, last_probe_failed)` telemetry.
+fn resolve_nested_group_telemetry(
+    start_group: &str,
+    groups: &[ProxyGroupCard],
+    group_idx: &HashMap<String, usize>,
+) -> Option<ResolvedGroupTelemetry> {
+    let mut cur_name = start_group;
+    let mut visited: HashSet<&str> = HashSet::new();
+    for _ in 0..16 {
+        if !visited.insert(cur_name) {
+            return None;
+        }
+        let &idx = group_idx.get(cur_name)?;
+        let grp = &groups[idx];
+        let sel_name = grp.selected.as_deref()?;
+        let sel_member = grp.members.iter().find(|m| m.name == sel_name)?;
+        if group_idx.contains_key(sel_name) {
+            cur_name = sel_name;
+        } else {
+            return Some((
+                sel_member.tcp_rtt_ms,
+                sel_member.udp_rtt_ms,
+                sel_member.ewma_score_ms,
+                sel_member.in_cooldown,
+                sel_member.last_probe_failed,
+            ));
+        }
+    }
+    None
+}
+
 fn format_target_host(host: &TargetHost) -> String {
     match host {
         TargetHost::Ip(ip) => ip.to_string(),
         TargetHost::Domain(domain) => domain.to_string(),
     }
-}
-
-fn proxy_kind_str(cfg: &ProxyConfig) -> &'static str {
-    match cfg {
-        ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => "direct",
-        ProxyConfig::BuiltIn(BuiltInPolicy::Reject) => "reject",
-        ProxyConfig::BuiltIn(BuiltInPolicy::RejectTinygif) => "reject-tinygif",
-        ProxyConfig::BuiltIn(BuiltInPolicy::RejectDrop) => "reject-drop",
-        ProxyConfig::Bauta(_) => "bauta",
-        ProxyConfig::Masque(_) => "masque",
-        ProxyConfig::Shadowsocks(_) => "ss",
-    }
-}
-
-fn proxy_underlying(cfg: &ProxyConfig) -> Option<&str> {
-    match cfg {
-        ProxyConfig::BuiltIn(_) => None,
-        ProxyConfig::Bauta(b) => b.underlying_proxy.as_deref(),
-        ProxyConfig::Masque(m) => m.underlying_proxy.as_deref(),
-        ProxyConfig::Shadowsocks(s) => s.underlying_proxy.as_deref(),
-    }
-}
-
-fn proxy_chips(cfg: &ProxyConfig) -> Vec<String> {
-    let mut chips = Vec::new();
-    match cfg {
-        ProxyConfig::BuiltIn(BuiltInPolicy::Direct) => chips.push("DIRECT".to_owned()),
-        ProxyConfig::BuiltIn(_) => chips.push("REJECT".to_owned()),
-        ProxyConfig::Bauta(b) => {
-            chips.push("bauta".to_owned());
-            if b.fec {
-                chips.push("FEC".to_owned());
-            }
-            if b.ech_config.is_some() {
-                chips.push("ECH".to_owned());
-            }
-            if let Some(alg) = b.ml_dsa_algorithm {
-                chips.push(alg.as_str().to_ascii_uppercase());
-            } else if b.ml_dsa_cert_fingerprint_sha256.is_some() {
-                chips.push("ML-DSA".to_owned());
-            }
-            if b.obfuscation_key.is_some() {
-                chips.push("OBFS".to_owned());
-            }
-        }
-        ProxyConfig::Masque(m) => {
-            chips.push("masque".to_owned());
-            if m.server_cert_fingerprint_sha256.is_some()
-                || m.ml_dsa_cert_fingerprint_sha256.is_some()
-            {
-                chips.push("PINNED".to_owned());
-            }
-        }
-        ProxyConfig::Shadowsocks(s) => {
-            if matches!(
-                s.cipher,
-                velum_config_surge::ShadowsocksCipher::Blake3_2022Aes128Gcm
-                    | velum_config_surge::ShadowsocksCipher::Blake3_2022Aes256Gcm
-                    | velum_config_surge::ShadowsocksCipher::Blake3_2022ChaCha20Poly1305
-            ) {
-                chips.push("SS-2022".to_owned());
-            } else {
-                chips.push("SS".to_owned());
-            }
-            if s.udp_relay {
-                chips.push("UDP".to_owned());
-            }
-        }
-    }
-    chips
 }
 
 fn f64_ms_to_u64(val: f64) -> Option<u64> {

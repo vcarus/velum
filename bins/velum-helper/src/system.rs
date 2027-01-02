@@ -917,7 +917,7 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
             &mtu_str,
             "up",
         ];
-        run_ifconfig_clearing_stale_utun_routes(utun_name.as_str(), &v4_args)?;
+        run_ifconfig_clearing_stale_utun_routes(utun_name.as_str(), false, &v4_args)?;
 
         if ipv6_vif {
             let v6_args = [
@@ -928,7 +928,7 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
                 UTUN_IPV6_PREFIX_LEN,
                 "up",
             ];
-            run_ifconfig_clearing_stale_utun_routes(utun_name.as_str(), &v6_args)?;
+            run_ifconfig_clearing_stale_utun_routes(utun_name.as_str(), true, &v6_args)?;
         }
         Ok(())
     }
@@ -942,11 +942,49 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
         // into `utun` so `_velum`'s `IP_BOUND_IF` outbound sockets never see a transient
         // `ENETUNREACH` window during tunnel bring-up (V007).
         self.ensure_physical_scoped_default_route();
+        let prev_routes = self
+            .installed_routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let planned = build_planned_routes(plan, physical.as_deref());
         let mut installed = Vec::with_capacity(planned.len());
 
         for entry in planned {
+            if prev_routes.contains(&entry) {
+                installed.push(entry);
+                continue;
+            }
             let family = if entry.is_ipv6 { "-inet6" } else { "-inet" };
+            // When roaming moves a Velum-owned prefix (such as RFC 1918 LAN bypasses) from an
+            // older interface to a new primary interface, delete the older Velum-owned route first
+            // so `route add` on the new interface succeeds instead of hitting `File exists`.
+            if let Some(old) = prev_routes
+                .iter()
+                .find(|r| r.is_ipv6 == entry.is_ipv6 && r.cidr == entry.cidr)
+            {
+                if old.target_interface.is_empty() {
+                    let _ = run_checked(
+                        "/sbin/route",
+                        &["-n", "delete", family, "-net", &old.cidr],
+                        None,
+                    );
+                } else {
+                    let _ = run_checked(
+                        "/sbin/route",
+                        &[
+                            "-n",
+                            "delete",
+                            family,
+                            "-net",
+                            &old.cidr,
+                            "-ifp",
+                            &old.target_interface,
+                        ],
+                        None,
+                    );
+                }
+            }
             let mut args: Vec<&str> = vec!["-n", "add", family, "-net", &entry.cidr];
             if entry.reject {
                 args.push("-reject");
@@ -1299,7 +1337,10 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
                 .proxy_services
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            owned.as_ref() == Some(spec) && *tracked == services && macos_any_system_proxy_enabled()
+            owned.as_ref() == Some(spec)
+                && !services.is_empty()
+                && services.iter().all(|svc| tracked.contains(svc))
+                && macos_any_system_proxy_enabled()
         };
         if !already_applied {
             for svc in &services {
@@ -1360,7 +1401,13 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
                 .proxy_services
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = services;
+            // Union newly configured services across roaming (for example Wi-Fi -> Ethernet) so
+            // `clear_system_proxy` disables proxies on every service Velum touched.
+            for svc in services {
+                if !guard.contains(&svc) {
+                    guard.push(svc);
+                }
+            }
         }
         {
             let mut owned = self
@@ -1485,35 +1532,46 @@ fn is_velum_owned_global_route(entry: &PlannedRoute) -> bool {
     }
 }
 
-/// Clears any stale `SCDynamicStore` `IPv4`/`IPv6` service keys and orphaned `198.18.0.1`,
-/// `fd00:198:18::1`, or recycled-`utun` `ff02::%<utun>/32` / `fe80::%<utun>/64` radix entries left
-/// behind in `LockdownHold` after `SIGKILL`, retrying `/sbin/ifconfig` briefly on `File exists`
-/// while `configd` (`IPMonitor`) and XNU `dlil` finish detaching the previous `utun` (V001).
-fn run_ifconfig_clearing_stale_utun_routes(utun_if: &str, args: &[&str]) -> Result<()> {
-    let clear_ip_keys = format!(
-        "remove {key}/IPv4\nremove {key}/IPv6\nquit\n",
-        key = VELUM_DNS_SERVICE_KEY
-    );
-    let _ = run_checked("/usr/sbin/scutil", &[], Some(clear_ip_keys.as_bytes()));
+/// Configures `utun_if` with `/sbin/ifconfig`, retrying on `File exists` while clearing only
+/// stale routes and `SCDynamicStore` keys belonging to the address family being configured so
+/// `ipv6_vif = true` never deletes the `198.18.0.0/15` IPv4 Fake-IP route (V001).
+fn run_ifconfig_clearing_stale_utun_routes(
+    utun_if: &str,
+    is_ipv6: bool,
+    args: &[&str],
+) -> Result<()> {
     let ff02_scoped = format!("ff02::%{utun_if}/32");
     let fe80_scoped = format!("fe80::%{utun_if}/64");
 
     const MAX_ATTEMPTS: usize = 15;
     for attempt in 0..MAX_ATTEMPTS {
-        for route_args in [
-            &["-n", "delete", "-inet", "-net", "198.18.0.1/32"][..],
-            &["-n", "delete", "-inet", "-host", UTUN_IPV4_ADDR][..],
-            &["-n", "delete", "-inet", "-net", "198.18.0.0/15"][..],
-            &["-n", "delete", "-inet6", "-net", ff02_scoped.as_str()][..],
-            &["-n", "delete", "-inet6", "-net", fe80_scoped.as_str()][..],
-            &["-n", "delete", "-inet6", "-host", UTUN_IPV6_ADDR][..],
-            &["-n", "delete", "-inet6", "-net", "fd00:198:18::/64"][..],
-        ] {
-            let _ = run_checked("/sbin/route", route_args, None);
-        }
         match run_checked("/sbin/ifconfig", args, None) {
             Ok(_) => return Ok(()),
             Err(err) if attempt + 1 < MAX_ATTEMPTS && err.to_string().contains("File exists") => {
+                if is_ipv6 {
+                    let clear_v6_key =
+                        format!("remove {key}/IPv6\nquit\n", key = VELUM_DNS_SERVICE_KEY);
+                    let _ = run_checked("/usr/sbin/scutil", &[], Some(clear_v6_key.as_bytes()));
+                    for route_args in [
+                        &["-n", "delete", "-inet6", "-net", ff02_scoped.as_str()][..],
+                        &["-n", "delete", "-inet6", "-net", fe80_scoped.as_str()][..],
+                        &["-n", "delete", "-inet6", "-host", UTUN_IPV6_ADDR][..],
+                        &["-n", "delete", "-inet6", "-net", "fd00:198:18::/64"][..],
+                    ] {
+                        let _ = run_checked("/sbin/route", route_args, None);
+                    }
+                } else {
+                    let clear_v4_key =
+                        format!("remove {key}/IPv4\nquit\n", key = VELUM_DNS_SERVICE_KEY);
+                    let _ = run_checked("/usr/sbin/scutil", &[], Some(clear_v4_key.as_bytes()));
+                    for route_args in [
+                        &["-n", "delete", "-inet", "-net", "198.18.0.1/32"][..],
+                        &["-n", "delete", "-inet", "-host", UTUN_IPV4_ADDR][..],
+                        &["-n", "delete", "-inet", "-net", "198.18.0.0/15"][..],
+                    ] {
+                        let _ = run_checked("/sbin/route", route_args, None);
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Err(err) => return Err(err),

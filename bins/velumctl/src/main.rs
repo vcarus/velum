@@ -1100,12 +1100,22 @@ async fn rpc_call(socket: &Path, req: ControlRequest) -> Result<ControlResponse>
 fn cmd_check(path: &Path, json: bool) -> Result<()> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read profile '{}'", path.display()))?;
-    let doc = ProfileDocument::parse(&raw)
-        .map_err(|err| anyhow!("CST parse error in '{}': {err}", path.display()))?;
     let profile_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let effective_raw = if !extract_include_targets(&raw).is_empty() && profile_dir.is_dir() {
+        expand_surge_includes(&raw, profile_dir).map_err(|err| {
+            anyhow!(
+                "detached #!include expansion failed in '{}': {err}",
+                path.display()
+            )
+        })?
+    } else {
+        raw
+    };
+    let doc = ProfileDocument::parse(&effective_raw)
+        .map_err(|err| anyhow!("CST parse error in '{}': {err}", path.display()))?;
     let state_dir = profile_dir.join(".velum-state");
     let loaded_modules = load_offline_enabled_modules(profile_dir, &state_dir);
     let module_inputs: Vec<SgModuleInput<'_>> = loaded_modules
@@ -2963,11 +2973,15 @@ fn print_response(resp: &ControlResponse, json: bool) -> Result<()> {
         ControlResponse::Pong { daemon_version } => println!("pong (velumd {daemon_version})"),
         ControlResponse::Overview(ov) => {
             println!(
-                "velumd {} | profile={} | mode={} (global={}) | uptime={}s | up={} B/s | down={} B/s | flows=TCP:{} UDP:{} | lockdown={:?}",
+                "velumd {} | profile={} | mode={} (global={}) | system_proxy={} | enhanced_mode={} | utun={} | primary_interface={} | uptime={}s | up={} B/s | down={} B/s | flows=TCP:{} UDP:{} | lockdown={:?}",
                 ov.daemon_version,
                 ov.active_profile,
                 ov.outbound_mode,
                 ov.global_policy.as_deref().unwrap_or("-"),
+                ov.system_proxy_enabled,
+                ov.enhanced_mode_enabled,
+                ov.utun_interface.as_deref().unwrap_or("-"),
+                ov.primary_interface.as_deref().unwrap_or("-"),
                 ov.uptime_secs,
                 ov.upload_bps,
                 ov.download_bps,

@@ -173,6 +173,10 @@ impl RedactedLogBuffer {
     /// Queries buffered log entries filtered by optional minimum severity (`Error <= ... <= Trace`),
     /// optional case-insensitive subsystem prefix, optional exclusive `after_seq` cursor, and
     /// `limit`.
+    ///
+    /// When `after_seq` is `None` and `limit > 0`, returns the most recent `limit` matching
+    /// entries in ascending `seq` order so CLI `--limit`, diagnostics bundles, and initial UI
+    /// loads surface recent events instead of the oldest buffered entries.
     #[must_use]
     pub fn query(
         &self,
@@ -182,7 +186,7 @@ impl RedactedLogBuffer {
         limit: usize,
     ) -> Vec<LogEntry> {
         let guard = self.lock();
-        let sub_filter = subsystem.map(|s| s.trim().to_ascii_lowercase());
+        let sub_filter = subsystem.map(str::trim);
         let cap = if limit == 0 {
             guard.entries.len()
         } else {
@@ -190,25 +194,48 @@ impl RedactedLogBuffer {
         };
         let mut out = Vec::with_capacity(cap);
 
-        for entry in &guard.entries {
+        let matches_entry = |entry: &LogEntry| -> bool {
             if let Some(after) = after_seq
                 && entry.seq <= after
             {
-                continue;
+                return false;
             }
             if let Some(max_verbose) = min_level
                 && entry.level > max_verbose
             {
-                continue;
+                return false;
             }
-            if let Some(ref prefix) = sub_filter
-                && !entry.subsystem.to_ascii_lowercase().starts_with(prefix)
+            if let Some(prefix) = sub_filter
+                && !entry
+                    .subsystem
+                    .get(..prefix.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
             {
-                continue;
+                return false;
             }
-            out.push(entry.clone());
-            if limit > 0 && out.len() >= limit {
-                break;
+            true
+        };
+
+        if after_seq.is_none() && limit > 0 {
+            for entry in guard.entries.iter().rev() {
+                if !matches_entry(entry) {
+                    continue;
+                }
+                out.push(entry.clone());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            out.reverse();
+        } else {
+            for entry in &guard.entries {
+                if !matches_entry(entry) {
+                    continue;
+                }
+                out.push(entry.clone());
+                if limit > 0 && out.len() >= limit {
+                    break;
+                }
             }
         }
         out

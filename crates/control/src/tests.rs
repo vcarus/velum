@@ -660,6 +660,8 @@ fn sample_overview() -> OverviewSnapshot {
         download_bps: 8192,
         sparkline_up_bps: vec![512, 1024],
         sparkline_down_bps: vec![4096, 8192],
+        sparkline_sample_seq: 42,
+        sparkline_latest_unix_secs: 1_700_000_042,
         active_tcp_flows: 3,
         active_udp_flows: 1,
         traffic_totals: TrafficTotals {
@@ -1112,14 +1114,23 @@ socks5-listen = 127.0.0.1:1080, 127.0.0.1:1089
     }
     assert_eq!(buf.len(), MAX_LOG_ENTRIES);
 
-    let info_only = buf.query(Some(LogLevel::Info), Some("inbound"), None, 5);
+    let info_only = buf.query(Some(LogLevel::Info), Some("INBOUND"), None, 5);
     assert_eq!(info_only.len(), 5);
     assert!(info_only.iter().all(|e| e.level <= LogLevel::Info));
     assert!(info_only.iter().all(|e| !e.message.contains("secret")));
+    // Verify `after_seq = None, limit > 0` returns the most recent 5 matching entries in ascending
+    // `seq` order rather than the oldest 5 entries.
+    assert!(info_only.windows(2).all(|w| w[0].seq < w[1].seq));
+    let all_info = buf.query(Some(LogLevel::Info), Some("inbound"), None, 0);
+    assert_eq!(
+        info_only.last().map(|e| e.seq),
+        all_info.last().map(|e| e.seq)
+    );
 
     let after = buf.query(None, None, Some(info_only[0].seq), 2);
     assert_eq!(after.len(), 2);
     assert!(after[0].seq > info_only[0].seq);
+    assert!(after[1].seq > after[0].seq);
 }
 
 #[test]

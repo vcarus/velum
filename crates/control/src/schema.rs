@@ -95,6 +95,12 @@ pub struct OverviewSnapshot {
     pub sparkline_up_bps: Vec<u64>,
     /// 60-second download throughput sparkline samples in bytes per second.
     pub sparkline_down_bps: Vec<u64>,
+    /// Monotonic 1-second sparkline sample counter incremented on every daemon tick.
+    #[serde(default)]
+    pub sparkline_sample_seq: u64,
+    /// Unix epoch seconds timestamp of the most recent sparkline sample.
+    #[serde(default)]
+    pub sparkline_latest_unix_secs: u64,
     /// Count of currently active TCP flows.
     pub active_tcp_flows: usize,
     /// Count of currently active UDP flows.

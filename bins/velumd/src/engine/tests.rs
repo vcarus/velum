@@ -412,6 +412,7 @@ async fn handle_network_change_notifies_dns_and_chained_masque_carrier_safely() 
         registry: Arc::clone(&prev_snap.registry),
         outbound_registry: Arc::new(outbound_registry),
         planned: prev_snap.planned.clone(),
+        proxy_meta: prev_snap.proxy_meta.clone(),
     }));
 
     let ev = NetworkChangeEvent {
@@ -1862,6 +1863,119 @@ async fn module_content_read_save_desc_unescape_and_rollback() {
         panic!("expected DryRunRule");
     };
     assert_eq!(dry_v2.action, "REJECT");
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn nested_group_latency_propagates_transitively_and_separates_tcp_udp_failures() {
+    let (state, root) = make_test_daemon_state("nested-rtt").await;
+    let conf = "[General]\n\
+        dns-server = 223.5.5.5\n\
+        [Proxy]\n\
+        LeafNode = direct\n\
+        BackupNode = direct\n\
+        [Proxy Group]\n\
+        SMART = smart, LeafNode, BackupNode\n\
+        Private = select, SMART, BackupNode\n\
+        Proxy = select, Private, DIRECT\n\
+        [Rule]\n\
+        FINAL,Proxy\n";
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path, conf.to_owned())
+        .await
+        .expect("apply profile");
+
+    // Seed TCP RTT on `LeafNode` plus a failed UDP probe to verify TCP RTT survives UDP failure
+    // and propagates transitively through `SMART -> Private -> Proxy`.
+    {
+        let mut tel = state.telemetry.write().unwrap_or_else(|p| p.into_inner());
+        tel.proxy_tcp_rtt.insert("LeafNode".to_owned(), 37);
+        tel.proxy_udp_probe_failed.insert("LeafNode".to_owned());
+    }
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let ControlResponse::Policies(policies) = handler.handle(ControlRequest::ListPolicies).await
+    else {
+        panic!("expected Policies response");
+    };
+
+    let leaf_card = policies
+        .proxies
+        .iter()
+        .find(|p| p.name == "LeafNode")
+        .expect("LeafNode card");
+    assert_eq!(leaf_card.tcp_rtt_ms, Some(37));
+    assert_eq!(leaf_card.udp_rtt_ms, None);
+    assert!(!leaf_card.last_probe_failed);
+
+    let proxy_group = policies
+        .groups
+        .iter()
+        .find(|g| g.name == "Proxy")
+        .expect("Proxy group");
+    let private_member = proxy_group
+        .members
+        .iter()
+        .find(|m| m.name == "Private")
+        .expect("Private member");
+    assert_eq!(private_member.tcp_rtt_ms, Some(37));
+    assert!(!private_member.last_probe_failed);
+
+    state.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn doctor_stays_healthy_when_unselected_select_member_fails() {
+    let (state, root) = make_test_daemon_state("doctor-select-standby").await;
+    let conf = "[General]\n\
+        dns-server = 223.5.5.5\n\
+        [Proxy]\n\
+        ActiveNode = direct\n\
+        StandbyNode = direct\n\
+        [Proxy Group]\n\
+        Proxy = select, ActiveNode, StandbyNode\n\
+        [Rule]\n\
+        FINAL,Proxy\n";
+    let profile_path = root.join("profiles/Default.conf");
+    atomic_write_private_file(&profile_path, conf.as_bytes()).expect("write profile");
+    let _ = state
+        .apply_profile("Default".to_owned(), profile_path, conf.to_owned())
+        .await
+        .expect("apply profile");
+
+    // Mark unselected `StandbyNode` as failed while selected `ActiveNode` remains untested.
+    {
+        let mut tel = state.telemetry.write().unwrap_or_else(|p| p.into_inner());
+        tel.proxy_tcp_probe_failed.insert("StandbyNode".to_owned());
+    }
+
+    let handler = DaemonControlHandler::new(Arc::clone(&state));
+    let ControlResponse::Doctor(report) = handler.handle(ControlRequest::Doctor).await else {
+        panic!("expected Doctor response");
+    };
+    assert_eq!(report.overall_status, DoctorOverallStatus::Healthy);
+    assert_eq!(report.policy_groups[0].alive_count, 1);
+
+    // Failing the actively selected member must degrade Doctor.
+    {
+        let mut tel = state.telemetry.write().unwrap_or_else(|p| p.into_inner());
+        tel.proxy_tcp_probe_failed.insert("ActiveNode".to_owned());
+    }
+    let ControlResponse::Doctor(degraded) = handler.handle(ControlRequest::Doctor).await else {
+        panic!("expected Doctor response");
+    };
+    assert_eq!(degraded.overall_status, DoctorOverallStatus::Degraded);
+    assert!(
+        degraded
+            .checks
+            .iter()
+            .any(|c| c.id == "policy_groups" && c.status == DoctorCheckStatus::Warn)
+    );
 
     state.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);

@@ -520,7 +520,11 @@ pub(crate) async fn stop_enhanced_session(
     let mut needs_reconnect = false;
 
     if let Err(err) = session.helper_client.unpublish_dns().await {
-        needs_reconnect = matches!(err, HelperIpcError::Io(_) | HelperIpcError::Framing(_));
+        needs_reconnect = match &err {
+            HelperIpcError::Io(_) | HelperIpcError::Framing(_) => true,
+            HelperIpcError::Remote(msg) => msg.to_ascii_lowercase().contains("superseded"),
+            _ => false,
+        };
         first_err = Some(anyhow!("UnpublishDns failed: {err}"));
     }
 
