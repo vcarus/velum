@@ -202,19 +202,19 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     public func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
-        menu.highlightedItem?.view?.needsDisplay = true
-        item?.view?.needsDisplay = true
+        // AppKit invokes `willHighlight` BEFORE flipping `item.isHighlighted`, and
+        // `DispatchQueue.main.async` is deferred during active menu tracking. Update explicit
+        // menu-highlight state synchronously on only the outgoing and incoming rows so hover
+        // highlights track pointer motion with zero lag (`V011`).
         for candidate in menu.items {
-            if candidate !== item,
-               let row = candidate.view as? VelumMenuRowView,
-               row.hasActiveHover
-            {
-                row.clearHoverIfOutsideWindow()
-            }
-        }
-        DispatchQueue.main.async {
-            for candidate in menu.items {
-                candidate.view?.needsDisplay = true
+            guard let row = candidate.view as? VelumMenuRowView else { continue }
+            if candidate === item {
+                row.setMenuHighlighted(true)
+            } else {
+                row.setMenuHighlighted(false)
+                if row.hasActiveHover {
+                    row.resetHoverState()
+                }
             }
         }
     }
@@ -1615,10 +1615,11 @@ internal final class VelumMenuRowView: NSView {
     private let hasSubmenu: Bool
     private var interaction: InteractionKind
 
+    private var isMenuHighlighted = false
     private var isHovered = false
     private var trackingAreaRef: NSTrackingArea?
 
-    var hasActiveHover: Bool { isHovered }
+    var hasActiveHover: Bool { isHovered || isMenuHighlighted }
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: fixedWidth, height: fixedHeight)
@@ -1668,10 +1669,10 @@ internal final class VelumMenuRowView: NSView {
 
     private var shouldHighlight: Bool {
         guard isInteractive else { return false }
-        if enclosingMenuItem?.isHighlighted == true {
+        if isMenuHighlighted || isHovered {
             return true
         }
-        return isHovered
+        return enclosingMenuItem?.isHighlighted == true
     }
 
     /// Computes natural single-line width so `resizeMenuRows` sizes the menu compactly within
@@ -1771,9 +1772,18 @@ internal final class VelumMenuRowView: NSView {
         }
     }
 
+    func setMenuHighlighted(_ highlighted: Bool) {
+        guard isInteractive else { return }
+        if isMenuHighlighted != highlighted {
+            isMenuHighlighted = highlighted
+            needsDisplay = true
+        }
+    }
+
     func resetHoverState() {
-        if isHovered {
+        if isHovered || isMenuHighlighted {
             isHovered = false
+            isMenuHighlighted = false
             needsDisplay = true
         }
     }
@@ -1807,8 +1817,9 @@ internal final class VelumMenuRowView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil && isHovered {
+        if window == nil && (isHovered || isMenuHighlighted) {
             isHovered = false
+            isMenuHighlighted = false
             needsDisplay = true
         }
     }
