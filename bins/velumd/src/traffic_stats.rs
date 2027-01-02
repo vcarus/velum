@@ -676,8 +676,8 @@ struct StoreInner {
     dirty: bool,
 }
 
-/// Thread-safe persistent Surge-style traffic statistics store attached to [`FlowTracker`]
-/// (`V010`).
+/// Thread-safe persistent Surge-style traffic statistics store attached to
+/// [`velum_inbound::FlowTracker`] (`V010`).
 pub(crate) struct TrafficStatsStore {
     file_path: PathBuf,
     tz: LocalTimeZone,
