@@ -113,17 +113,24 @@ public enum VelumBrandAssets {
         XnUy3AJzdCqmy0CoouoM9rBtr5Yevu1/Lf3fq5qjciyGbDAAAAAASUVORK5CYII=
         """
 
-    /// Multi-representation 18x18 pt white-ink archway tray icon for dark menu bars and Dark mode.
-    public static let trayDarkImage: NSImage = makeTrayImage(
-        oneXBase64: trayDark1xBase64,
-        twoXBase64: trayDark2xBase64
+    private final class ImmutableImageBox: @unchecked Sendable {
+        let image: NSImage
+        init(_ image: NSImage) { self.image = image }
+    }
+
+    private static let trayDarkBox = ImmutableImageBox(
+        makeTrayImage(oneXBase64: trayDark1xBase64, twoXBase64: trayDark2xBase64)
     )
 
-    /// Multi-representation 18x18 pt black-ink shaded archway tray icon for light menu bars.
-    public static let trayLightImage: NSImage = makeTrayImage(
-        oneXBase64: trayLight1xBase64,
-        twoXBase64: trayLight2xBase64
+    private static let trayLightBox = ImmutableImageBox(
+        makeTrayImage(oneXBase64: trayLight1xBase64, twoXBase64: trayLight2xBase64)
     )
+
+    /// Multi-representation 18x18 pt white-ink archway tray icon for dark menu bars and Dark mode.
+    public static var trayDarkImage: NSImage { trayDarkBox.image }
+
+    /// Multi-representation 18x18 pt black-ink shaded archway tray icon for light menu bars.
+    public static var trayLightImage: NSImage { trayLightBox.image }
 
     /// Resolves whether the tray icon should render the white-ink dark artwork. When AppKit passes
     /// a live `NSAppearance` inside a drawing handler, matching it keeps the icon legible against

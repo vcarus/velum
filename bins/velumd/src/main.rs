@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser as _;
+use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
-use velum_control::RedactedLogBuffer;
+use velum_control::{LogLevel, RedactedLogBuffer};
 use velumd::{Cli, EngineOptions, RedactedLogLayer, VelumRuntime, check_profile_with_dirs};
 
 #[tokio::main]
@@ -35,9 +36,30 @@ async fn main() -> Result<()> {
     }
 
     let log_buffer = Arc::new(RedactedLogBuffer::new());
+    let fmt_buffer = Arc::clone(&log_buffer);
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_target(true)
-        .with_ansi(false);
+        .with_ansi(false)
+        .with_filter(tracing_subscriber::filter::filter_fn(move |meta| {
+            let target = meta.target();
+            // Cap high-frequency packet/TLS internal spans at WARN on stdout/file logs so
+            // `/var/log/velum/velumd.log` never floods with per-packet `quinn_proto` traces.
+            if (target.starts_with("quinn_proto")
+                || target.starts_with("quinn_udp")
+                || target.starts_with("rustls"))
+                && *meta.level() > tracing::Level::WARN
+            {
+                return false;
+            }
+            let max_tracing = match fmt_buffer.max_level() {
+                LogLevel::Error => tracing::Level::ERROR,
+                LogLevel::Warn => tracing::Level::WARN,
+                LogLevel::Info => tracing::Level::INFO,
+                LogLevel::Debug => tracing::Level::DEBUG,
+                LogLevel::Trace => tracing::Level::TRACE,
+            };
+            *meta.level() <= max_tracing
+        }));
     let _ = tracing_subscriber::registry()
         .with(fmt_layer)
         .with(RedactedLogLayer::new(Arc::clone(&log_buffer)))

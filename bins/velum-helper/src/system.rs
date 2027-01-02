@@ -8,7 +8,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -820,6 +820,7 @@ pub fn networksetup_proxy_matches_endpoint(
 #[derive(Debug, Default)]
 pub struct MacOsSystemBackend {
     installed_routes: Mutex<Vec<PlannedRoute>>,
+    routes_verified_live: AtomicBool,
     proxy_services: Mutex<Vec<String>>,
     owned_system_proxy: Mutex<Option<SystemProxySpec>>,
     physical_v4_gateway: Mutex<Option<(String, Ipv4Addr)>>,
@@ -893,6 +894,11 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
             .with_context(|| format!("failed to open kernel utun with MTU {mtu}"))?;
         let name = ValidatedIfName::parse(&raw_name)
             .map_err(|err| anyhow!("kernel returned invalid utun name '{raw_name}': {err}"))?;
+        // A newly allocated kernel `utun` fd starts with an empty routing table even when XNU
+        // recycles a previously used `utunN` index (such as `utun4` across daemon restarts), so
+        // the next `set_routes` call must install every `utun` prefix rather than skipping entries
+        // remembered from a prior `utun` lifetime.
+        self.routes_verified_live.store(false, Ordering::Relaxed);
         Ok((name, fd))
     }
 
@@ -942,6 +948,7 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
         // into `utun` so `_velum`'s `IP_BOUND_IF` outbound sockets never see a transient
         // `ENETUNREACH` window during tunnel bring-up (V007).
         self.ensure_physical_scoped_default_route();
+        let can_reuse_live = self.routes_verified_live.load(Ordering::Relaxed);
         let prev_routes = self
             .installed_routes
             .lock()
@@ -951,18 +958,20 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
         let mut installed = Vec::with_capacity(planned.len());
 
         for entry in planned {
-            if prev_routes.contains(&entry) {
+            if can_reuse_live && prev_routes.contains(&entry) {
                 installed.push(entry);
                 continue;
             }
             let family = if entry.is_ipv6 { "-inet6" } else { "-inet" };
             // When roaming moves a Velum-owned prefix (such as RFC 1918 LAN bypasses) from an
-            // older interface to a new primary interface, delete the older Velum-owned route first
-            // so `route add` on the new interface succeeds instead of hitting `File exists`.
-            if let Some(old) = prev_routes
-                .iter()
-                .find(|r| r.is_ipv6 == entry.is_ipv6 && r.cidr == entry.cidr)
-            {
+            // older interface to a new primary interface (including across a daemon restart),
+            // delete the older Velum-owned route first so `route add` succeeds instead of hitting
+            // `File exists`.
+            if let Some(old) = prev_routes.iter().find(|r| {
+                r.is_ipv6 == entry.is_ipv6
+                    && r.cidr == entry.cidr
+                    && (r.target_interface != entry.target_interface || r.reject != entry.reject)
+            }) {
                 if old.target_interface.is_empty() {
                     let _ = run_checked(
                         "/sbin/route",
@@ -1011,13 +1020,21 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
                     installed.push(entry);
                 }
                 Err(err) if err.to_string().contains("File exists") => {
-                    // Preserve pre-existing macOS LAN, link-local, and physical subnet routes and
-                    // omit them from `installed_routes` so teardown never deletes host routes.
-                    debug!(
-                        cidr = %entry.cidr,
-                        target = %entry.target_interface,
-                        "preserving pre-existing host route"
-                    );
+                    if prev_routes.contains(&entry) {
+                        // A Velum-owned physical-interface route (such as an RFC 1918 LAN bypass)
+                        // survived a `utun` recycle; retain ownership in `installed` so the stale
+                        // sweep below does not delete it and `clear_routes` still tears it down.
+                        installed.push(entry);
+                    } else {
+                        // Preserve pre-existing macOS LAN, link-local, and physical subnet routes
+                        // and omit them from `installed_routes` so teardown never deletes host
+                        // routes.
+                        debug!(
+                            cidr = %entry.cidr,
+                            target = %entry.target_interface,
+                            "preserving pre-existing host route"
+                        );
+                    }
                 }
                 Err(err) => {
                     return Err(err).with_context(|| {
@@ -1078,11 +1095,13 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
                 );
             }
         }
+        self.routes_verified_live.store(true, Ordering::Relaxed);
         self.ensure_physical_scoped_default_route();
         Ok(())
     }
 
     fn clear_routes(&self) -> Result<()> {
+        self.routes_verified_live.store(false, Ordering::Relaxed);
         let routes = {
             let mut guard = self
                 .installed_routes
@@ -1180,6 +1199,10 @@ impl PrivilegedSystemBackend for MacOsSystemBackend {
     }
 
     fn restore_installed_routes(&self, routes: Vec<PlannedRoute>) {
+        // Routes loaded from `lockdown-state.json` on helper startup are retained strictly for
+        // `clear_routes` teardown; XNU destroys `utunN` routes automatically when the prior
+        // `velumd` fd closes, so `routes_verified_live` must stay `false`.
+        self.routes_verified_live.store(false, Ordering::Relaxed);
         let mut guard = self
             .installed_routes
             .lock()
@@ -1625,6 +1648,17 @@ fn discover_macos_physical_ipv4_gateway(phys_if: &str) -> Option<Ipv4Addr> {
         && let Some(gw) = parse_route_get_gateway_v4(&stdout, phys_if)
     {
         return Some(gw);
+    }
+    if let Ok((stdout, _)) = run_checked_split(
+        "/usr/sbin/ipconfig",
+        &["getoption", phys_if, "router"],
+        None,
+    ) && let Ok(ip) = stdout.trim().parse::<Ipv4Addr>()
+        && !ip.is_loopback()
+        && !ip.is_unspecified()
+        && ip.to_string() != UTUN_IPV4_ADDR
+    {
+        return Some(ip);
     }
     // Fallback: inspect DHCP/static `State:/Network/Service/*/IPv4` dictionaries in
     // `SCDynamicStore`, which retain `Router` for `<phys_if>` even while a VPN owns `default`.
